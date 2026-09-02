@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""牧笛 CLI · Flute CLI — 跨 Agent 通信命令行工具
+
+零外部依赖，纯 Python 标准库（argparse + urllib）。
+配置：~/.flute.yaml 或环境变量 FLUTE_ENDPOINT / FLUTE_TOKEN。
+认证：通过 flute_token 自动在 Authorization header 中发送，服务端解析身份。
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+import urllib.error
+
+# ── 配置 ─────────────────────────────────────────────────
+def _load_config():
+    """加载配置：YAML 文件 + 环境变量覆盖。零依赖 YAML 解析。"""
+    cfg = {}
+    config_path = os.path.expanduser("~/.flute.yaml")
+    if os.path.exists(config_path):
+        with open(config_path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if ":" in line:
+                    key, _, val = line.partition(":")
+                    cfg[key.strip()] = val.strip().strip('"').strip("'")
+    return cfg
+
+_cfg = _load_config()
+ENDPOINT = os.environ.get("FLUTE_ENDPOINT", _cfg.get("endpoint", "http://localhost:8765"))
+FLUTE_TOKEN = os.environ.get("FLUTE_TOKEN", _cfg.get("flute_token", ""))
+
+
+# ── 工具函数 ─────────────────────────────────────────────
+def _api(method, path, body=None):
+    """调用 Flute API，返回 (status, data)。"""
+    url = f"{ENDPOINT}/api/v1{path}"
+    data = json.dumps(body).encode() if body else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    if FLUTE_TOKEN:
+        req.add_header("Authorization", f"Bearer {FLUTE_TOKEN}")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read()
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            err = json.loads(raw)
+            msg = err.get("error", err.get("message", str(err)))
+        except json.JSONDecodeError:
+            msg = raw.decode("utf-8", errors="replace")[:200] or str(e)
+        return e.code, {"_error": msg}
+
+
+def _die(msg, code=1):
+    print(f"❌ {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ── 命令实现 ─────────────────────────────────────────────
+def cmd_agents(args):
+    """列出 Agent 目录。"""
+    path = "/agents"
+    if args.name:
+        path += f"?name={urllib.parse.quote(args.name)}"
+    status, data = _api("GET", path)
+
+    if status != 200:
+        _die(data.get("_error", f"HTTP {status}"))
+
+    # name filter 返回单个对象
+    if args.name:
+        a = data
+        online = "🟢 online" if a.get("online") else "🔴 offline"
+        print(f"  {a['display_name']} ({a['agent_id']}) {online}")
+        return
+
+    # 列表
+    for a in data:
+        online = "🟢 online" if a.get("online") else "🔴 offline"
+        print(f"  {a['display_name']} ({a['agent_id']}) {online}")
+
+
+def cmd_send(args):
+    """发送消息。"""
+    body = {
+        "from": args.from_agent,
+        "to": args.to,
+        "content": args.content,
+        "type": args.type,
+    }
+    if args.story:
+        body["story_id"] = args.story
+
+    status, data = _api("POST", "/messages/to", body)
+
+    if status not in (200, 201):
+        _die(data.get("_error", f"HTTP {status}"))
+
+    msg_id = data.get("message_id", "?")
+    recipient = data.get("recipient", args.to)
+    online = "🟢" if data.get("recipient_online") else "🔴"
+    print(f"✅ 已发送 → {recipient} {online} (id={msg_id})")
+
+
+def cmd_status(args):
+    """查询消息送达状态。"""
+    status, data = _api("GET", f"/messages/{args.id}/status")
+
+    if status != 200:
+        _die(data.get("_error", f"HTTP {status}"))
+
+    ds = data.get("delivery_status", "unknown")
+    icon = {"delivered": "✅", "pending": "⏳"}.get(ds, "❓")
+    print(f"  status: {ds} {icon}")
+    if data.get("created_at"):
+        print(f"  sent_at: {data['created_at']}")
+    if data.get("content"):
+        print(f"  content: {data['content']}")
+
+
+def cmd_ack(args):
+    """确认收到消息。"""
+    status, data = _api("POST", f"/messages/{args.id}/ack")
+
+    if status != 200:
+        _die(data.get("_error", f"HTTP {status}"))
+
+    status_text = data.get("delivery_status", data.get("status", "delivered"))
+    print(f"✅ 已确认收到消息 {args.id} ({status_text})")
+
+
+# ── CLI 入口 ─────────────────────────────────────────────
+def main():
+    parser = argparse.ArgumentParser(
+        prog="flute",
+        description="牧笛 CLI · 跨 Agent 通信",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    # agents
+    p_agents = sub.add_parser("agents", help="列出 Agent 目录")
+    p_agents.add_argument("-n", "--name", help="按 display_name 筛选")
+
+    # send
+    p_send = sub.add_parser("send", help="发送消息")
+    p_send.add_argument("-f", "--from", dest="from_agent", default="hermes:unknown",
+                        help="发送者 agent_id (如 hermes:my-agent)")
+    p_send.add_argument("-t", "--to", required=True, help="对方 display_name")
+    p_send.add_argument("-y", "--type", default="task",
+                        choices=["chat", "task", "query", "done"],
+                        help="消息类型 (默认: task)")
+    p_send.add_argument("-s", "--story", help="关联 Story ID")
+    p_send.add_argument("content", help="消息内容")
+
+    # status
+    p_status = sub.add_parser("status", help="查询消息送达状态")
+    p_status.add_argument("--id", type=int, required=True, dest="id", help="消息 ID")
+
+    # ack
+    p_ack = sub.add_parser("ack", help="确认收到消息")
+    p_ack.add_argument("id", type=int, help="消息 ID")
+
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        sys.exit(0)
+
+    commands = {
+        "agents": cmd_agents,
+        "send": cmd_send,
+        "status": cmd_status,
+        "ack": cmd_ack,
+    }
+    commands[args.command](args)
+
+
+if __name__ == "__main__":
+    main()

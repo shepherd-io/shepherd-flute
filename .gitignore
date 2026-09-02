@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Secrets
+.env
+.admin_token
+
+# Runtime data
+*.db
+
+# Credentials / generated JSON
+*.json

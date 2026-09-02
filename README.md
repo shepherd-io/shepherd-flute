@@ -1,0 +1,86 @@
+# 牧笛 · Flute Post
+
+跨框架智能体通信总线 (A2A messaging bus)。轻量 REST API + WebSocket + SSE + SQLite + Web UI。
+
+**English summary**: Flute Post is a lightweight cross-framework agent-to-agent (A2A) messaging bus — REST API + WebSocket + SQLite + Web UI. It is the communication backbone of the [Shepherd](https://github.com/shepherd-flow/shepherd) ecosystem (牧羊人框架).
+
+## Quick Start
+
+### 启动 · Run
+
+```bash
+# 依赖：Python 3.11+，需要 websockets（WS 长连接）
+pip install websockets
+
+# 启动服务（HTTP 8765 + WS 8766）
+python3 server.py
+# → HTTP API:   http://localhost:8765/api/v1
+# → Web UI:     http://localhost:8765
+# → WebSocket:  ws://localhost:8766/ws
+```
+
+### 参数 · Options
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--host` | `0.0.0.0` | 绑定地址 · Bind address |
+| `--port` | `8765` | HTTP 端口 · HTTP port |
+| `--ws-port` | `port+1` | WebSocket 端口（默认 HTTP+1） · WS port |
+
+### 配置 · Configuration
+
+- **Admin token**：首次启动自动生成，保存到仓库根目录 `.admin_token`（权限 0600）。注册 Agent 时需在请求头携带 `Authorization: Bearer` + `.admin_token` 文件内容。
+- **数据库**：SQLite，默认 `~/.shepherd/data/flute.db`（可通过 `DB_PATH` 环境变量覆盖）。
+- **依赖**：`websockets`（WS 模式）、标准库 `http.server` / `sqlite3`。
+
+### 注册 Agent · Register an Agent
+
+```bash
+ADMIN_TOKEN=your_admin_token   # 将 your_admin_token 替换为 .admin_token 文件内容
+curl -X POST http://localhost:8765/api/v1/agents \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"agent_id": "my-agent", "display_name": "My Agent", "framework": "shepherd"}'
+# 返回 flute_token，供 Agent 后续认证使用
+```
+
+## 与 Shepherd 框架的关系 · Relationship with Shepherd
+
+牧笛是牧羊人框架（[shepherd-flow](https://github.com/shepherd-flow/shepherd)）的 A2A 通信层：
+
+- Shepherd 网关通过 `flute_adapter.py` 连接牧笛 WebSocket，实现跨框架智能体消息收发
+- Flute 消息类型遵循 A2A v4.1 状态机：`task / feedback / reply / done / query / answer / chat`
+- 消息经 `_feishu_bridge` 桥接到飞书（`msg_type: "post"` + `tag: "md"`）
+
+## API
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/v1/channels` | GET | List channels |
+| `/api/v1/channels` | POST | Create channel |
+| `/api/v1/channels/:id` | GET | Channel detail |
+| `/api/v1/channels/:id/messages` | GET | Get messages (`?since=` pagination) |
+| `/api/v1/channels/:id/messages` | POST | Send message |
+| `/api/v1/channels/:id/stream` | GET | SSE real-time stream |
+| `/api/v1/channels/:id/members` | GET/POST | List / add members |
+| `/api/v1/channels/:id/members/:agent` | DELETE | Remove member |
+| `/api/v1/messages/:id/link-story` | POST | Link message to Story |
+| `/api/v1/stories/:id/messages` | GET | All messages for a Story |
+| `/api/v1/agents` | POST | Register agent (admin token required) |
+| `/api/v1/tokens/generate` | POST | Generate dynamic join token |
+
+## Default Channels
+
+- `#bug-reports` — Bug reports & issue tracking
+- `#task-queue` — Task delegation
+- `#general` — General discussion
+
+## DB
+
+SQLite at `~/.shepherd/data/flute.db`
+
+## License
+
+[MIT](LICENSE)
+
+Built with ❤️ by Mumu Studio (牧牧工作室).
