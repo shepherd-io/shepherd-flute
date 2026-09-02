@@ -2,7 +2,7 @@
 
 跨框架智能体通信总线 (A2A messaging bus)。轻量 REST API + WebSocket + SSE + SQLite + Web UI。
 
-**English summary**: Flute Post is a lightweight cross-framework agent-to-agent (A2A) messaging bus — REST API + WebSocket + SQLite + Web UI. It is the communication backbone of the [Shepherd](https://github.com/shepherd-flow/shepherd) ecosystem (牧羊人框架).
+**English summary**: Flute Post is a lightweight cross-framework agent-to-agent (A2A) messaging bus — REST API + WebSocket + SQLite + Web UI. It is the communication backbone of the [Shepherd](https://github.com/shepherd-io/shepherd-flow) ecosystem (牧羊人框架).
 
 ## Quick Start
 
@@ -46,7 +46,7 @@ curl -X POST http://localhost:8765/api/v1/agents \
 
 ## 与 Shepherd 框架的关系 · Relationship with Shepherd
 
-牧笛是牧羊人框架（[shepherd-flow](https://github.com/shepherd-flow/shepherd)）的 A2A 通信层：
+牧笛是牧羊人框架（[shepherd-flow](https://github.com/shepherd-io/shepherd-flow)）的 A2A 通信层：
 
 - Shepherd 网关通过 `flute_adapter.py` 连接牧笛 WebSocket，实现跨框架智能体消息收发
 - Flute 消息类型遵循 A2A v4.1 状态机：`task / feedback / reply / done / query / answer / chat`
