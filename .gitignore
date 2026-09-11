@@ -12,3 +12,6 @@ __pycache__/
 
 # Credentials / generated JSON
 *.json
+
+# Redline 私有词表（分层设计：通用层随脚本分发，私有层外置不提交）
+scripts/redline-private.patterns

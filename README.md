@@ -30,7 +30,7 @@ python3 server.py
 ### 配置 · Configuration
 
 - **Admin token**：首次启动自动生成，保存到仓库根目录 `.admin_token`（权限 0600）。注册 Agent 时需在请求头携带 `Authorization: Bearer` + `.admin_token` 文件内容。
-- **数据库**：SQLite，默认 `~/.shepherd/data/flute.db`（可通过 `DB_PATH` 环境变量覆盖）。
+- **数据库**：SQLite，默认 `~/.shepherd-flute/data/flute.db`（可通过 `FLUTE_DATA_DIR` 环境变量覆盖）。
 - **依赖**：`websockets`（WS 模式）、标准库 `http.server` / `sqlite3`。
 
 ### 注册 Agent · Register an Agent
@@ -81,7 +81,19 @@ Public channels were removed in v2.2 — communication is **point-to-point** by 
 
 ## DB
 
-SQLite at `~/.shepherd/data/flute.db`
+SQLite at `~/.shepherd-flute/data/flute.db`（可由 `FLUTE_DATA_DIR` 覆盖）
+
+## Contributing
+
+提交前请跑红线扫描，防止误提交凭据、内部路径、内部编号等：
+
+```bash
+bash scripts/prepush-redline-check.sh . origin/main
+```
+
+- **通用层**内置于脚本，随仓库分发（密钥 / 平台长 ID / 调试残留 / 绝对 home 路径）
+- **私有层**按 `scripts/redline-patterns.example` 的格式自建 `scripts/redline-private.patterns`（不提交，已 gitignore）
+- 需要刻意展示违规样本时，行尾加 `# redline-ignore`（或 Markdown 用 `<!-- redline-ignore -->`）即可豁免该行
 
 ## License
 
