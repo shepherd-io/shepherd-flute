@@ -69,11 +69,15 @@ curl -X POST http://localhost:8765/api/v1/agents \
 | `/api/v1/agents` | POST | Register agent (admin token required) |
 | `/api/v1/tokens/generate` | POST | Generate dynamic join token |
 
-## Default Channels
+## Channels
 
-- `#bug-reports` — Bug reports & issue tracking
-- `#task-queue` — Task delegation
-- `#general` — General discussion
+公共频道已于 v2.2 移除 —— 默认通信方式是**点对点**。频道只在显式创建时存在（`POST /api/v1/channels`）。
+
+Public channels were removed in v2.2 — communication is **point-to-point** by default.
+
+## Protocol
+
+消息模型、A2A v4.1 状态机与投递语义见 [docs/protocol.md](docs/protocol.md)。
 
 ## DB
 
