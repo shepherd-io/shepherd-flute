@@ -5,8 +5,10 @@ Usage:
     python server.py              # default: 0.0.0.0:8765 (HTTP), 8766 (WS)
     python server.py --port 9000  # custom port
 
+v3.1: A2A v4.3 — 消息类型 `deliver`（交付结果）取代 `done`；`done` 保留为
+      deprecated 兼容别名，两者在状态机中视为同一类型（不因改名改变语义）。
 v3.0: WebSocket replaces SSE — single WS transport for all agent messages.
-v2.3: A2A session control — message type field (chat/task/query/done) + 6-round limit.
+v2.3: A2A session control — message type field (chat/task/query/done/deliver) + 6-round limit.
 v2.2: Message storm fix (self-filter + replayed marking), channel removal, sender-based bridge API.
 v2.1: Dynamic join, token generation, message ACK, delivery tracking, pending replay.
 v2.0: Agent directory, token auth, point-to-point messaging.
@@ -173,7 +175,8 @@ def _find_open_duplicate_request(conn, sender: str, channel_id: str, content: st
 
     Guard for design §5.2 risk A2 — 「同一对 A2A 之间，若存在未闭合的 request
     会话，则拒绝内容相同的新 request」.  There is **no time window**: as long as
-    the earlier request has not been closed by ``done`` (or ``answer``), a
+    the earlier request has not been closed by ``deliver`` (or its deprecated
+    alias ``done``, or ``answer``), a
     re-send of the same normalized content is refused — this catches semantic
     "nagging" that the 12s ``_check_echo`` window cannot.
 
@@ -189,7 +192,7 @@ def _find_open_duplicate_request(conn, sender: str, channel_id: str, content: st
         "JOIN flute_messages m ON m.conversation_id = c.conversation_id "
         "AND m.msg_type = 'request' "
         "WHERE c.msg_type = 'request' AND c.initiator = ? AND c.channel_id = ? "
-        "AND COALESCE(c.last_type, '') NOT IN ('done', 'answer')",
+        "AND COALESCE(c.last_type, '') NOT IN ('deliver', 'done', 'answer')",
         (sender, channel_id)
     ).fetchall()
     for r in rows:
@@ -209,11 +212,26 @@ def _generate_conv_id(sender: str) -> str:
 # A2A v4.1: feedback hard limit (replaces v3.0 task 6-round limit).
 MAX_FEEDBACK = 3
 
+# ── A2A v4.3: `deliver` (交付结果) ──────────────────────────────
+# The message type was historically called `done`, which collided with the
+# *object state* `done` used by kanban tasks / Stories.  The type is
+# now `deliver`; `done` remains a **deprecated alias** for the transition
+# period.  Both names denote ONE message class in every state-machine
+# judgement (transitions, closure detection, duplicate-request guard) — the
+# rename changes terminology, never semantics.
+# Rationale + migration rules: docs/protocol.md §6.1.1.
+#
+# Deliberately NOT canonicalised on write: a message sent as `done` is stored
+# and echoed back as `done`.  Rewriting the value server-side would break
+# existing consumers (and their tests) that still match on `done`.
+DELIVER = "deliver"
+DELIVER_ALIASES = ("deliver", "done")  # primary first; `done` = deprecated
+
 
 def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
                                 channel_id: str, conn=None,
                                 content: str = "") -> tuple[bool, str]:
-    """A2A v4.1/v4.2 state machine — single authority in Flute service.
+    """A2A v4.1/v4.2/v4.3 state machine — single authority in Flute service.
 
     Validates msg_type against the current conversation state, keyed by
     ``conversation_id``. Rejects illegal transitions with a descriptive
@@ -224,7 +242,8 @@ def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
       request  → opens a conversation: asks the peer to schedule it (§6.1)
       feedback → ask a question (limit: feedback_count < MAX_FEEDBACK)
       reply    → answer a feedback (prev must be feedback)
-      done     → deliver the outcome + close (prev must be task/request/feedback/reply)
+      deliver  → deliver the outcome + close (prev must be task/request/feedback/reply)
+                 `done` is a deprecated alias — same class, same transitions
       query    → stateless one-shot ask (no story_id; prev must be empty/query)
       answer   → reply to a query (prev must be query), then close
       chat     → bypasses the state machine entirely (handled by caller)
@@ -284,30 +303,32 @@ def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
     feedback_count = row["feedback_count"] or 0
 
     # ── State machine transition table ──
+    # A2A v4.3: `deliver` with `done` as a deprecated alias — the two names are
+    # ONE class here, so every row below accepts both (交术语改名不改语义).
     allowed = False
     reason = ""
 
     if last_type == "task":
-        allowed = msg_type in ("feedback", "done")
-        reason = "收到任务后请用 feedback(有疑问) 或 done(完成) 回复"
+        allowed = msg_type in ("feedback",) + DELIVER_ALIASES
+        reason = "收到任务后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复"
     elif last_type == "request":
-        allowed = msg_type in ("feedback", "done")
-        reason = "收到需求后请用 feedback(有疑问) 或 done(交付结果，含失败) 回复"
+        allowed = msg_type in ("feedback",) + DELIVER_ALIASES
+        reason = "收到需求后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复"
     elif last_type == "feedback":
         allowed = (msg_type == "reply")
         reason = "收到反馈后请用 reply 明确回答"
     elif last_type == "reply":
-        allowed = msg_type in ("done", "feedback")
-        reason = "收到回复后请用 done 交付或 feedback 提出新问题"
+        allowed = msg_type in ("feedback",) + DELIVER_ALIASES
+        reason = "收到回复后请用 deliver 交付或 feedback 提出新问题"
     elif last_type == "query":
         allowed = (msg_type == "answer")
         reason = "收到咨询后请用 answer 回复一次"
     elif last_type == "answer":
         allowed = False
         reason = "咨询对话已通过 answer 关闭"
-    elif last_type == "done":
+    elif last_type in DELIVER_ALIASES:
         allowed = False
-        reason = "对话已通过 done 关闭"
+        reason = "对话已通过 deliver 交付关闭（done 为兼容别名）"
     else:
         # Unknown/legacy state — treat as closed to be safe.
         allowed = False
@@ -316,7 +337,7 @@ def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
     # feedback hard limit (v4.1: replaces task 6-round limit)
     if allowed and msg_type == "feedback" and feedback_count >= MAX_FEEDBACK:
         allowed = False
-        reason = f"反馈已达上限({MAX_FEEDBACK}次)，请基于已有信息用 done 提交"
+        reason = f"反馈已达上限({MAX_FEEDBACK}次)，请基于已有信息用 deliver 提交"
 
     if not allowed:
         if own_conn:
@@ -324,6 +345,10 @@ def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
         return (False, reason)
 
     # Advance state
+    # NOTE: the sent value is stored verbatim — `done` stays `done`,
+    # `deliver` stays `deliver`.  Canonicalising here would silently rewrite
+    # an existing consumer's message type; the alias only needs to be
+    # *understood*, not propagated.
     new_feedback = feedback_count + 1 if msg_type == "feedback" else feedback_count
     new_round = (row["round_count"] or 0) + 1
     conn.execute(
@@ -807,7 +832,8 @@ class FluteHandler(BaseHTTPRequestHandler):
 
         to_name = body.get("to", "").strip()
         content = body.get("content", "").strip()
-        # v2.3: Accept `type` (chat|task|query|done), fallback to msg_type
+        # v2.3 (+ v4.3: `deliver`, with `done` kept as a deprecated alias):
+        # accept `type`, fall back to msg_type.
         msg_type = body.get("type", body.get("msg_type", "chat"))
         story_id = body.get("story_id", "")
         origin = body.get("origin", "")
@@ -957,7 +983,8 @@ class FluteHandler(BaseHTTPRequestHandler):
     def _send_message(self, channel_id, body):
         sender = body.get("sender", "unknown")
         content = body.get("content", "")
-        # v2.3: Accept `type` (chat|task|query|done), fallback to msg_type
+        # v2.3 (+ v4.3: `deliver`, with `done` kept as a deprecated alias):
+        # accept `type`, fall back to msg_type.
         msg_type = body.get("type", body.get("msg_type", "chat"))
         story_id = body.get("story_id", "")
         origin = body.get("origin", "")

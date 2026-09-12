@@ -158,8 +158,8 @@ def main():
     p_send.add_argument("-t", "--to", required=True, help="对方 display_name")
     p_send.add_argument("-y", "--type", default="task",
                         choices=["chat", "task", "request", "feedback", "reply",
-                                 "done", "query", "answer"],
-                        help="消息类型 (默认: task)")
+                                 "deliver", "done", "query", "answer"],
+                        help="消息类型 (默认: task；deliver=交付结果，done 为其兼容别名)")
     p_send.add_argument("-s", "--story", help="关联 Story ID")
     p_send.add_argument("content", help="消息内容")
 

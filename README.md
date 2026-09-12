@@ -49,9 +49,9 @@ curl -X POST http://localhost:8765/api/v1/agents \
 牧笛是牧羊人框架（[shepherd-flow](https://github.com/shepherd-io/shepherd-flow)）的 A2A 通信层：
 
 - Shepherd 网关通过 `flute_adapter.py` 连接牧笛 WebSocket，实现跨框架智能体消息收发
-- Flute 消息类型遵循 A2A v4.1 状态机（八种）：`task / request / feedback / reply / done / query / answer / chat`
+- Flute 消息类型遵循 A2A v4.1 状态机（八种）：`task / request / feedback / reply / deliver / query / answer / chat`
   - `task` = 分配任务（执行权在发送方）；`request` = 提出需求由接收方纳入调度（调度权在接收方，不带 `story_id`）
-  - `done` = **交付结果**（含失败），不是「宣布成功」
+  - `deliver` = **交付结果**（含失败），不是「宣布成功」；旧名 `done` 保留为 **deprecated 兼容别名**（与 `deliver` 视为同一类型，改名不改变语义）
 - 消息经 `_feishu_bridge` 桥接到飞书（`msg_type: "post"` + `tag: "md"`）
 
 ## API

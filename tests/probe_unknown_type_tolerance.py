@@ -39,7 +39,11 @@ SERVER_PY = os.path.join(REPO_ROOT, "server.py")
 SHEPHERD_SRC = os.environ.get("SHEPHERD_FLOW_SRC", "/opt/shepherd-flow/src")
 HERMES_HOME = os.environ.get("HERMES_AGENT_HOME", "/opt/hermes/hermes-agent")
 
-KNOWN = ["chat", "task", "feedback", "reply", "done", "query", "answer"]
+# A2A v4.3: `deliver` (交付结果) is the primary name; `done` is its deprecated
+# alias. Both are probed so this harness reports whether *receiving* adapters
+# already tolerate the renamed type (server-side accepts both — see server.py
+# DELIVER_ALIASES).
+KNOWN = ["chat", "task", "feedback", "reply", "deliver", "done", "query", "answer"]
 UNKNOWN = "foobar"
 
 
