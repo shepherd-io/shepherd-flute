@@ -1,0 +1,187 @@
+"""Shared fixtures for the Flute test suite.
+
+Spins up a throwaway Flute server (isolated ``FLUTE_DATA_DIR``, random free
+ports, ``FLUTE_DELAY_SECONDS=0``) and talks to it over the real REST API — the
+state machine is a *server-side* contract, so it must be exercised over HTTP,
+not by importing internals.
+
+Why ``FLUTE_DELAY_SECONDS=0``: that constant is both the delayed-delivery
+window and the ``_check_echo`` dedup window. Zeroing it removes the 12-second
+content-level echo layer, so the duplicate-**request** guard (which has *no*
+time window, protocol §6.4) can be proven to fire on its own.
+"""
+
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+import pytest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SERVER_PY = os.path.join(REPO_ROOT, "server.py")
+ADMIN_TOKEN_FILE = os.path.join(REPO_ROOT, ".admin_token")
+
+# Three peers used throughout the suite.
+AGENT_A = "test:a"
+AGENT_B = "test:b"
+AGENT_C = "test:c"
+NAME_A = "测试A"
+NAME_B = "测试B"
+NAME_C = "测试C"
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class FluteClient:
+    """Minimal stdlib HTTP client for the Flute REST API."""
+
+    def __init__(self, base: str):
+        self.base = base.rstrip("/")
+
+    def _request(self, method, path, body=None, token=None):
+        url = f"{self.base}/api/v1{path}"
+        data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Content-Type", "application/json")
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read()
+                return resp.status, (json.loads(raw) if raw else {})
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                return e.code, json.loads(raw)
+            except json.JSONDecodeError:
+                return e.code, {"_raw": raw.decode("utf-8", "replace")}
+
+    def post(self, path, body=None, token=None):
+        return self._request("POST", path, body, token)
+
+    def get(self, path, token=None):
+        return self._request("GET", path, None, token)
+
+    # ── domain helpers ────────────────────────────────────
+    def send(self, sender, to_name, content, msg_type, **extra):
+        body = {"from": sender, "to": to_name, "content": content, "type": msg_type}
+        body.update(extra)
+        return self.post("/messages/to", body)
+
+    def register(self, agent_id, display_name, framework, admin_token):
+        return self.post(
+            "/agents",
+            {"agent_id": agent_id, "display_name": display_name, "framework": framework},
+            token=admin_token,
+        )
+
+
+@pytest.fixture(scope="session")
+def admin_token() -> str:
+    """Admin token read after the server has booted (it writes it if missing)."""
+    with open(ADMIN_TOKEN_FILE) as f:
+        return f.read().strip()
+
+
+@pytest.fixture(scope="session")
+def flute(tmp_path_factory):
+    """Start an isolated Flute server; yield (client, db_path)."""
+    data_dir = tmp_path_factory.mktemp("flute-data")
+    http_port = _free_port()
+    ws_port = _free_port()
+
+    env = dict(os.environ)
+    env["FLUTE_DATA_DIR"] = str(data_dir)
+    env["FLUTE_DELAY_SECONDS"] = "0"
+    env.pop("PYTHONPATH", None)
+
+    proc = subprocess.Popen(
+        [sys.executable, SERVER_PY, "--host", "127.0.0.1",
+         "--port", str(http_port), "--ws-port", str(ws_port)],
+        cwd=REPO_ROOT, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+
+    base = f"http://127.0.0.1:{http_port}"
+    client = FluteClient(base)
+
+    deadline = time.time() + 20
+    ready = False
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            out = proc.stdout.read() if proc.stdout else ""
+            raise RuntimeError(f"Flute server exited early ({proc.returncode}):\n{out}")
+        try:
+            status, _ = client.get("/agents")
+            if status == 200:
+                ready = True
+                break
+        except Exception:
+            time.sleep(0.2)
+    if not ready:
+        proc.terminate()
+        raise RuntimeError("Flute server did not become ready within 20s")
+
+    with open(ADMIN_TOKEN_FILE) as f:
+        token = f.read().strip()
+
+    # Register the peers.
+    for agent_id, name in ((AGENT_A, NAME_A), (AGENT_B, NAME_B), (AGENT_C, NAME_C)):
+        status, data = client.register(agent_id, name, "test", token)
+        assert status in (201, 409), f"register {agent_id} -> {status} {data}"
+
+    db_path = str(data_dir / "flute.db")
+    yield client, db_path
+
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+@pytest.fixture
+def db(flute):
+    """SQLite connection to the isolated test database."""
+    _, db_path = flute
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    yield conn
+    conn.close()
+
+
+@pytest.fixture
+def client(flute):
+    return flute[0]
+
+
+@pytest.fixture(autouse=True)
+def _drain_state(db):
+    """Keep test cases independent: wipe conversations/messages between tests."""
+    db.execute("DELETE FROM flute_conversations")
+    db.execute("DELETE FROM flute_messages")
+    db.commit()
+    yield
+
+
+def conv_row(db, conv_id):
+    return db.execute(
+        "SELECT * FROM flute_conversations WHERE conversation_id = ?", (conv_id,)
+    ).fetchone()
+
+
+def last_message(db, conv_id):
+    return db.execute(
+        "SELECT * FROM flute_messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 1",
+        (conv_id,),
+    ).fetchone()

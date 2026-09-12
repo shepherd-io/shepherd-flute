@@ -52,7 +52,10 @@ def _api(method, path, body=None):
         raw = e.read()
         try:
             err = json.loads(raw)
-            msg = err.get("error", err.get("message", str(err)))
+            # Prefer `reason` — the state machine's human-readable rejection
+            # (e.g. duplicate request / illegal transition), meant for the
+            # sending LLM. Fall back to `error` / `message`.
+            msg = err.get("reason") or err.get("error", err.get("message", str(err)))
         except json.JSONDecodeError:
             msg = raw.decode("utf-8", errors="replace")[:200] or str(e)
         return e.code, {"_error": msg}
@@ -154,7 +157,8 @@ def main():
                         help="发送者 agent_id (如 hermes:my-agent)")
     p_send.add_argument("-t", "--to", required=True, help="对方 display_name")
     p_send.add_argument("-y", "--type", default="task",
-                        choices=["chat", "task", "query", "done"],
+                        choices=["chat", "task", "request", "feedback", "reply",
+                                 "done", "query", "answer"],
                         help="消息类型 (默认: task)")
     p_send.add_argument("-s", "--story", help="关联 Story ID")
     p_send.add_argument("content", help="消息内容")

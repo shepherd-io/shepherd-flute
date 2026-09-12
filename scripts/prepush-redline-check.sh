@@ -127,7 +127,10 @@ WP='oc_xxxxxxxx|ou_xxxx|t_abc123|story-a1b2c3d4|example|placeholder|YOUR_'
 RE_IGNORE='<!--[[:space:]]*redline-ignore[[:space:]]*-->|#[[:space:]]*redline-ignore\b'
 
 pat_secret() { printf '%s' 'sk-[a-zA-Z0-9]{16,}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY'; }
-pat_id()     { printf '%s' 'cli_[a-zA-Z0-9]{10,}|oc_[a-zA-Z0-9]{15,}|ou_[a-zA-Z0-9]{15,}|flute_[a-zA-Z0-9]{10,}'; }
+# flute_ 令牌由 secrets.token_hex() 生成 → 纯十六进制。限定 hex 可避免与库表名
+# (flute_conversations / flute_messages / ...) 误撞——那些标识符含 n/v/s/t 等
+# 非 hex 字符，正是本仓库最常见的假阳性来源。
+pat_id()     { printf '%s' 'cli_[a-zA-Z0-9]{10,}|oc_[a-zA-Z0-9]{15,}|ou_[a-zA-Z0-9]{15,}|flute_[0-9a-f]{10,}'; }
 pat_dbg()    { printf '%s' '\-dbg|\[dbg\]'; }                    # redline-ignore
 # 绝对 home 路径: 默认覆盖 Linux/macOS/Windows 常见 home 前缀；可用
 # REDLINE_HOME_PREFIXES 追加自定义前缀（追加而非替换，不会丢掉默认覆盖）

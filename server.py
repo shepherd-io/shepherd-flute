@@ -15,6 +15,7 @@ v2.0: Agent directory, token auth, point-to-point messaging.
 import json
 import os
 import queue
+import re
 import secrets
 import threading
 import time
@@ -40,7 +41,10 @@ from db import get_connection, init_db, DB_PATH
 # ── Delayed send queue (single worker thread) ─────────
 # Items: (send_at_ts, target_type, target_id, message_json_str, dedup_key)
 _delayed_queue: queue.Queue = queue.Queue()
-_DELAY_SECONDS = 12.0
+# Delay window (seconds): jitter absorption + self-echo suppression.
+# Overridable via FLUTE_DELAY_SECONDS (e.g. 0 for deterministic tests — this is
+# also the window used by _check_echo, so 0 disables content-level echo dedup).
+_DELAY_SECONDS = float(os.environ.get("FLUTE_DELAY_SECONDS", "12"))
 # Echo dedup: (sender, content_prefix) → last seen timestamp
 _dedup_window: dict[tuple[str, str], float] = {}
 _dedup_lock = threading.Lock()
@@ -155,6 +159,45 @@ def _check_echo(sender: str, content: str) -> bool:
     return False
 
 
+def _normalize_content(content: str) -> str:
+    """Normalize message content for duplicate-request detection.
+
+    Design §5.2 (risk A2): trim, lowercase, collapse consecutive whitespace.
+    """
+    return re.sub(r"\s+", " ", (content or "").strip()).lower()
+
+
+def _find_open_duplicate_request(conn, sender: str, channel_id: str, content: str) -> str | None:
+    """Return the ``conversation_id`` of an *unclosed* ``request`` conversation
+    that this sender already opened toward the same peer with the same content.
+
+    Guard for design §5.2 risk A2 — 「同一对 A2A 之间，若存在未闭合的 request
+    会话，则拒绝内容相同的新 request」.  There is **no time window**: as long as
+    the earlier request has not been closed by ``done`` (or ``answer``), a
+    re-send of the same normalized content is refused — this catches semantic
+    "nagging" that the 12s ``_check_echo`` window cannot.
+
+    ``channel_id`` carries the peer identity: for point-to-point it is the
+    deterministic ``dm:{a}:{b}`` key, which uniquely identifies the
+    ``(sender, receiver)`` pair.  Returns ``None`` when no duplicate exists.
+    """
+    norm = _normalize_content(content)
+    if not norm:
+        return None
+    rows = conn.execute(
+        "SELECT c.conversation_id, m.content FROM flute_conversations c "
+        "JOIN flute_messages m ON m.conversation_id = c.conversation_id "
+        "AND m.msg_type = 'request' "
+        "WHERE c.msg_type = 'request' AND c.initiator = ? AND c.channel_id = ? "
+        "AND COALESCE(c.last_type, '') NOT IN ('done', 'answer')",
+        (sender, channel_id)
+    ).fetchall()
+    for r in rows:
+        if _normalize_content(r["content"]) == norm:
+            return r["conversation_id"]
+    return None
+
+
 def _generate_conv_id(sender: str) -> str:
     """Generate a unique conversation_id: conv-{short}-{ts_ms}-{rand}."""
     short = sender.split(":")[-1][:2] if ":" in sender else sender[:2]
@@ -168,8 +211,9 @@ MAX_FEEDBACK = 3
 
 
 def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
-                                channel_id: str, conn=None) -> tuple[bool, str]:
-    """A2A v4.1 state machine — single authority in Flute service.
+                                channel_id: str, conn=None,
+                                content: str = "") -> tuple[bool, str]:
+    """A2A v4.1/v4.2 state machine — single authority in Flute service.
 
     Validates msg_type against the current conversation state, keyed by
     ``conversation_id``. Rejects illegal transitions with a descriptive
@@ -177,12 +221,17 @@ def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
 
     Types:
       task     → opens a conversation (requires no prior state)
+      request  → opens a conversation: asks the peer to schedule it (§6.1)
       feedback → ask a question (limit: feedback_count < MAX_FEEDBACK)
       reply    → answer a feedback (prev must be feedback)
-      done     → deliver + close (prev must be task/feedback/reply)
+      done     → deliver the outcome + close (prev must be task/request/feedback/reply)
       query    → stateless one-shot ask (no story_id; prev must be empty/query)
       answer   → reply to a query (prev must be query), then close
       chat     → bypasses the state machine entirely (handled by caller)
+
+    ``content`` is only needed for the duplicate-request guard (§6.4): a new
+    ``request`` whose content duplicates an unclosed request with the same
+    peer is refused.
 
     Returns (allowed, error_reason).
     """
@@ -203,11 +252,23 @@ def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
     ).fetchone()
 
     if not row:
-        # New conversation — task (story mainline) or query (stateless ask) may open it.
-        if msg_type not in ("task", "query"):
+        # New conversation — task (story mainline), query (stateless ask) or
+        # request (ask the peer to schedule it) may open it.
+        if msg_type not in ("task", "query", "request"):
             if own_conn:
                 conn.close()
-            return (False, "新对话只能用 task(协作) 或 query(咨询) 开启")
+            return (False, "新对话只能用 task(协作)、query(咨询) 或 request(提需求) 开启")
+
+        # §6.4 duplicate-request guard: same peer + unclosed request + same
+        # content → refuse.  No time window (semantic duplicate, not echo).
+        if msg_type == "request":
+            open_conv = _find_open_duplicate_request(conn, sender, channel_id, content)
+            if open_conv:
+                if own_conn:
+                    conn.close()
+                return (False,
+                        f"你向该智能体提出的相同需求仍在处理中（会话 {open_conv} 未闭合）。"
+                        "请等待其交付，或提出不同的补充信息。")
         conn.execute(
             "INSERT INTO flute_conversations "
             "(conversation_id, channel_id, msg_type, initiator, round_count, query_replied, feedback_count, last_type) "
@@ -229,6 +290,9 @@ def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
     if last_type == "task":
         allowed = msg_type in ("feedback", "done")
         reason = "收到任务后请用 feedback(有疑问) 或 done(完成) 回复"
+    elif last_type == "request":
+        allowed = msg_type in ("feedback", "done")
+        reason = "收到需求后请用 feedback(有疑问) 或 done(交付结果，含失败) 回复"
     elif last_type == "feedback":
         allowed = (msg_type == "reply")
         reason = "收到反馈后请用 reply 明确回答"
@@ -802,7 +866,7 @@ class FluteHandler(BaseHTTPRequestHandler):
             conversation_id = _generate_conv_id(sender)
         
         # Always check/create conversation record (first message creates, subsequent enforce limits)
-        allowed, reason = _check_conversation_limit(conversation_id, msg_type, sender, msg_channel, conn)
+        allowed, reason = _check_conversation_limit(conversation_id, msg_type, sender, msg_channel, conn, content)
         if not allowed:
             conn.close()
             return self._send_json({
@@ -928,7 +992,7 @@ class FluteHandler(BaseHTTPRequestHandler):
         # A2A v4.1: channel endpoint now enforces the same state machine as
         # point-to-point. chat bypasses (allowed without tracking).
         if msg_type != "chat":
-            allowed, reason = _check_conversation_limit(conversation_id, msg_type, sender, channel_id, conn)
+            allowed, reason = _check_conversation_limit(conversation_id, msg_type, sender, channel_id, conn, content)
             if not allowed:
                 conn.close()
                 return self._send_json({
