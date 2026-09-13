@@ -744,10 +744,14 @@ class ProtocolSpec:
         - 已声明且包含该类型 → 正常投递
         - 已声明但不含，且类型为 strict → 拒绝（必须立刻回报发送方）
         - 已声明但不含，类型为 legacy → 宽容投递 + 记账
+
+        「包含」按**覆盖集**判定（`covered_types`：声明主名即覆盖其别名，deliver ⇒ 也认
+        done），与握手差集、账目收敛用的是同一套语义 —— 三处若各判各的，就会出现
+        「/agents 说 ok，却给发送方发 delivery_advisory 并记一笔账」这种自相矛盾。
         """
         if claimed_types is None:
             return {"decision": "unnegotiated", "deliverable": True, "account": False}
-        claimed = set(claimed_types)
+        claimed = self.covered_types(claimed_types)
         if msg_type in claimed:
             return {"decision": "allowed", "deliverable": True, "account": False}
         if self.is_strict(msg_type):

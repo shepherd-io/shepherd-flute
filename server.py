@@ -482,6 +482,8 @@ def handle_hello_ack(agent_id: str, ack: dict) -> dict:
         protocol_version=ack.get("protocol_version", ""),
         contract_fingerprint=ack.get("contract_fingerprint", ""),
         claimed_types=ack.get("claimed_types") or [],
+        # 覆盖集由协议真源算（声明主名即覆盖别名）—— 账目收敛与差集回算同一套语义
+        covers=SPEC.covered_types(ack.get("claimed_types") or []),
         status=report["status"],
         change_class=report["change_class"],
         missing_types=report["missing_types"],
@@ -874,13 +876,19 @@ class FluteHandler(BaseHTTPRequestHandler):
         if version and not re.fullmatch(r"\d+(\.\d+)*", version):
             return self._send_error(400, f"version 需为 semver 形式（收到 {version!r}）")
 
-        # 若该适配器当前已握手，用实测声明（比按版本猜更准）
+        # 若该适配器当前已握手，用实测声明（比按版本猜更准）。
+        # 但**只认版本一致的那条**：不同版本的另一只羊的声明不是本次询问对象的能力，
+        # 否则 /diagnose 会答非所问（拿 4.3 的能力回答 4.1 的提问），且结果随
+        # 「此刻谁在线」而变。
         claimed, state = None, None
         if adapter:
             for agent_id, st in list_adapter_states().items():
-                if (st.get("adapter_name") or "") == adapter and st.get("claims_active"):
-                    claimed, state = st.get("claimed_types") or [], st
-                    break
+                if (st.get("adapter_name") or "") != adapter or not st.get("claims_active"):
+                    continue
+                if version and (st.get("adapter_version") or "") != version:
+                    continue
+                claimed, state = st.get("claimed_types") or [], st
+                break
         if not version and state:
             version = state.get("adapter_version") or ""
 

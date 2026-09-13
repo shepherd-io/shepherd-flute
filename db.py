@@ -240,8 +240,14 @@ def record_adapter_negotiation(agent_id: str, *, adapter_name="", adapter_versio
                                protocol_version="", contract_fingerprint="",
                                claimed_types=None, status="ok", change_class="",
                                missing_types=None, extra_types=None,
-                               responsibility="", fix_hint="", conn=None) -> None:
-    """握手成功后落库（含差集与定级结果）。"""
+                               responsibility="", fix_hint="", covers=None, conn=None) -> None:
+    """握手成功后落库（含差集与定级结果）。
+
+    ``covers`` = 该客户端**实际覆盖**的类型集（声明主名即覆盖其别名，见
+    协议真源的 ``covered_types``）。账目收敛按它判定，不按 ``claimed_types`` 字面量：
+    否则「声明 deliver」的客户端（按真源也认 done）永远划不掉 done 那笔账 ——
+    与握手差集（``missing_types`` 为空）自相矛盾。调用方传协议真源算出的覆盖集。
+    """
     own = conn is None
     conn = conn or get_connection()
     existing = _adapter_row_to_dict(
@@ -249,9 +255,10 @@ def record_adapter_negotiation(agent_id: str, *, adapter_name="", adapter_versio
     )
     missing = sorted(missing_types or [])
     # 记账收敛：客户端已声明支持的类型，从「投递不了」的账上划掉
+    supported = set(claimed_types or []) if covers is None else set(covers)
     undeliverable = dict((existing or {}).get("undeliverable") or {})
     for t in list(undeliverable):
-        if t in set(claimed_types or []):
+        if t in supported:
             undeliverable.pop(t)
     conn.execute(
         "INSERT INTO flute_adapters (agent_id, adapter_name, adapter_version, protocol_version,"

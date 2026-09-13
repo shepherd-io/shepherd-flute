@@ -269,3 +269,102 @@ def test_sender_never_negotiated_is_not_itself_prechecked(client, peer):
     handshake(SPEC.message_type_names())
     status, data = client.send(AGENT_B, display, "发送方未协商也要能发", "chat")
     assert status == 201, data
+
+
+# ═══════════════════════════════════════════════════════════════
+#  ④ 别名覆盖：预检 / 差集 / 记账必须是同一套语义
+#     （真源 covered_types：声明主名即覆盖其别名，deliver ⇒ 也认 done）
+# ═══════════════════════════════════════════════════════════════
+
+ALL_MINUS_DONE = [t for t in SPEC.message_type_names() if t != "done"]   # 含主名 deliver
+
+
+def test_precheck_uses_alias_coverage_not_raw_membership():
+    """声明了主名 deliver（真源覆盖 done）→ 发 done 不算「不支持」。
+
+    预检若按字面量判，就会出现自相矛盾：`/agents` 说 `status=ok missing=[]`，
+    同时却给发送方发 `delivery_advisory` 并记一笔账。
+    """
+    assert "done" in SPEC.covered_types(["deliver"])          # 前提：真源确实覆盖
+    assert SPEC.precheck_delivery("done", ALL_MINUS_DONE) == {
+        "decision": "allowed", "deliverable": True, "account": False
+    }
+    assert SPEC.precheck_delivery("chat", ALL_MINUS_DONE) == {
+        "decision": "allowed", "deliverable": True, "account": False
+    }
+    # 反过来不成立：声明旧别名 ≠ 认识新主名（否则「没跟上改名」的失配被掩盖）
+    assert SPEC.precheck_delivery("deliver", ["done"])["decision"] == "refused_strict"
+
+
+def test_precheck_and_handshake_diff_agree_for_every_claim_set():
+    """不变式：预检与握手差集对「这个客户端支不支持该类型」必须结论一致。
+
+    「支持」（不在 missing 里）→ 预检放行；「不支持」→ 按 tolerance 分档
+    （strict 拒投 / legacy 宽容投递 + 记账）。两处若各自实现覆盖语义，就会出现
+    「/agents 说 ok，却提醒发送方对方收不到」。这里把所有类型 × 典型声明集两两对拍。
+    """
+    claim_sets = [
+        [],
+        ["chat"],
+        SPEC.message_type_names(),
+        ALL_MINUS_DONE,                                           # 声明主名 deliver
+        ["done"],                                                 # 只认旧别名
+        ["chat", "task", "feedback", "reply", "query", "answer"],
+        ["done", "chat", "task"],
+    ]
+    for claimed in claim_sets:
+        missing = SPEC.evaluate_client(claimed_types=claimed)["missing_types"]
+        for t in SPEC.message_type_names():
+            decision = SPEC.precheck_delivery(t, claimed)
+            if t not in missing:
+                assert decision["decision"] == "allowed", (
+                    f"声明 {claimed} 时 {t!r} 不在缺失集 {missing} 里，预检却判 {decision}"
+                )
+                continue
+            expected = "refused_strict" if SPEC.is_strict(t) else "tolerated_legacy"
+            assert decision["decision"] == expected, (
+                f"声明 {claimed} 时 {t!r}：diff 说缺失，预检应判 {expected}，实得 {decision}"
+            )
+            assert decision["deliverable"] is (not SPEC.is_strict(t))
+            assert decision["account"] is (not SPEC.is_strict(t))
+
+
+def test_alias_covered_by_a_declared_main_name_is_not_accounted(client, peer):
+    """同一条链路走真实 HTTP：声明 deliver 的接收方收到 done —— 不提醒、不记账。"""
+    agent_id, display, handshake, _ = peer
+    handshake(ALL_MINUS_DONE, version="9.9.9", fingerprint=SPEC.fingerprint,
+              protocol_version=SPEC.version)          # 契约一致 → L0
+
+    status, data = client.send(AGENT_A, display, "覆盖语义开场", "task")   # done 不是 opener
+    assert status == 201, data
+    conv = data["conversation_id"]
+
+    status, data = client.send(AGENT_A, display, "覆盖语义交付", "done", conversation_id=conv)
+    assert status == 201, data
+    assert "delivery_advisory" not in data
+
+    protocol = _protocol_of(client, agent_id)
+    assert protocol["status"] == "ok"
+    assert protocol["missing_types"] == []
+    assert protocol["undeliverable"] == {}, "别名覆盖到了，就不该记账"
+    assert protocol["undeliverable_total"] == 0
+
+
+def test_the_ledger_converges_when_the_alias_is_covered_by_a_declared_main_name(client, peer):
+    """账目收敛也按覆盖集：声明 deliver 后，done 那笔账自动划掉（不留历史噪音）。"""
+    agent_id, display, handshake, _ = peer
+    handshake(["chat", "task", "request", "feedback", "reply", "query", "answer"],
+              version="1.0.0")                                    # 不认识 done/deliver
+    status, data = client.send(AGENT_A, display, "收敛开场", "task")
+    assert status == 201, data
+    conv = data["conversation_id"]
+    status, data = client.send(AGENT_A, display, "收敛交付", "done", conversation_id=conv)
+    assert status == 201, data
+    assert _protocol_of(client, agent_id)["undeliverable"] == {"done": 1}
+
+    # 升级后声明主名 deliver（真源：主名覆盖别名 done）→ 账自动收敛
+    handshake(ALL_MINUS_DONE, version="2.0.0")
+    protocol = _protocol_of(client, agent_id)
+    assert protocol["missing_types"] == []
+    assert protocol["undeliverable"] == {}, "声明了覆盖集合里的类型，账就该划掉"
+
