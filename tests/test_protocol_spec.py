@@ -5,7 +5,8 @@
   1. 缺类型回算正确；`extra_types` 方向正确
   2. L0 / L1 / L2 / L3 四类判定各一例
   3. 投递预检拒绝路径（在 test_delivery_precheck.py，走真实 HTTP）
-  4. `/diagnose` 返回含 fix_options（在 test_diagnose.py，走真实 HTTP）
+  4. `/diagnose` 返回含 fix_options（纯逻辑在 test_protocol_spec.py §⑧，
+     真实 HTTP 在 test_delivery_precheck.py）
   5. 回归：现有 8 类型语义不变（由既有 42 条测试保证）
   6. 老客户端不握手 → 旧行为且不报错（在 test_handshake.py / test_delivery_precheck.py）
 
@@ -13,6 +14,8 @@
 """
 
 import copy
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -108,6 +111,55 @@ def test_fingerprint_tracks_structural_changes(spec, mutate):
 
 
 # ═══════════════════════════════════════════════════════════════
+#  ②b 指纹的「稳定」要求：同源同值（含跨进程）+ 注释/键序无关
+# ═══════════════════════════════════════════════════════════════
+
+def test_fingerprint_is_stable_across_reloads_and_processes(spec):
+    """同一份 yaml 反复计算必须一致 —— 含跨进程（哈希随机化不得影响结果）。"""
+    assert compute_fingerprint(spec.raw) == spec.fingerprint
+    assert compute_fingerprint(copy.deepcopy(spec.raw)) == spec.fingerprint
+
+    # 键序无关：顶层与嵌套条目的 key 顺序打乱都不得改变指纹
+    shuffled = {k: spec.raw[k] for k in reversed(list(spec.raw))}
+    assert compute_fingerprint(shuffled) == spec.fingerprint
+    nested = copy.deepcopy(spec.raw)
+    for section in ("message_types", "fields", "endpoints", "transport"):
+        nested[section] = [
+            {k: item[k] for k in reversed(list(item))} for item in nested[section]
+        ]
+    assert compute_fingerprint(nested) == spec.fingerprint
+
+    # 跨进程：不同 PYTHONHASHSEED 下重算，必须得到同一个值
+    for seed in ("0", "12345"):
+        env = dict(os.environ, PYTHONHASHSEED=seed)
+        proc = subprocess.run(
+            [sys.executable, "-c",
+             "import protocol_spec as p; print(p.get_spec().fingerprint)"],
+            cwd=REPO_ROOT, capture_output=True, text=True, env=env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == spec.fingerprint, f"PYTHONHASHSEED={seed} 下指纹漂移"
+
+
+def test_fingerprint_is_blind_to_comments_in_the_text(spec):
+    """仅改注释（增 / 删 / 改）不得改变指纹 —— 注释不是契约。"""
+    with open(SPEC_PATH, encoding="utf-8") as f:
+        text = f.read()
+
+    # 增：顶部与尾部各加注释
+    commented = "# 顶部注释（不应影响指纹）\n" + text + "\n# 尾部注释\n# 又一行\n"
+    assert compute_fingerprint(mini_yaml_load(commented)) == spec.fingerprint
+    yaml = pytest.importorskip("yaml")
+    assert compute_fingerprint(yaml.safe_load(commented)) == spec.fingerprint
+
+    # 删：去掉全部整行注释
+    stripped = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert compute_fingerprint(mini_yaml_load(stripped)) == spec.fingerprint
+
+
+# ═══════════════════════════════════════════════════════════════
 #  ③ 派生产物与真源同步（漂移守卫）
 # ═══════════════════════════════════════════════════════════════
 
@@ -183,6 +235,119 @@ def test_cli_choices_and_help_come_from_the_spec(spec):
     proc2 = subprocess.run([sys.executable, CLI, "--help"], cwd=REPO_ROOT,
                            capture_output=True, text=True)
     assert "diagnose" in proc2.stdout and "protocol" in proc2.stdout
+
+
+# ═══════════════════════════════════════════════════════════════
+#  ④b 类型清单只有一份（手写残留守卫）+ 增类型跟随
+# ═══════════════════════════════════════════════════════════════
+
+# 产品代码（可执行面）。测试与文档里的类型清单属于「断言 / 说明」，不在守卫范围。
+PRODUCT_FILES = (
+    "server.py",
+    "db.py",
+    "protocol_spec.py",
+    "cli/flute",
+    "scripts/gen_protocol_artifacts.py",
+)
+
+
+def _product_source(rel):
+    with open(os.path.join(REPO_ROOT, rel), encoding="utf-8") as f:
+        return f.read()
+
+
+def _load_cli_module():
+    """按路径加载无扩展名的 `cli/flute`（真跑一遍它的 choices 解析）。"""
+    loader = importlib.machinery.SourceFileLoader("flute_cli_under_test", CLI)
+    module_spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert module_spec is not None
+    module = importlib.util.module_from_spec(module_spec)
+    loader.exec_module(module)
+    return module
+
+
+def test_no_handwritten_type_list_residue(spec):
+    """仓库里「类型清单」只允许存在一份：`spec/protocol.yaml`。
+
+    判定：产品代码中**一行内出现 >= 3 个带引号的类型名** = 第二份手写清单；
+    它不会随真源升级而更新（本卡的起因正是 CLI 里的硬编码列表）。
+    """
+    names = set(spec.message_type_names())
+    quoted = re.compile(r"""['"]([a-z_]+)['"]""")
+    offenders = []
+    for rel in PRODUCT_FILES:
+        for lineno, line in enumerate(_product_source(rel).splitlines(), 1):
+            hits = names & set(quoted.findall(line))
+            if len(hits) >= 3:
+                offenders.append(f"{rel}:{lineno}: {sorted(hits)}")
+    assert not offenders, (
+        "存在手写类型清单残留（应改为从真源生成）:\n  " + "\n  ".join(offenders)
+    )
+
+
+def test_cli_choices_come_from_the_source_not_a_local_copy(spec):
+    """CLI 运行时真的从真源取 choices / help，而不是内置副本。"""
+    text = _product_source("cli/flute")
+    assert "TYPE_CHOICES = _SPEC.cli_choices()" in text
+    # 连退化分支也不许再摆一份类型清单
+    assert '"chat"' not in text and "'chat'" not in text
+
+    module = _load_cli_module()
+    assert list(module.TYPE_CHOICES) == spec.message_type_names()
+    assert module.TYPE_HELP == spec.cli_type_help()
+
+
+def test_server_type_judgements_come_from_the_source(spec):
+    """服务端的类型判断同样由真源派生 —— 服务端也不许有第二份类型知识。"""
+    assert set(spec.closing_types()) == {"deliver", "answer", "done"}
+    assert spec.is_bypass("chat") and not spec.is_bypass("task")
+    assert spec.default_message_type() == "chat"
+
+    text = _product_source("server.py")
+    assert "NOT IN ('deliver', 'done', 'answer')" not in text, "重复需求兜底的闭合类型必须来自真源"
+    assert 'body.get("msg_type", "chat")' not in text, "缺省类型必须来自真源"
+    assert 'msg_type == "chat"' not in text and 'msg_type != "chat"' not in text
+    assert "SPEC.closing_types()" in text
+    assert "SPEC.is_bypass(msg_type)" in text
+    assert "SPEC.default_message_type()" in text
+
+
+def test_new_type_in_the_source_propagates_to_every_consumer(spec):
+    """增类型跟随：往真源加一类 → CLI choices / 服务端校验表 / MCP schema /
+    conformance 用例全部自动跟随（四处同步，不改一行代码）。"""
+    raw = copy.deepcopy(spec.raw)
+    raw["message_types"].append({
+        "name": "broadcast",
+        "summary": "全员广播（本用例新增的类型）",
+        "opens_conversation": True,
+        "closes_conversation": False,
+        "bypasses_state_machine": False,
+        "tolerance": "strict",
+        "breaking": True,
+        "introduced": "4.4.0",
+    })
+    raw["state_machine"]["openers"].append("broadcast")
+    raw["state_machine"]["transitions"]["task"].append("broadcast")
+    raw["state_machine"]["transitions"]["broadcast"] = ["deliver"]
+    grown = ProtocolSpec(raw)
+
+    # ① CLI choices（本卡要替代的那份硬编码列表）
+    assert "broadcast" in grown.cli_choices()
+    # ② 服务端校验表：开新会话 / 转移 / 严格类型
+    assert grown.is_allowed(None, "broadcast")
+    assert grown.is_allowed("task", "broadcast")
+    assert grown.is_strict("broadcast")
+    # ③ MCP 工具 schema
+    enum = grown.mcp_tool_schema()["input_schema"]["properties"]["type"]["enum"]
+    assert "broadcast" in enum
+    # ④ conformance 用例
+    assert "broadcast" in {t for c in grown.conformance_cases() for t in c["types"]}
+    # 指纹随之改变，且握手帧带的是新指纹
+    assert grown.fingerprint != spec.fingerprint
+    assert grown.hello_payload()["contract_fingerprint"] == grown.fingerprint
+    # 回归：老类型语义不受影响
+    assert grown.alias_map == spec.alias_map
+    assert grown.feedback_limit == spec.feedback_limit
 
 
 # ═══════════════════════════════════════════════════════════════

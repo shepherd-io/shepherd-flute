@@ -94,6 +94,11 @@ python3 scripts/gen_protocol_artifacts.py          # 改完真源后重新生成
 python3 scripts/gen_protocol_artifacts.py --check  # 漂移检查
 ```
 
+**类型清单只允许存在一份**（真源）—— 产品代码里不许再出现手写类型表：
+服务端校验带 schema，CLI 的 choices 由 `ProtocolSpec.cli_choices()` 给出，
+守卫测试 `tests/test_protocol_spec.py::test_no_handwritten_type_list_residue`
+会在某行出现 ≥3 个带引号的类型名时拦下来。
+
 适配器侧只需要**回一句话**：
 
 ```json

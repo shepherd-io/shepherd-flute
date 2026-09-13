@@ -235,6 +235,14 @@ python3 scripts/gen_protocol_artifacts.py --check  # 漂移检查（CI / 提交�
 
 手工别改派生文件 —— 测试 `test_derived_artifacts_match_the_checked_in_files` 会拦下来。
 
+**「类型清单只允许存在一份」**：仓库里任何产品代码（`server.py` / `db.py` /
+`protocol_spec.py` / `cli/flute` / `scripts/`）都不得自带第二份手写类型表，
+也不得手写「哪些类型会关闭会话」「哪个类型绕过状态机」「缺省类型是什么」——
+这些一律从真源派生（`ProtocolSpec.closing_types()` / `.is_bypass()` /
+`.default_message_type()` / `.cli_choices()`）。守卫测试
+`test_no_handwritten_type_list_residue` 会在产品代码某行出现 ≥3 个带引号的
+类型名时直接失败 —— 上一版就是 CLI 里那份硬编码列表漏改才出的事。
+
 ---
 
 ## 九、老客户端怎么退化（不得报错）

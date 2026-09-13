@@ -209,13 +209,17 @@ def _find_open_duplicate_request(conn, sender: str, channel_id: str, content: st
     norm = _normalize_content(content)
     if not norm:
         return None
+    # 会话「已闭合」的类型列表由真源生成（不再手写闭合类型清单）——
+    # 升级改类型时这里自动跟随，见 protocol_spec.ProtocolSpec.closing_types()。
+    closing = tuple(SPEC.closing_types())
+    marks = ", ".join("?" for _ in closing)
     rows = conn.execute(
         "SELECT c.conversation_id, m.content FROM flute_conversations c "
         "JOIN flute_messages m ON m.conversation_id = c.conversation_id "
         "AND m.msg_type = 'request' "
         "WHERE c.msg_type = 'request' AND c.initiator = ? AND c.channel_id = ? "
-        "AND COALESCE(c.last_type, '') NOT IN ('deliver', 'done', 'answer')",
-        (sender, channel_id)
+        f"AND COALESCE(c.last_type, '') NOT IN ({marks})",
+        (sender, channel_id, *closing)
     ).fetchall()
     for r in rows:
         if _normalize_content(r["content"]) == norm:
@@ -286,7 +290,8 @@ def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
         own_conn = True
 
     # chat bypasses state machine — but is not tracked here (caller filters).
-    if msg_type == "chat":
+    # v4.4: 绕过类型由真源判定（state_machine.bypass）。
+    if SPEC.is_bypass(msg_type):
         if own_conn:
             conn.close()
         return (True, "")
@@ -1078,7 +1083,7 @@ class FluteHandler(BaseHTTPRequestHandler):
         content = body.get("content", "").strip()
         # v2.3 (+ v4.3: `deliver`, with `done` kept as a deprecated alias):
         # accept `type`, fall back to msg_type.
-        msg_type = body.get("type", body.get("msg_type", "chat"))
+        msg_type = body.get("type", body.get("msg_type", SPEC.default_message_type()))
         story_id = body.get("story_id", "")
         origin = body.get("origin", "")
 
@@ -1253,7 +1258,7 @@ class FluteHandler(BaseHTTPRequestHandler):
         content = body.get("content", "")
         # v2.3 (+ v4.3: `deliver`, with `done` kept as a deprecated alias):
         # accept `type`, fall back to msg_type.
-        msg_type = body.get("type", body.get("msg_type", "chat"))
+        msg_type = body.get("type", body.get("msg_type", SPEC.default_message_type()))
         story_id = body.get("story_id", "")
         origin = body.get("origin", "")
 
@@ -1307,7 +1312,8 @@ class FluteHandler(BaseHTTPRequestHandler):
         conn = get_connection()
         # A2A v4.1: channel endpoint now enforces the same state machine as
         # point-to-point. chat bypasses (allowed without tracking).
-        if msg_type != "chat":
+        # v4.4: 绕过类型由真源判定（state_machine.bypass）。
+        if not SPEC.is_bypass(msg_type):
             allowed, reason = _check_conversation_limit(conversation_id, msg_type, sender, channel_id, conn, content)
             if not allowed:
                 conn.close()

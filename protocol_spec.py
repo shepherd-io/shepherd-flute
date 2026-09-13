@@ -416,6 +416,28 @@ class ProtocolSpec:
         """strict = 服务端对该类型的「接收方未声明支持」严格拒绝。"""
         return self.types_by_name.get(msg_type, {}).get("tolerance") == "strict"
 
+    def closing_types(self) -> list:
+        """会关闭会话的类型（含 deprecated 别名）—— 「该会话是否已闭合」判定用。
+
+        server.py 的「未闭合重复需求兜底」SQL 用它生成 IN 列表，
+        不再手写闭合类型清单。
+        """
+        return [t["name"] for t in self.message_types if t.get("closes_conversation")]
+
+    def is_bypass(self, msg_type: str) -> bool:
+        """该类型是否绕过状态机（不落地为会话状态）—— 如 chat。"""
+        return (
+            msg_type in self.bypass
+            or self.canonical_type(msg_type) in self.bypass
+        )
+
+    def default_message_type(self) -> str:
+        """缺省消息类型 —— 取自 `fields` 里 msg_type 的 default（当前为 chat）。"""
+        for f in self.fields:
+            if f["name"] == "msg_type" and f.get("default"):
+                return str(f["default"])
+        return self.bypass[0] if self.bypass else ""
+
     def breaking_types(self) -> list:
         return [t["name"] for t in self.message_types if t.get("breaking")]
 
