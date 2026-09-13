@@ -38,7 +38,29 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
 from urllib.parse import urlparse, parse_qs
-from db import get_connection, init_db, DB_PATH
+from db import (
+    get_connection, init_db, DB_PATH,
+    get_adapter_state, list_adapter_states, begin_adapter_connection,
+    record_adapter_negotiation, record_undeliverable,
+)
+
+# ── 协议真源（v4.4）─────────────────────────────────────────────
+# spec/protocol.yaml 是消息类型集 / 字段与必填 / 状态机转移 / 端点与传输的
+# 唯一真源。server.py 不再自带第二份类型表：类型集、状态机、拒绝文案、
+# 反馈上限全部从这里取（一处改，四处同步）。
+import protocol_spec
+from protocol_spec import (
+    HELLO_ACK_EVENT, PROTOCOL_STATUS_EVENT, STATUS_UNNEGOTIATED,
+    normalize_hello_ack,
+)
+
+try:
+    SPEC = protocol_spec.get_spec()
+except Exception as _spec_err:  # pragma: no cover - 缺真源即无法启动
+    raise SystemExit(
+        f"[flute] 无法加载协议真源 {protocol_spec.SPEC_PATH}: {_spec_err}\n"
+        "       spec/protocol.yaml 是必需文件（协议唯一真源）。"
+    )
 
 # ── Delayed send queue (single worker thread) ─────────
 # Items: (send_at_ts, target_type, target_id, message_json_str, dedup_key)
@@ -210,7 +232,8 @@ def _generate_conv_id(sender: str) -> str:
 
 
 # A2A v4.1: feedback hard limit (replaces v3.0 task 6-round limit).
-MAX_FEEDBACK = 3
+# v4.4: 取值来自协议真源（spec/protocol.yaml · state_machine.feedback_limit）
+MAX_FEEDBACK = SPEC.feedback_limit
 
 # ── A2A v4.3: `deliver` (交付结果) ──────────────────────────────
 # The message type was historically called `done`, which collided with the
@@ -224,8 +247,11 @@ MAX_FEEDBACK = 3
 # Deliberately NOT canonicalised on write: a message sent as `done` is stored
 # and echoed back as `done`.  Rewriting the value server-side would break
 # existing consumers (and their tests) that still match on `done`.
+# v4.4: 主名 / 别名 / 转移表全部由 spec/protocol.yaml 派生。
 DELIVER = "deliver"
-DELIVER_ALIASES = ("deliver", "done")  # primary first; `done` = deprecated
+DELIVER_ALIASES = tuple(
+    [DELIVER] + [a for a, canonical in SPEC.alias_map.items() if canonical == DELIVER]
+)  # primary first; `done` = deprecated
 
 
 def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
@@ -273,10 +299,11 @@ def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
     if not row:
         # New conversation — task (story mainline), query (stateless ask) or
         # request (ask the peer to schedule it) may open it.
-        if msg_type not in ("task", "query", "request"):
+        # v4.4: 可开启会话的类型来自协议真源（spec/protocol.yaml · state_machine.openers）
+        if msg_type not in SPEC.openers:
             if own_conn:
                 conn.close()
-            return (False, "新对话只能用 task(协作)、query(咨询) 或 request(提需求) 开启")
+            return (False, SPEC.opener_rejection())
 
         # §6.4 duplicate-request guard: same peer + unclosed request + same
         # content → refuse.  No time window (semantic duplicate, not echo).
@@ -302,42 +329,22 @@ def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
     last_type = row["last_type"] or row["msg_type"]
     feedback_count = row["feedback_count"] or 0
 
-    # ── State machine transition table ──
+    # ── State machine transition table（真源：spec/protocol.yaml）──
     # A2A v4.3: `deliver` with `done` as a deprecated alias — the two names are
-    # ONE class here, so every row below accepts both (交术语改名不改语义).
-    allowed = False
-    reason = ""
-
-    if last_type == "task":
-        allowed = msg_type in ("feedback",) + DELIVER_ALIASES
-        reason = "收到任务后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复"
-    elif last_type == "request":
-        allowed = msg_type in ("feedback",) + DELIVER_ALIASES
-        reason = "收到需求后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复"
-    elif last_type == "feedback":
-        allowed = (msg_type == "reply")
-        reason = "收到反馈后请用 reply 明确回答"
-    elif last_type == "reply":
-        allowed = msg_type in ("feedback",) + DELIVER_ALIASES
-        reason = "收到回复后请用 deliver 交付或 feedback 提出新问题"
-    elif last_type == "query":
-        allowed = (msg_type == "answer")
-        reason = "收到咨询后请用 answer 回复一次"
-    elif last_type == "answer":
-        allowed = False
-        reason = "咨询对话已通过 answer 关闭"
-    elif last_type in DELIVER_ALIASES:
-        allowed = False
-        reason = "对话已通过 deliver 交付关闭（done 为兼容别名）"
+    # ONE class here, so every row accepts both (交术语改名不改语义).
+    # v4.4: 表本身与拒绝文案都取自协议真源；未知状态仍保守按「已关闭」处理。
+    if SPEC.state_known(last_type):
+        allowed = SPEC.is_allowed(last_type, msg_type)
+        reason = SPEC.rejection_for(last_type)
     else:
         # Unknown/legacy state — treat as closed to be safe.
         allowed = False
-        reason = "对话状态未知，无法继续"
+        reason = SPEC.rejection_for("unknown")
 
     # feedback hard limit (v4.1: replaces task 6-round limit)
     if allowed and msg_type == "feedback" and feedback_count >= MAX_FEEDBACK:
         allowed = False
-        reason = f"反馈已达上限({MAX_FEEDBACK}次)，请基于已有信息用 deliver 提交"
+        reason = SPEC.feedback_limit_rejection()
 
     if not allowed:
         if own_conn:
@@ -415,6 +422,129 @@ def _notify_channel(channel_id: str, message: dict):
         if agent_id == sender:
             continue
         _enqueue_delayed(agent_id, message)
+
+
+def _recipients_for_channel(channel_id: str, sender: str) -> list:
+    """该频道/私聊的接收方 agent_id 列表（不含发送方）。"""
+    if channel_id.startswith("dm:"):
+        parts = channel_id.split(":")
+        if len(parts) >= 5:
+            agent_a = f"{parts[1]}:{parts[2]}"
+            agent_b = f"{parts[3]}:{parts[4]}"
+            return [agent_b if sender == agent_a else agent_a]
+        return []
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT agent_id FROM flute_members WHERE channel_id = ?", (channel_id,)
+    ).fetchall()
+    conn.close()
+    return [r["agent_id"] for r in rows if r["agent_id"] != sender]
+
+
+# ═══════════════════════════════════════════════════════════════
+#  v4.4 协议协商 · 握手 / 差集回算 / 投递能力预检
+#  真源：spec/protocol.yaml · 模型说明：docs/protocol-negotiation.md
+# ═══════════════════════════════════════════════════════════════
+
+def _negotiated_claims(conn, agent_id: str):
+    """该 agent **本次连接**声明的类型集；未协商返回 None（→ 宽容旧行为）。"""
+    state = get_adapter_state(agent_id, conn=conn)
+    if state and state.get("claims_active"):
+        return state.get("claimed_types") or [], state
+    return None, state
+
+
+def handle_hello_ack(agent_id: str, ack: dict) -> dict:
+    """客户端握手 → 服务端回算差集与定级 → 落库 → 返回 protocol_status 负载。
+
+    差集必须由服务端算：服务端是**唯一知道全集的地方**，也让客户端不必各自
+    再写一份比对逻辑（复制知识）。
+    """
+    state = get_adapter_state(agent_id) or {}
+    report = SPEC.evaluate_client(
+        claimed_types=ack.get("claimed_types"),
+        contract_fingerprint=ack.get("contract_fingerprint"),
+        protocol_version=ack.get("protocol_version"),
+        adapter_name=ack.get("adapter_name", ""),
+        adapter_version=ack.get("adapter_version", ""),
+        undeliverable=state.get("undeliverable") or {},
+    )
+    report["claims_declared"] = ack.get("claimed_types") is not None
+    record_adapter_negotiation(
+        agent_id,
+        adapter_name=ack.get("adapter_name", ""),
+        adapter_version=ack.get("adapter_version", ""),
+        protocol_version=ack.get("protocol_version", ""),
+        contract_fingerprint=ack.get("contract_fingerprint", ""),
+        claimed_types=ack.get("claimed_types") or [],
+        status=report["status"],
+        change_class=report["change_class"],
+        missing_types=report["missing_types"],
+        extra_types=report["extra_types"],
+        responsibility=report["responsibility"],
+        fix_hint=report["fix_hint"],
+    )
+    name = ack.get("adapter_name") or "unknown"
+    ver = ack.get("adapter_version") or "unknown"
+    report["diagnose_url"] = f"/api/v1/diagnose?adapter={name}&version={ver}"
+    print(
+        f"[flute] handshake: {agent_id} adapter={name} {ver} "
+        f"status={report['status']} class={report['change_class']} "
+        f"missing={report['missing_types']} extra={report['extra_types']}"
+    )
+    return report
+
+
+def precheck_delivery_batch(conn, msg_type: str, recipients) -> dict:
+    """投递能力预检（设计 v1.1 §五第 4 条：价值最高的一项）。
+
+    对每个接收方用**它自己声明的 claimed_types** 校验：
+
+    * 未协商 → 不知道能力 → 宽容（老客户端不得被拒）
+    * 已声明且含该类型 → 正常
+    * 已声明但不含 + 该类型为 strict → 不可投递（回报发送方「对方收不到」）
+    * 已声明但不含 + 该类型为 legacy → 宽容投递，但记账
+
+    返回 ``{"blocked": (agent_id, state) | None, "account": [agent_id], "refused": [agent_id]}``
+    """
+    blocked, account, refused = None, [], []
+    for agent_id in recipients:
+        claims, state = _negotiated_claims(conn, agent_id)
+        decision = SPEC.precheck_delivery(msg_type, claims)
+        if decision["decision"] == "refused_strict":
+            refused.append(agent_id)
+            if blocked is None:
+                blocked = (agent_id, state or {})
+        elif decision["account"]:
+            account.append(agent_id)
+    return {"blocked": blocked, "account": account, "refused": refused}
+
+
+def undeliverable_payload(msg_type: str, recipient_label: str, agent_id: str, state: dict) -> dict:
+    """「对方收不到」的回报体 —— 发送方不该傻等。"""
+    adapter_name = (state or {}).get("adapter_name") or "unknown"
+    adapter_version = (state or {}).get("adapter_version") or "unknown"
+    missing = (state or {}).get("missing_types") or [msg_type]
+    profile = SPEC.adapter_profile(adapter_name)
+    min_version = profile.get("min_supported_version") or SPEC.version
+    return {
+        "error": "undeliverable_type",
+        "reason": SPEC.undeliverable_reason(
+            msg_type=msg_type, recipient=recipient_label,
+            adapter_version=adapter_version, missing_types=missing,
+        ),
+        "recipient": recipient_label,
+        "recipient_agent_id": agent_id,
+        "msg_type": msg_type,
+        "recipient_adapter_name": adapter_name,
+        "recipient_adapter_version": adapter_version,
+        "recipient_missing_types": missing,
+        "fix_hint": (
+            f"让对方把 {adapter_name} 适配器升级到 >= {min_version}，"
+            f"或改走 CLI / MCP 兜底通道。差异清单见 "
+            f"/api/v1/diagnose?adapter={adapter_name}&version={adapter_version}"
+        ),
+    }
 
 
 class FluteHandler(BaseHTTPRequestHandler):
@@ -542,6 +672,14 @@ class FluteHandler(BaseHTTPRequestHandler):
         if parts[0] == "messages" and len(parts) >= 3 and parts[1] == "sender":
             return self._get_messages_by_sender(parts[2], qs)
 
+        # /api/v1/protocol  (v4.4: 协议真源 / 指纹 / MCP schema)
+        if parts[0] == "protocol":
+            return self._get_protocol()
+
+        # /api/v1/diagnose?adapter=<name>&version=<v>  (v4.4: 差异清单 + 修复项)
+        if parts[0] == "diagnose":
+            return self._diagnose(qs)
+
         # /api/v1/agents  or  /api/v1/agents?name=xxx
         if parts[0] == "agents":
             return self._list_agents(qs)
@@ -621,8 +759,57 @@ class FluteHandler(BaseHTTPRequestHandler):
     # ═══════════════════════════════════════════════════════
     #  /api/v1/agents
     # ═══════════════════════════════════════════════════════
+    def _protocol_state_for(self, agent_id, adapter_states):
+        """运维视角的协议状态（v4.4：一眼看出谁该升级）。"""
+        state = adapter_states.get(agent_id)
+        if not state:
+            return {
+                "status": STATUS_UNNEGOTIATED,
+                "negotiated": False,
+                "adapter_name": "",
+                "adapter_version": "",
+                "protocol_version": "",
+                "contract_fingerprint": "",
+                "change_class": "",
+                "responsibility": "",
+                "missing_types": [],
+                "extra_types": [],
+                "undeliverable": {},
+                "undeliverable_total": 0,
+                "fix_hint": "该客户端从未握手（未协商）：不清楚其适配器支持哪些类型。",
+                "updated_at": None,
+            }
+        undeliverable = state.get("undeliverable") or {}
+        status = state.get("status") or STATUS_UNNEGOTIATED
+        fix_hint = state.get("fix_hint") or ""
+        if not fix_hint and status == STATUS_UNNEGOTIATED:
+            fix_hint = ("该客户端未协商（连接时未上报适配器能力）：无法判断它支持哪些类型，"
+                        "服务端按旧行为宽容投递。让它升级适配器并在首帧回 hello_ack。")
+        return {
+            "status": status,
+            "negotiated": bool(state.get("claims_active")),
+            "adapter_name": state.get("adapter_name") or "",
+            "adapter_version": state.get("adapter_version") or "",
+            "protocol_version": state.get("protocol_version") or "",
+            "contract_fingerprint": state.get("contract_fingerprint") or "",
+            "change_class": state.get("change_class") or "",
+            "responsibility": state.get("responsibility") or "",
+            "missing_types": state.get("missing_types") or [],
+            "extra_types": state.get("extra_types") or [],
+            "claimed_types": state.get("claimed_types") or [],
+            "undeliverable": undeliverable,
+            "undeliverable_total": sum(int(v) for v in undeliverable.values()),
+            "fix_hint": fix_hint,
+            "updated_at": state.get("updated_at"),
+        }
+
     def _list_agents(self, qs):
-        """List registered agents. Optional ?name=xxx filter."""
+        """List registered agents. Optional ?name=xxx filter.
+
+        v4.4：每条记录附 ``protocol`` —— 适配器版本与协议状态（协商结果 /
+        缺失类型 / 未处理记账），运维界面据此看出谁该升级。
+        """
+        adapter_states = list_adapter_states()
         conn = get_connection()
         name_filter = qs.get("name", [None])[0]
         if name_filter:
@@ -630,25 +817,82 @@ class FluteHandler(BaseHTTPRequestHandler):
                 "SELECT agent_id, display_name, framework, created_at FROM flute_agents WHERE display_name = ?",
                 (name_filter,)
             ).fetchone()
-            conn.close()
             if not row:
+                conn.close()
                 return self._send_error(404, f"Agent '{name_filter}' not found")
-            return self._send_json(dict(row))
-        else:
-            rows = conn.execute(
-                "SELECT agent_id, display_name, framework, created_at FROM flute_agents ORDER BY display_name"
-            ).fetchall()
+            d = dict(row)
+            online = conn.execute(
+                "SELECT 1 FROM flute_connections WHERE agent_id = ?", (d["agent_id"],)
+            ).fetchone()
             conn.close()
-            # Also include online status
-            result = []
-            conn2 = get_connection()
-            online = {r["agent_id"] for r in conn2.execute("SELECT agent_id FROM flute_connections").fetchall()}
-            conn2.close()
-            for r in rows:
-                d = dict(r)
-                d["online"] = d["agent_id"] in online
-                result.append(d)
-            return self._send_json(result)
+            d["online"] = online is not None
+            d["protocol"] = self._protocol_state_for(d["agent_id"], adapter_states)
+            return self._send_json(d)
+
+        rows = conn.execute(
+            "SELECT agent_id, display_name, framework, created_at FROM flute_agents ORDER BY display_name"
+        ).fetchall()
+        online = {r["agent_id"] for r in conn.execute("SELECT agent_id FROM flute_connections").fetchall()}
+        conn.close()
+        result = []
+        for r in rows:
+            d = dict(r)
+            d["online"] = d["agent_id"] in online
+            d["protocol"] = self._protocol_state_for(d["agent_id"], adapter_states)
+            result.append(d)
+        return self._send_json(result)
+
+    # ── v4.4: GET /api/v1/protocol ─────────────────────────
+    def _get_protocol(self):
+        """协议真源（与 WS 首帧 hello 同源）—— 供 MCP / CLI / 运维消费。"""
+        payload = SPEC.hello_payload()
+        payload["spec_path"] = os.path.relpath(SPEC.path, os.path.dirname(os.path.abspath(__file__)))
+        payload["mcp_tool_schema"] = SPEC.mcp_tool_schema()
+        payload["strict_types"] = [t["name"] for t in SPEC.message_types if t.get("tolerance") == "strict"]
+        payload["breaking_types"] = SPEC.breaking_types()
+        payload["agents_url"] = "/api/v1/agents"
+        return self._send_json(payload)
+
+    # ── v4.4: GET /api/v1/diagnose ─────────────────────────
+    def _diagnose(self, qs):
+        """按适配器名与版本给出：缺失类型 / conformance 用例 / 修复项。
+
+        目的：**别让每只羊重复付一次定位成本**（设计 §5.5）。
+        """
+        adapter = (qs.get("adapter", [""])[0] or "").strip()
+        version = (qs.get("version", [""])[0] or "").strip()
+        if not adapter and not version:
+            return self._send_error(400, "adapter 与 version 至少给一个，例如 /api/v1/diagnose?adapter=hermes&version=4.1.0")
+        if version and not re.fullmatch(r"\d+(\.\d+)*", version):
+            return self._send_error(400, f"version 需为 semver 形式（收到 {version!r}）")
+
+        # 若该适配器当前已握手，用实测声明（比按版本猜更准）
+        claimed, state = None, None
+        if adapter:
+            for agent_id, st in list_adapter_states().items():
+                if (st.get("adapter_name") or "") == adapter and st.get("claims_active"):
+                    claimed, state = st.get("claimed_types") or [], st
+                    break
+        if not version and state:
+            version = state.get("adapter_version") or ""
+
+        payload = SPEC.diagnose(
+            adapter=adapter, version=version, claimed_types=claimed,
+            contract_fingerprint=(state or {}).get("contract_fingerprint", ""),
+        )
+        payload["negotiated"] = claimed is not None
+        payload["negotiated_agent_id"] = state.get("agent_id") if state else None
+        payload["reported_adapter_version"] = (state or {}).get("adapter_version", "")
+        oldest = min((str(e["since_version"]) for e in SPEC.change_log), key=protocol_spec.version_key, default=SPEC.version)
+        payload["change_log_coverage_since"] = oldest
+        if version and protocol_spec.version_key(version) < protocol_spec.version_key(oldest):
+            payload["version_too_old"] = True
+            payload["fix_options"].append({
+                "kind": "handshake",
+                "text": f"版本 {version} 早于变更日志覆盖范围（{oldest}）：建议直接升级适配器并让它在首帧上报 claimed_types，"
+                        "由服务端回算精确差集。",
+            })
+        return self._send_json(payload)
 
     def _register_agent(self, body):
         """Register a new agent. Requires admin token in header."""
@@ -883,6 +1127,17 @@ class FluteHandler(BaseHTTPRequestHandler):
         ).fetchone()
         recipient_online = online_row is not None
 
+        # ── v4.4 投递能力预检（设计 v1.1 §五·第 4 条）──
+        # 用**接收方自己声明的** claimed_types 校验；strict 类型不可投递时
+        # 立刻回报发送方「对方收不到」，不让它傻等。
+        precheck = precheck_delivery_batch(conn, msg_type, [target_agent_id])
+        if precheck["blocked"]:
+            blocked_id, blocked_state = precheck["blocked"]
+            conn.close()
+            return self._send_json(
+                undeliverable_payload(msg_type, to_name, blocked_id, blocked_state), 409
+            )
+
         # Store message with to_name for bridge display
         msg_channel = f"dm:{min(sender, target_agent_id)}:{max(sender, target_agent_id)}"
         conversation_id = body.get("conversation_id", "")
@@ -907,6 +1162,11 @@ class FluteHandler(BaseHTTPRequestHandler):
         msg_id = cursor.lastrowid
         row = conn.execute("SELECT * FROM flute_messages WHERE id = ?", (msg_id,)).fetchone()
         conn.commit()
+
+        # v4.4 宽容但记账：类型不在接收方声明内（且非 strict）→ 照投，但记一笔，
+        # 供该客户端的会话注入报告「有 N 条未处理消息（类型 X，原因：适配器旧）」。
+        for _acct_id in precheck["account"]:
+            record_undeliverable(_acct_id, msg_type, conn=conn)
         conn.close()
 
         msg_dict = dict(row)
@@ -917,14 +1177,22 @@ class FluteHandler(BaseHTTPRequestHandler):
         # Push to target agent via delayed queue
         _enqueue_delayed(target_agent_id, msg_dict)
 
-        return self._send_json({
+        response = {
             "message_id": msg_id,
             "status": msg_dict["delivery_status"],
             "recipient": to_name,
             "recipient_online": recipient_online,
             "conversation_id": conversation_id,
             "dm": True,
-        }, 201)
+        }
+        if precheck["account"]:
+            response["delivery_advisory"] = {
+                "msg_type": msg_type,
+                "recipients": precheck["account"],
+                "note": "接收方适配器未声明支持该类型（历史类型保持宽容投递）；"
+                        "已计入其未处理记账，并会在其协议状态里报告。",
+            }
+        return self._send_json(response, 201)
 
     # ═══════════════════════════════════════════════════════
     #  LEGACY ENDPOINTS (v1.0, preserved)
@@ -1012,6 +1280,27 @@ class FluteHandler(BaseHTTPRequestHandler):
         if _check_echo(sender, content):
             return self._send_json({"status": "echo_skipped"}, 200)
 
+        # ── v4.4 投递能力预检 ──
+        # 私聊（单一接收方）→ 不可投递即拒（回报发送方）；
+        # 频道广播（多接收方）→ 不能因一个成员旧就拒发全员，改为记账 + 回执提醒。
+        recipients = _recipients_for_channel(channel_id, sender)
+        precheck = {"blocked": None, "account": [], "refused": []}
+        if recipients:
+            _pc = get_connection()
+            precheck = precheck_delivery_batch(_pc, msg_type, recipients)
+            _pc.close()
+        if channel_id.startswith("dm:") and len(recipients) == 1 and precheck["blocked"]:
+            blocked_id, blocked_state = precheck["blocked"]
+            _lc = get_connection()
+            _row = _lc.execute(
+                "SELECT display_name FROM flute_agents WHERE agent_id = ?", (blocked_id,)
+            ).fetchone()
+            _lc.close()
+            label = _row["display_name"] if _row else blocked_id
+            return self._send_json(
+                undeliverable_payload(msg_type, label, blocked_id, blocked_state), 409
+            )
+
         conversation_id = body.get("conversation_id", "")
         if not conversation_id:
             conversation_id = _generate_conv_id(sender)
@@ -1057,6 +1346,9 @@ class FluteHandler(BaseHTTPRequestHandler):
                         "UPDATE flute_messages SET to_name=? WHERE id=?",
                         (to_name, msg_id)
                     )
+        # v4.4 宽容但记账（频道广播场景同样适用于历史类型）
+        for _acct_id in precheck["account"]:
+            record_undeliverable(_acct_id, msg_type, conn=conn)
         conn.commit()
         conn.close()
 
@@ -1065,6 +1357,26 @@ class FluteHandler(BaseHTTPRequestHandler):
 
         _notify_channel(channel_id, msg_dict)
 
+        if precheck["account"]:
+            msg_dict["delivery_advisory"] = {
+                "msg_type": msg_type,
+                "recipients": precheck["account"],
+                "note": "部分接收方适配器未声明支持该类型（历史类型保持宽容投递）；已记账。",
+            }
+        elif precheck["refused"]:
+            # 广播里有人是 strict 类型不可投递：频道端**不拒发**（一个成员旧不该
+            # 拦住全员），但必须把「这几位收不到」明确回报给发送方 —— 静默丢投递
+            # 正是本次故障的根因（设计 v1.1 §五第 4 条）。
+            msg_dict["delivery_advisory"] = {
+                "msg_type": msg_type,
+                "recipients": list(precheck["refused"]),
+                "strict_refused": True,
+                "note": (
+                    "广播已发出，但以下成员的适配器未声明支持该类型"
+                    "（strict）→ 他们收不到这条消息；请让其升级适配器后重发，"
+                    "差异清单见 /api/v1/diagnose。"
+                ),
+            }
         return self._send_json(msg_dict, 201)
 
     def _get_messages(self, channel_id, qs):
@@ -1223,10 +1535,23 @@ async def _ws_handler(websocket, path=None):
 
     print(f"[flute] WS connected: {agent_id} ({display_name})")
 
-    # Send connected event
+    # v4.4: 记录「本次连接尚未协商」—— 老客户端不握手时服务端也不报错，
+    # 但状态可查（/api/v1/agents 里 status=unnegotiated）。
+    begin_adapter_connection(agent_id)
+
+    # v4.4: 连接首帧下发 hello（协议版本 / 类型集 / 状态机 / 别名 / 契约指纹）。
+    # 兼容性说明：hello 挂在既有 `connected` 帧的 data 里，而不是单独发一帧
+    # 新 event —— 既有适配器（Hermes / Shepherd）对未知 event 帧会退化成
+    # 「缺 type 的 chat」去解析，单独发帧会给线上网关制造假消息。
     await websocket.send(json.dumps({
         "event": "connected",
-        "data": {"agent_id": agent_id, "display_name": display_name}
+        "data": {
+            "agent_id": agent_id,
+            "display_name": display_name,
+            "protocol_version": SPEC.version,
+            "contract_fingerprint": SPEC.fingerprint,
+            "hello": SPEC.hello_payload(),
+        },
     }, ensure_ascii=False))
 
     # Replay pending messages
@@ -1281,6 +1606,41 @@ async def _ws_handler(websocket, path=None):
 
     pump_task = asyncio.create_task(pump_messages())
 
+    # v4.4: 入站帧读取任务 —— 只处理 hello_ack（握手），其余帧忽略。
+    # 之前 WS 是单向的（服务端只发），协议协商需要客户端能回一句话。
+    async def read_frames():
+        while True:
+            try:
+                raw = await websocket.recv()
+            except websockets.ConnectionClosed:
+                break
+            except Exception:
+                break
+            if isinstance(raw, (bytes, bytearray)):
+                try:
+                    raw = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+            try:
+                data = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            ack = normalize_hello_ack(data)
+            if ack is None:
+                continue  # 非握手帧：忽略（保持既有单向行为不变）
+            try:
+                report = handle_hello_ack(agent_id, ack)
+                await websocket.send(json.dumps({
+                    "event": PROTOCOL_STATUS_EVENT,
+                    "data": report,
+                }, ensure_ascii=False))
+            except websockets.ConnectionClosed:
+                break
+            except Exception as exc:  # 握手失败不能弄死连接
+                print(f"[flute] handshake error for {agent_id}: {exc!r}")
+
+    read_task = asyncio.create_task(read_frames())
+
     # Store queue so _ws_notify_agent can push to it
     with _ws_lock:
         # Use a separate dict to track queues per agent_id
@@ -1292,6 +1652,7 @@ async def _ws_handler(websocket, path=None):
         pass
     finally:
         pump_task.cancel()
+        read_task.cancel()
         with _ws_lock:
             # Pop old connection; keep newer connection if a reconnect happened
             if _ws_connections.get(agent_id) is websocket:

@@ -27,6 +27,10 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER_PY = os.path.join(REPO_ROOT, "server.py")
 ADMIN_TOKEN_FILE = os.path.join(REPO_ROOT, ".admin_token")
 
+# 仓库根目录上 sys.path —— 协议真源 protocol_spec 在根目录（v4.4）
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
 # Three peers used throughout the suite.
 AGENT_A = "test:a"
 AGENT_B = "test:b"
@@ -99,6 +103,7 @@ def flute(tmp_path_factory):
     data_dir = tmp_path_factory.mktemp("flute-data")
     http_port = _free_port()
     ws_port = _free_port()
+    _PORTS["http"], _PORTS["ws"] = http_port, ws_port
 
     env = dict(os.environ)
     env["FLUTE_DATA_DIR"] = str(data_dir)
@@ -158,6 +163,16 @@ def db(flute):
     conn.row_factory = sqlite3.Row
     yield conn
     conn.close()
+
+
+#: 服务实例实际使用的端口（fixture 用随机空闲端口启 WS，不能假设 http+1）
+_PORTS: dict = {}
+
+
+@pytest.fixture(scope="session")
+def ws_url(flute) -> str:
+    """协议协商测试用的 WS 端点。"""
+    return f"ws://127.0.0.1:{_PORTS['ws']}/ws"
 
 
 @pytest.fixture

@@ -1,0 +1,87 @@
+{
+  "name": "flute_send",
+  "description": "通过牧笛（Flute）向另一个智能体发送 A2A 消息。协议版本 4.3.0，契约指纹 sha256:39a7ed88b8ee72508dfa818a143eab5ac1296aa09d6bafd214ca3abe8fe870ab。类型集与状态机由 spec/protocol.yaml 生成，勿手改。",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "to": {
+        "type": "string",
+        "description": "点对点目标，可填 display_name 或 agent_id"
+      },
+      "content": {
+        "type": "string",
+        "description": "正文"
+      },
+      "type": {
+        "type": "string",
+        "enum": [
+          "chat",
+          "task",
+          "request",
+          "feedback",
+          "reply",
+          "deliver",
+          "query",
+          "answer",
+          "done"
+        ],
+        "default": "task",
+        "description": "消息类型语义：chat=FYI 或通知，完全绕过状态机（不校验、不计数）；task=分配任务，开启一轮协作（执行权在发送方）；request=提出需求，由接收方纳入其调度（调度权在接收方，不带 story_id）；feedback=有疑问，请求对方回复（上限见 state_machine.feedback_limit）；reply=明确回答一条 feedback；deliver=交付本次协作的结果（含失败），对话关闭；query=一次性咨询，不需要 story_id；answer=回答咨询，回复后对话关闭；done=deprecated 别名，与 deliver 完全等价（仅过渡期保留）"
+      },
+      "story_id": {
+        "type": "string",
+        "description": "关联的协作主线（可选；request 与 query 不应携带）"
+      },
+      "conversation_id": {
+        "type": "string",
+        "description": "会话标识，状态机的键；缺省时服务端生成"
+      }
+    },
+    "required": [
+      "to",
+      "content"
+    ],
+    "additionalProperties": false
+  },
+  "x-protocol": {
+    "protocol_version": "4.3.0",
+    "contract_fingerprint": "sha256:39a7ed88b8ee72508dfa818a143eab5ac1296aa09d6bafd214ca3abe8fe870ab",
+    "state_machine": {
+      "openers": [
+        "task",
+        "request",
+        "query"
+      ],
+      "transitions": {
+        "task": [
+          "feedback",
+          "deliver",
+          "done"
+        ],
+        "request": [
+          "feedback",
+          "deliver",
+          "done"
+        ],
+        "feedback": [
+          "reply"
+        ],
+        "reply": [
+          "feedback",
+          "deliver",
+          "done"
+        ],
+        "query": [
+          "answer"
+        ],
+        "answer": [],
+        "deliver": [],
+        "done": []
+      },
+      "feedback_limit": 3
+    },
+    "deprecated_aliases": [
+      "done"
+    ]
+  }
+}

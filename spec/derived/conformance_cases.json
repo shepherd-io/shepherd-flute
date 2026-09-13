@@ -1,0 +1,1231 @@
+{
+  "_generated": "本文件由 spec/protocol.yaml 生成，请勿手改。\nRegenerate: python3 scripts/gen_protocol_artifacts.py\n",
+  "protocol_version": "4.3.0",
+  "contract_fingerprint": "sha256:39a7ed88b8ee72508dfa818a143eab5ac1296aa09d6bafd214ca3abe8fe870ab",
+  "cases": [
+    {
+      "name": "new_conversation__chat",
+      "given": [],
+      "when": "chat",
+      "expect": "allowed",
+      "rule": "opener",
+      "reason": "可由该类型开启新会话",
+      "types": [
+        "chat"
+      ]
+    },
+    {
+      "name": "new_conversation__task",
+      "given": [],
+      "when": "task",
+      "expect": "allowed",
+      "rule": "opener",
+      "reason": "可由该类型开启新会话",
+      "types": [
+        "task"
+      ]
+    },
+    {
+      "name": "new_conversation__request",
+      "given": [],
+      "when": "request",
+      "expect": "allowed",
+      "rule": "opener",
+      "reason": "可由该类型开启新会话",
+      "types": [
+        "request"
+      ]
+    },
+    {
+      "name": "new_conversation__feedback",
+      "given": [],
+      "when": "feedback",
+      "expect": "rejected",
+      "rule": "opener",
+      "reason": "新对话只能用 task(协作)、query(咨询) 或 request(提需求) 开启",
+      "types": [
+        "feedback"
+      ]
+    },
+    {
+      "name": "new_conversation__reply",
+      "given": [],
+      "when": "reply",
+      "expect": "rejected",
+      "rule": "opener",
+      "reason": "新对话只能用 task(协作)、query(咨询) 或 request(提需求) 开启",
+      "types": [
+        "reply"
+      ]
+    },
+    {
+      "name": "new_conversation__deliver",
+      "given": [],
+      "when": "deliver",
+      "expect": "rejected",
+      "rule": "opener",
+      "reason": "新对话只能用 task(协作)、query(咨询) 或 request(提需求) 开启",
+      "types": [
+        "deliver"
+      ]
+    },
+    {
+      "name": "new_conversation__query",
+      "given": [],
+      "when": "query",
+      "expect": "allowed",
+      "rule": "opener",
+      "reason": "可由该类型开启新会话",
+      "types": [
+        "query"
+      ]
+    },
+    {
+      "name": "new_conversation__answer",
+      "given": [],
+      "when": "answer",
+      "expect": "rejected",
+      "rule": "opener",
+      "reason": "新对话只能用 task(协作)、query(咨询) 或 request(提需求) 开启",
+      "types": [
+        "answer"
+      ]
+    },
+    {
+      "name": "new_conversation__done",
+      "given": [],
+      "when": "done",
+      "expect": "rejected",
+      "rule": "opener",
+      "reason": "新对话只能用 task(协作)、query(咨询) 或 request(提需求) 开启",
+      "types": [
+        "done"
+      ]
+    },
+    {
+      "name": "task__then__chat",
+      "given": [
+        "task"
+      ],
+      "when": "chat",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "chat",
+        "task"
+      ]
+    },
+    {
+      "name": "task__then__task",
+      "given": [
+        "task"
+      ],
+      "when": "task",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到任务后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复",
+      "types": [
+        "task"
+      ]
+    },
+    {
+      "name": "task__then__request",
+      "given": [
+        "task"
+      ],
+      "when": "request",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到任务后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复",
+      "types": [
+        "request",
+        "task"
+      ]
+    },
+    {
+      "name": "task__then__feedback",
+      "given": [
+        "task"
+      ],
+      "when": "feedback",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "feedback",
+        "task"
+      ]
+    },
+    {
+      "name": "task__then__reply",
+      "given": [
+        "task"
+      ],
+      "when": "reply",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到任务后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复",
+      "types": [
+        "reply",
+        "task"
+      ]
+    },
+    {
+      "name": "task__then__deliver",
+      "given": [
+        "task"
+      ],
+      "when": "deliver",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "deliver",
+        "task"
+      ]
+    },
+    {
+      "name": "task__then__query",
+      "given": [
+        "task"
+      ],
+      "when": "query",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到任务后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复",
+      "types": [
+        "query",
+        "task"
+      ]
+    },
+    {
+      "name": "task__then__answer",
+      "given": [
+        "task"
+      ],
+      "when": "answer",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到任务后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复",
+      "types": [
+        "answer",
+        "task"
+      ]
+    },
+    {
+      "name": "task__then__done",
+      "given": [
+        "task"
+      ],
+      "when": "done",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "done",
+        "task"
+      ]
+    },
+    {
+      "name": "request__then__chat",
+      "given": [
+        "request"
+      ],
+      "when": "chat",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "chat",
+        "request"
+      ]
+    },
+    {
+      "name": "request__then__task",
+      "given": [
+        "request"
+      ],
+      "when": "task",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到需求后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复",
+      "types": [
+        "request",
+        "task"
+      ]
+    },
+    {
+      "name": "request__then__request",
+      "given": [
+        "request"
+      ],
+      "when": "request",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到需求后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复",
+      "types": [
+        "request"
+      ]
+    },
+    {
+      "name": "request__then__feedback",
+      "given": [
+        "request"
+      ],
+      "when": "feedback",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "feedback",
+        "request"
+      ]
+    },
+    {
+      "name": "request__then__reply",
+      "given": [
+        "request"
+      ],
+      "when": "reply",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到需求后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复",
+      "types": [
+        "reply",
+        "request"
+      ]
+    },
+    {
+      "name": "request__then__deliver",
+      "given": [
+        "request"
+      ],
+      "when": "deliver",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "deliver",
+        "request"
+      ]
+    },
+    {
+      "name": "request__then__query",
+      "given": [
+        "request"
+      ],
+      "when": "query",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到需求后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复",
+      "types": [
+        "query",
+        "request"
+      ]
+    },
+    {
+      "name": "request__then__answer",
+      "given": [
+        "request"
+      ],
+      "when": "answer",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到需求后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复",
+      "types": [
+        "answer",
+        "request"
+      ]
+    },
+    {
+      "name": "request__then__done",
+      "given": [
+        "request"
+      ],
+      "when": "done",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "done",
+        "request"
+      ]
+    },
+    {
+      "name": "feedback__then__chat",
+      "given": [
+        "task",
+        "feedback"
+      ],
+      "when": "chat",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "chat",
+        "feedback",
+        "task"
+      ]
+    },
+    {
+      "name": "feedback__then__task",
+      "given": [
+        "task",
+        "feedback"
+      ],
+      "when": "task",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到反馈后请用 reply 明确回答",
+      "types": [
+        "feedback",
+        "task"
+      ]
+    },
+    {
+      "name": "feedback__then__request",
+      "given": [
+        "task",
+        "feedback"
+      ],
+      "when": "request",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到反馈后请用 reply 明确回答",
+      "types": [
+        "feedback",
+        "request",
+        "task"
+      ]
+    },
+    {
+      "name": "feedback__then__feedback",
+      "given": [
+        "task",
+        "feedback"
+      ],
+      "when": "feedback",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到反馈后请用 reply 明确回答",
+      "types": [
+        "feedback",
+        "task"
+      ]
+    },
+    {
+      "name": "feedback__then__reply",
+      "given": [
+        "task",
+        "feedback"
+      ],
+      "when": "reply",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "feedback",
+        "reply",
+        "task"
+      ]
+    },
+    {
+      "name": "feedback__then__deliver",
+      "given": [
+        "task",
+        "feedback"
+      ],
+      "when": "deliver",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到反馈后请用 reply 明确回答",
+      "types": [
+        "deliver",
+        "feedback",
+        "task"
+      ]
+    },
+    {
+      "name": "feedback__then__query",
+      "given": [
+        "task",
+        "feedback"
+      ],
+      "when": "query",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到反馈后请用 reply 明确回答",
+      "types": [
+        "feedback",
+        "query",
+        "task"
+      ]
+    },
+    {
+      "name": "feedback__then__answer",
+      "given": [
+        "task",
+        "feedback"
+      ],
+      "when": "answer",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到反馈后请用 reply 明确回答",
+      "types": [
+        "answer",
+        "feedback",
+        "task"
+      ]
+    },
+    {
+      "name": "feedback__then__done",
+      "given": [
+        "task",
+        "feedback"
+      ],
+      "when": "done",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到反馈后请用 reply 明确回答",
+      "types": [
+        "done",
+        "feedback",
+        "task"
+      ]
+    },
+    {
+      "name": "reply__then__chat",
+      "given": [
+        "task",
+        "feedback",
+        "reply"
+      ],
+      "when": "chat",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "chat",
+        "feedback",
+        "reply",
+        "task"
+      ]
+    },
+    {
+      "name": "reply__then__task",
+      "given": [
+        "task",
+        "feedback",
+        "reply"
+      ],
+      "when": "task",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到回复后请用 deliver 交付或 feedback 提出新问题",
+      "types": [
+        "feedback",
+        "reply",
+        "task"
+      ]
+    },
+    {
+      "name": "reply__then__request",
+      "given": [
+        "task",
+        "feedback",
+        "reply"
+      ],
+      "when": "request",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到回复后请用 deliver 交付或 feedback 提出新问题",
+      "types": [
+        "feedback",
+        "reply",
+        "request",
+        "task"
+      ]
+    },
+    {
+      "name": "reply__then__feedback",
+      "given": [
+        "task",
+        "feedback",
+        "reply"
+      ],
+      "when": "feedback",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "feedback",
+        "reply",
+        "task"
+      ]
+    },
+    {
+      "name": "reply__then__reply",
+      "given": [
+        "task",
+        "feedback",
+        "reply"
+      ],
+      "when": "reply",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到回复后请用 deliver 交付或 feedback 提出新问题",
+      "types": [
+        "feedback",
+        "reply",
+        "task"
+      ]
+    },
+    {
+      "name": "reply__then__deliver",
+      "given": [
+        "task",
+        "feedback",
+        "reply"
+      ],
+      "when": "deliver",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "deliver",
+        "feedback",
+        "reply",
+        "task"
+      ]
+    },
+    {
+      "name": "reply__then__query",
+      "given": [
+        "task",
+        "feedback",
+        "reply"
+      ],
+      "when": "query",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到回复后请用 deliver 交付或 feedback 提出新问题",
+      "types": [
+        "feedback",
+        "query",
+        "reply",
+        "task"
+      ]
+    },
+    {
+      "name": "reply__then__answer",
+      "given": [
+        "task",
+        "feedback",
+        "reply"
+      ],
+      "when": "answer",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到回复后请用 deliver 交付或 feedback 提出新问题",
+      "types": [
+        "answer",
+        "feedback",
+        "reply",
+        "task"
+      ]
+    },
+    {
+      "name": "reply__then__done",
+      "given": [
+        "task",
+        "feedback",
+        "reply"
+      ],
+      "when": "done",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "done",
+        "feedback",
+        "reply",
+        "task"
+      ]
+    },
+    {
+      "name": "deliver__then__chat",
+      "given": [
+        "task",
+        "deliver"
+      ],
+      "when": "chat",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "chat",
+        "deliver",
+        "task"
+      ]
+    },
+    {
+      "name": "deliver__then__task",
+      "given": [
+        "task",
+        "deliver"
+      ],
+      "when": "task",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "deliver",
+        "task"
+      ]
+    },
+    {
+      "name": "deliver__then__request",
+      "given": [
+        "task",
+        "deliver"
+      ],
+      "when": "request",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "deliver",
+        "request",
+        "task"
+      ]
+    },
+    {
+      "name": "deliver__then__feedback",
+      "given": [
+        "task",
+        "deliver"
+      ],
+      "when": "feedback",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "deliver",
+        "feedback",
+        "task"
+      ]
+    },
+    {
+      "name": "deliver__then__reply",
+      "given": [
+        "task",
+        "deliver"
+      ],
+      "when": "reply",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "deliver",
+        "reply",
+        "task"
+      ]
+    },
+    {
+      "name": "deliver__then__deliver",
+      "given": [
+        "task",
+        "deliver"
+      ],
+      "when": "deliver",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "deliver",
+        "task"
+      ]
+    },
+    {
+      "name": "deliver__then__query",
+      "given": [
+        "task",
+        "deliver"
+      ],
+      "when": "query",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "deliver",
+        "query",
+        "task"
+      ]
+    },
+    {
+      "name": "deliver__then__answer",
+      "given": [
+        "task",
+        "deliver"
+      ],
+      "when": "answer",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "answer",
+        "deliver",
+        "task"
+      ]
+    },
+    {
+      "name": "deliver__then__done",
+      "given": [
+        "task",
+        "deliver"
+      ],
+      "when": "done",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "deliver",
+        "done",
+        "task"
+      ]
+    },
+    {
+      "name": "query__then__chat",
+      "given": [
+        "query"
+      ],
+      "when": "chat",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "chat",
+        "query"
+      ]
+    },
+    {
+      "name": "query__then__task",
+      "given": [
+        "query"
+      ],
+      "when": "task",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到咨询后请用 answer 回复一次",
+      "types": [
+        "query",
+        "task"
+      ]
+    },
+    {
+      "name": "query__then__request",
+      "given": [
+        "query"
+      ],
+      "when": "request",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到咨询后请用 answer 回复一次",
+      "types": [
+        "query",
+        "request"
+      ]
+    },
+    {
+      "name": "query__then__feedback",
+      "given": [
+        "query"
+      ],
+      "when": "feedback",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到咨询后请用 answer 回复一次",
+      "types": [
+        "feedback",
+        "query"
+      ]
+    },
+    {
+      "name": "query__then__reply",
+      "given": [
+        "query"
+      ],
+      "when": "reply",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到咨询后请用 answer 回复一次",
+      "types": [
+        "query",
+        "reply"
+      ]
+    },
+    {
+      "name": "query__then__deliver",
+      "given": [
+        "query"
+      ],
+      "when": "deliver",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到咨询后请用 answer 回复一次",
+      "types": [
+        "deliver",
+        "query"
+      ]
+    },
+    {
+      "name": "query__then__query",
+      "given": [
+        "query"
+      ],
+      "when": "query",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到咨询后请用 answer 回复一次",
+      "types": [
+        "query"
+      ]
+    },
+    {
+      "name": "query__then__answer",
+      "given": [
+        "query"
+      ],
+      "when": "answer",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "answer",
+        "query"
+      ]
+    },
+    {
+      "name": "query__then__done",
+      "given": [
+        "query"
+      ],
+      "when": "done",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "收到咨询后请用 answer 回复一次",
+      "types": [
+        "done",
+        "query"
+      ]
+    },
+    {
+      "name": "answer__then__chat",
+      "given": [
+        "query",
+        "answer"
+      ],
+      "when": "chat",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "answer",
+        "chat",
+        "query"
+      ]
+    },
+    {
+      "name": "answer__then__task",
+      "given": [
+        "query",
+        "answer"
+      ],
+      "when": "task",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "咨询对话已通过 answer 关闭",
+      "types": [
+        "answer",
+        "query",
+        "task"
+      ]
+    },
+    {
+      "name": "answer__then__request",
+      "given": [
+        "query",
+        "answer"
+      ],
+      "when": "request",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "咨询对话已通过 answer 关闭",
+      "types": [
+        "answer",
+        "query",
+        "request"
+      ]
+    },
+    {
+      "name": "answer__then__feedback",
+      "given": [
+        "query",
+        "answer"
+      ],
+      "when": "feedback",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "咨询对话已通过 answer 关闭",
+      "types": [
+        "answer",
+        "feedback",
+        "query"
+      ]
+    },
+    {
+      "name": "answer__then__reply",
+      "given": [
+        "query",
+        "answer"
+      ],
+      "when": "reply",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "咨询对话已通过 answer 关闭",
+      "types": [
+        "answer",
+        "query",
+        "reply"
+      ]
+    },
+    {
+      "name": "answer__then__deliver",
+      "given": [
+        "query",
+        "answer"
+      ],
+      "when": "deliver",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "咨询对话已通过 answer 关闭",
+      "types": [
+        "answer",
+        "deliver",
+        "query"
+      ]
+    },
+    {
+      "name": "answer__then__query",
+      "given": [
+        "query",
+        "answer"
+      ],
+      "when": "query",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "咨询对话已通过 answer 关闭",
+      "types": [
+        "answer",
+        "query"
+      ]
+    },
+    {
+      "name": "answer__then__answer",
+      "given": [
+        "query",
+        "answer"
+      ],
+      "when": "answer",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "咨询对话已通过 answer 关闭",
+      "types": [
+        "answer",
+        "query"
+      ]
+    },
+    {
+      "name": "answer__then__done",
+      "given": [
+        "query",
+        "answer"
+      ],
+      "when": "done",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "咨询对话已通过 answer 关闭",
+      "types": [
+        "answer",
+        "done",
+        "query"
+      ]
+    },
+    {
+      "name": "done__then__chat",
+      "given": [
+        "task",
+        "done"
+      ],
+      "when": "chat",
+      "expect": "allowed",
+      "rule": "transition",
+      "reason": "合法转移",
+      "types": [
+        "chat",
+        "done",
+        "task"
+      ]
+    },
+    {
+      "name": "done__then__task",
+      "given": [
+        "task",
+        "done"
+      ],
+      "when": "task",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "done",
+        "task"
+      ]
+    },
+    {
+      "name": "done__then__request",
+      "given": [
+        "task",
+        "done"
+      ],
+      "when": "request",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "done",
+        "request",
+        "task"
+      ]
+    },
+    {
+      "name": "done__then__feedback",
+      "given": [
+        "task",
+        "done"
+      ],
+      "when": "feedback",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "done",
+        "feedback",
+        "task"
+      ]
+    },
+    {
+      "name": "done__then__reply",
+      "given": [
+        "task",
+        "done"
+      ],
+      "when": "reply",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "done",
+        "reply",
+        "task"
+      ]
+    },
+    {
+      "name": "done__then__deliver",
+      "given": [
+        "task",
+        "done"
+      ],
+      "when": "deliver",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "deliver",
+        "done",
+        "task"
+      ]
+    },
+    {
+      "name": "done__then__query",
+      "given": [
+        "task",
+        "done"
+      ],
+      "when": "query",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "done",
+        "query",
+        "task"
+      ]
+    },
+    {
+      "name": "done__then__answer",
+      "given": [
+        "task",
+        "done"
+      ],
+      "when": "answer",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "answer",
+        "done",
+        "task"
+      ]
+    },
+    {
+      "name": "done__then__done",
+      "given": [
+        "task",
+        "done"
+      ],
+      "when": "done",
+      "expect": "rejected",
+      "rule": "transition",
+      "reason": "对话已通过 deliver 交付关闭（done 为兼容别名）",
+      "types": [
+        "done",
+        "task"
+      ]
+    },
+    {
+      "name": "feedback_limit__4th_rejected",
+      "given": [
+        "task",
+        "feedback",
+        "reply",
+        "feedback",
+        "reply",
+        "feedback",
+        "reply",
+        "feedback",
+        "reply"
+      ],
+      "when": "feedback",
+      "expect": "rejected",
+      "rule": "feedback_limit",
+      "reason": "反馈已达上限(3次)，请基于已有信息用 deliver 提交",
+      "types": [
+        "feedback",
+        "reply",
+        "task"
+      ]
+    }
+  ]
+}

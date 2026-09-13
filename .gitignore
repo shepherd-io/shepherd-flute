@@ -12,6 +12,8 @@ __pycache__/
 
 # Credentials / generated JSON
 *.json
+# …但协议派生产物是「契约的一部分」，必须随仓库分发（生成器 --check 会核对）
+!spec/derived/*.json
 
 # Redline 私有词表（分层设计：通用层随脚本分发，私有层外置不提交）
 scripts/redline-private.patterns

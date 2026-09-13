@@ -34,6 +34,23 @@ _cfg = _load_config()
 ENDPOINT = os.environ.get("FLUTE_ENDPOINT", _cfg.get("endpoint", "http://localhost:8765"))
 FLUTE_TOKEN = os.environ.get("FLUTE_TOKEN", _cfg.get("flute_token", ""))
 
+# ── 协议真源（v4.4）─────────────────────────────────────────
+# CLI 的 choices 与 help 由 spec/protocol.yaml 生成，不再手写第二份类型表
+# （一处改，四处同步）。单文件分发（脱离仓库）时退化为内置清单。
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+try:
+    from protocol_spec import get_spec as _get_spec  # noqa: E402
+    _SPEC = _get_spec()
+    TYPE_CHOICES = _SPEC.cli_choices()
+    TYPE_HELP = _SPEC.cli_type_help()
+except Exception:  # pragma: no cover - 真源不可达时保证 CLI 仍可用
+    _SPEC = None
+    TYPE_CHOICES = ["chat", "task", "request", "feedback", "reply",
+                    "deliver", "done", "query", "answer"]
+    TYPE_HELP = "消息类型 (默认: task；deliver=交付结果，done 为其兼容别名)"
+
 
 # ── 工具函数 ─────────────────────────────────────────────
 def _api(method, path, body=None):
@@ -139,6 +156,71 @@ def cmd_ack(args):
     print(f"✅ 已确认收到消息 {args.id} ({status_text})")
 
 
+def cmd_protocol(args):
+    """打印服务端的协议真源（类型集 / 状态机 / 契约指纹）。"""
+    status, data = _api("GET", "/protocol")
+    if status != 200:
+        _die(data.get("_error", f"HTTP {status}"))
+
+    print(f"  协议版本: {data.get('protocol_version')}")
+    print(f"  契约指纹: {data.get('contract_fingerprint')}")
+    print(f"  严格类型: {', '.join(data.get('strict_types', [])) or '-'}")
+    print("  消息类型:")
+    for t in data.get("message_types", []):
+        flag = []
+        if t.get("opens_conversation"):
+            flag.append("可开启会话")
+        if t.get("closes_conversation"):
+            flag.append("关闭会话")
+        if t.get("bypasses_state_machine"):
+            flag.append("绕过状态机")
+        if t.get("tolerance") == "strict":
+            flag.append("严格")
+        print(f"    {t['name']:<9} {t.get('summary', '')}"
+              + (f"  [{'/'.join(flag)}]" if flag else ""))
+    sm = data.get("state_machine", {})
+    print(f"  状态机: 开启={sm.get('openers')} 反馈上限={sm.get('feedback_limit')}")
+    for state, nxt in (sm.get("transitions") or {}).items():
+        print(f"    {state:<9} → {', '.join(nxt) if nxt else '(已关闭)'}")
+    aliases = data.get("deprecated_aliases") or []
+    if aliases:
+        print("  兼容别名: " + "; ".join(f"{a['alias']} → {a['canonical']}" for a in aliases))
+
+
+def cmd_diagnose(args):
+    """诊断适配器失配：缺失类型 / conformance 用例 / 修复项。"""
+    path = "/diagnose"
+    params = []
+    if args.adapter:
+        params.append(f"adapter={urllib.parse.quote(args.adapter)}")
+    if args.version:
+        params.append(f"version={urllib.parse.quote(args.version)}")
+    if params:
+        path += "?" + "&".join(params)
+
+    status, data = _api("GET", path)
+    if status != 200:
+        _die(data.get("_error", f"HTTP {status}"))
+
+    print(f"  适配器: {data.get('adapter') or '-'} {data.get('adapter_version') or ''}")
+    print(f"  服务端协议: {data.get('server_protocol')}  (缺失类型依据: {data.get('basis')})")
+    missing = data.get("missing_types") or []
+    print(f"  缺失类型: {', '.join(missing) if missing else '无 ✅'}")
+    cases = data.get("conformance_cases") or []
+    if cases:
+        print(f"  相关 conformance 用例 ({len(cases)}):")
+        for c in cases[:8]:
+            print(f"    - {c['name']}  expect={c['expect']}")
+        if len(cases) > 8:
+            print(f"    … 还有 {len(cases) - 8} 条")
+    print("  修复项:")
+    for i, opt in enumerate(data.get("fix_options") or [], 1):
+        loc = ""
+        if opt.get("file"):
+            loc = f"  [{opt['file']}:{opt.get('line')}]"
+        print(f"    {i}. [{opt.get('kind')}] {opt.get('text', '')}{loc}")
+
+
 # ── CLI 入口 ─────────────────────────────────────────────
 def main():
     parser = argparse.ArgumentParser(
@@ -157,11 +239,18 @@ def main():
                         help="发送者 agent_id (如 hermes:my-agent)")
     p_send.add_argument("-t", "--to", required=True, help="对方 display_name")
     p_send.add_argument("-y", "--type", default="task",
-                        choices=["chat", "task", "request", "feedback", "reply",
-                                 "deliver", "done", "query", "answer"],
-                        help="消息类型 (默认: task；deliver=交付结果，done 为其兼容别名)")
+                        choices=TYPE_CHOICES,
+                        help=TYPE_HELP)
     p_send.add_argument("-s", "--story", help="关联 Story ID")
     p_send.add_argument("content", help="消息内容")
+
+    # protocol（v4.4：看协议真源与指纹）
+    sub.add_parser("protocol", help="打印牧笛协议真源（类型集 / 状态机 / 契约指纹）")
+
+    # diagnose（v4.4：失配差异清单 + 修复项）
+    p_diag = sub.add_parser("diagnose", help="诊断适配器失配：缺失类型 / conformance 用例 / 修复项")
+    p_diag.add_argument("-a", "--adapter", default="", help="适配器名（如 hermes / shepherd）")
+    p_diag.add_argument("-v", "--version", default="", help="适配器实现的协议版本（如 4.1.0）")
 
     # status
     p_status = sub.add_parser("status", help="查询消息送达状态")
@@ -182,6 +271,8 @@ def main():
         "send": cmd_send,
         "status": cmd_status,
         "ack": cmd_ack,
+        "protocol": cmd_protocol,
+        "diagnose": cmd_diagnose,
     }
     commands[args.command](args)
 

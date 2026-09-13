@@ -95,6 +95,29 @@ CREATE TABLE IF NOT EXISTS flute_conversations (
 
 CREATE INDEX IF NOT EXISTS idx_conv_channel
     ON flute_conversations(channel_id, initiator);
+
+-- v4.4: 适配器协商记录（协议指纹 / 客户端声明的类型集 / 协议状态）
+-- 一行 = 一个 agent 最近一次连接所声明的适配器能力
+--   claims_active = 1 表示「本次连接已握手」，此时 claimed_types 才可作投递预检依据
+--   undeliverable = {msg_type: 条数} —— 「该类型该客户端不支持」的记账
+CREATE TABLE IF NOT EXISTS flute_adapters (
+    agent_id             TEXT PRIMARY KEY,
+    adapter_name         TEXT DEFAULT '',
+    adapter_version      TEXT DEFAULT '',
+    protocol_version     TEXT DEFAULT '',
+    contract_fingerprint TEXT DEFAULT '',
+    claimed_types        TEXT DEFAULT '[]',
+    claims_active        INTEGER DEFAULT 0,
+    status               TEXT DEFAULT 'unnegotiated',
+    change_class         TEXT DEFAULT '',
+    missing_types        TEXT DEFAULT '[]',
+    extra_types          TEXT DEFAULT '[]',
+    responsibility       TEXT DEFAULT '',
+    fix_hint             TEXT DEFAULT '',
+    undeliverable        TEXT DEFAULT '{}',
+    negotiated_at        TEXT,
+    updated_at           TEXT DEFAULT (datetime('now','localtime'))
+);
 """
 
 DEFAULT_CHANNELS = [
@@ -163,6 +186,144 @@ def get_connection():
     conn.execute("PRAGMA journal_mode=WAL")
     conn.row_factory = sqlite3.Row
     return conn
+
+
+# ── v4.4: 适配器协商记录读写 ──────────────────────────────────
+# 协议协商的持久化面（协议真源见 spec/protocol.yaml）。
+# 所有函数都可复用调用方的连接（conn=...），避免热点路径上多开连接。
+
+def _adapter_row_to_dict(row) -> dict | None:
+    if row is None:
+        return None
+    d = dict(row)
+    for key in ("claimed_types", "missing_types", "extra_types"):
+        try:
+            d[key] = json.loads(d.get(key) or "[]")
+        except (json.JSONDecodeError, TypeError):
+            d[key] = []
+    try:
+        d["undeliverable"] = json.loads(d.get("undeliverable") or "{}")
+    except (json.JSONDecodeError, TypeError):
+        d["undeliverable"] = {}
+    d["claims_active"] = bool(d.get("claims_active"))
+    return d
+
+
+def begin_adapter_connection(agent_id: str, conn=None) -> None:
+    """连接建立时调用：本次连接尚未协商。
+
+    若该 agent 从无记录 → 落一行 status='unnegotiated'（设计「老客户端不得报错，
+    但服务端要记录未协商状态」）。已有记录 → 只把 claims_active 归零（能力声明
+    属于「一次连接」，不沿用上一次的行；历史声明仍保留供运维查看）。
+    """
+    own = conn is None
+    conn = conn or get_connection()
+    row = conn.execute("SELECT agent_id FROM flute_adapters WHERE agent_id = ?", (agent_id,)).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO flute_adapters (agent_id, status, claims_active, updated_at) "
+            "VALUES (?, 'unnegotiated', 0, datetime('now','localtime'))",
+            (agent_id,),
+        )
+    else:
+        conn.execute(
+            "UPDATE flute_adapters SET claims_active = 0, status = 'unnegotiated', "
+            "updated_at = datetime('now','localtime') WHERE agent_id = ?",
+            (agent_id,),
+        )
+    conn.commit()
+    if own:
+        conn.close()
+
+
+def record_adapter_negotiation(agent_id: str, *, adapter_name="", adapter_version="",
+                               protocol_version="", contract_fingerprint="",
+                               claimed_types=None, status="ok", change_class="",
+                               missing_types=None, extra_types=None,
+                               responsibility="", fix_hint="", conn=None) -> None:
+    """握手成功后落库（含差集与定级结果）。"""
+    own = conn is None
+    conn = conn or get_connection()
+    existing = _adapter_row_to_dict(
+        conn.execute("SELECT * FROM flute_adapters WHERE agent_id = ?", (agent_id,)).fetchone()
+    )
+    missing = sorted(missing_types or [])
+    # 记账收敛：客户端已声明支持的类型，从「投递不了」的账上划掉
+    undeliverable = dict((existing or {}).get("undeliverable") or {})
+    for t in list(undeliverable):
+        if t in set(claimed_types or []):
+            undeliverable.pop(t)
+    conn.execute(
+        "INSERT INTO flute_adapters (agent_id, adapter_name, adapter_version, protocol_version,"
+        " contract_fingerprint, claimed_types, claims_active, status, change_class,"
+        " missing_types, extra_types, responsibility, fix_hint, undeliverable,"
+        " negotiated_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?,"
+        " datetime('now','localtime'), datetime('now','localtime'))"
+        " ON CONFLICT(agent_id) DO UPDATE SET"
+        "  adapter_name=excluded.adapter_name, adapter_version=excluded.adapter_version,"
+        "  protocol_version=excluded.protocol_version,"
+        "  contract_fingerprint=excluded.contract_fingerprint,"
+        "  claimed_types=excluded.claimed_types, claims_active=1, status=excluded.status,"
+        "  change_class=excluded.change_class, missing_types=excluded.missing_types,"
+        "  extra_types=excluded.extra_types, responsibility=excluded.responsibility,"
+        "  fix_hint=excluded.fix_hint, undeliverable=excluded.undeliverable,"
+        "  negotiated_at=datetime('now','localtime'),"
+        "  updated_at=datetime('now','localtime')",
+        (agent_id, adapter_name, adapter_version, protocol_version, contract_fingerprint,
+         json.dumps(sorted(claimed_types or []), ensure_ascii=False), status, change_class,
+         json.dumps(missing, ensure_ascii=False),
+         json.dumps(sorted(extra_types or []), ensure_ascii=False),
+         responsibility, fix_hint, json.dumps(undeliverable, ensure_ascii=False)),
+    )
+    conn.commit()
+    if own:
+        conn.close()
+
+
+def get_adapter_state(agent_id: str, conn=None) -> dict | None:
+    own = conn is None
+    conn = conn or get_connection()
+    row = conn.execute("SELECT * FROM flute_adapters WHERE agent_id = ?", (agent_id,)).fetchone()
+    if own:
+        conn.close()
+    return _adapter_row_to_dict(row)
+
+
+def list_adapter_states(conn=None) -> dict:
+    own = conn is None
+    conn = conn or get_connection()
+    rows = conn.execute("SELECT * FROM flute_adapters").fetchall()
+    if own:
+        conn.close()
+    return {r["agent_id"]: _adapter_row_to_dict(r) for r in rows}
+
+
+def record_undeliverable(agent_id: str, msg_type: str, conn=None) -> dict:
+    """「该类型该客户端不支持」记一笔（宽容投递但仍记账）。"""
+    own = conn is None
+    conn = conn or get_connection()
+    row = _adapter_row_to_dict(
+        conn.execute("SELECT undeliverable FROM flute_adapters WHERE agent_id = ?", (agent_id,)).fetchone()
+    )
+    counts = dict((row or {}).get("undeliverable") or {})
+    counts[msg_type] = int(counts.get(msg_type, 0)) + 1
+    if row is None:
+        conn.execute(
+            "INSERT INTO flute_adapters (agent_id, status, claims_active, undeliverable, updated_at)"
+            " VALUES (?, 'unnegotiated', 0, ?, datetime('now','localtime'))",
+            (agent_id, json.dumps(counts, ensure_ascii=False)),
+        )
+    else:
+        conn.execute(
+            "UPDATE flute_adapters SET undeliverable = ?, updated_at = datetime('now','localtime')"
+            " WHERE agent_id = ?",
+            (json.dumps(counts, ensure_ascii=False), agent_id),
+        )
+    conn.commit()
+    if own:
+        conn.close()
+    return counts
 
 
 if __name__ == "__main__":

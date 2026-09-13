@@ -69,6 +69,9 @@ curl -X POST http://localhost:8765/api/v1/agents \
 | `/api/v1/messages/:id/link-story` | POST | Link message to Story |
 | `/api/v1/stories/:id/messages` | GET | All messages for a Story |
 | `/api/v1/agents` | POST | Register agent (admin token required) |
+| `/api/v1/agents` | GET | Agent directory + **adapter protocol status**（谁该升级一眼可见） |
+| `/api/v1/protocol` | GET | 协议真源（类型集 / 状态机 / 契约指纹 / 严格类型） |
+| `/api/v1/diagnose` | GET | 适配器失配诊断（`?adapter=&version=`）→ 缺失类型 / conformance 用例 / 修复项 |
 | `/api/v1/tokens/generate` | POST | Generate dynamic join token |
 
 ## Channels
@@ -80,6 +83,27 @@ Public channels were removed in v2.2 — communication is **point-to-point** by 
 ## Protocol
 
 消息模型、A2A v4.1 状态机与投递语义见 [docs/protocol.md](docs/protocol.md)。
+
+**协议协商与变更分级**（握手 `hello`/`hello_ack`、差集回算、L0/L1/L2/L3、投递能力
+预检、`/diagnose`）见 [docs/protocol-negotiation.md](docs/protocol-negotiation.md)。
+协议真源是 [`spec/protocol.yaml`](spec/protocol.yaml) —— 一处改，四处同步（服务端校验 /
+CLI choices / MCP schema / conformance 用例）：
+
+```bash
+python3 scripts/gen_protocol_artifacts.py          # 改完真源后重新生成派生产物
+python3 scripts/gen_protocol_artifacts.py --check  # 漂移检查
+```
+
+适配器侧只需要**回一句话**：
+
+```json
+{"event": "hello_ack", "data": {"adapter_name": "hermes", "adapter_version": "1.2.0",
+ "protocol_version": "4.3.0", "contract_fingerprint": "sha256:...",
+ "claimed_types": ["chat", "task", "request", "feedback", "reply", "deliver", "query", "answer"]}}
+```
+
+不握手不会报错（老客户端退化为旧行为，只在 `/api/v1/agents` 记为 `unnegotiated`）。
+
 
 ## DB
 

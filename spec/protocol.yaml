@@ -1,0 +1,317 @@
+# ════════════════════════════════════════════════════════════════
+#  牧笛对接协议 · 唯一真源 (single source of truth)
+#  Flute wire contract — the one place the protocol is written down.
+#
+#  一处改，四处同步 / one edit, four consumers:
+#    ① 服务端校验       server.py ← protocol_spec.py
+#    ② CLI choices/help cli/flute    ← protocol_spec.py
+#    ③ MCP 工具 schema  spec/derived/mcp_tool_schema.json
+#    ④ conformance 用例 spec/derived/conformance_cases.json
+#
+#  改完请跑：python3 scripts/gen_protocol_artifacts.py
+#  漂移检查：python3 scripts/gen_protocol_artifacts.py --check
+#
+#  背景与判定模型（握手 / 差集回算 / 变更分级 / 投递预检 / 诊断）：
+#    docs/protocol-negotiation.md
+#
+#  ⚠️ 手写注意：本文件只使用「简单 YAML 子集」（2 空格缩进 / 块式列表 /
+#     内联流式列表 / 引号字符串），以便 PyYAML 缺失时仍能被
+#     protocol_spec.py 的内置 mini 解析器读出（两者等价性由测试保证）。
+# ════════════════════════════════════════════════════════════════
+
+protocol:
+  name: flute
+  display_name: 牧笛
+  # version 只是人类可读标签 —— 判定一律看 contract_fingerprint（设计 §三）
+  version: "4.3.0"
+  fingerprint:
+    algo: sha256
+    # 参与指纹的五项 = 「影响下游的部分」
+    sections:
+      - message_types
+      - deprecated_aliases
+      - fields
+      - state_machine
+      - endpoints
+      - transport
+
+# ── 消息类型集 ───────────────────────────────────────────────────
+# tolerance: strict = 新声明类型，服务端对「接收方未声明支持」严格拒绝（投递预检）
+#            legacy = 历史类型，保持宽容投递，只记账不拒绝
+# breaking:  true 表示该类型缺失会让下游「发得出去、对方收不到/算错」→ 触发 L2 定级
+message_types:
+  - name: chat
+    summary: FYI 或通知，完全绕过状态机（不校验、不计数）
+    opens_conversation: false
+    closes_conversation: false
+    bypasses_state_machine: true
+    tolerance: legacy
+    breaking: false
+    introduced: "2.3.0"
+  - name: task
+    summary: 分配任务，开启一轮协作（执行权在发送方）
+    opens_conversation: true
+    closes_conversation: false
+    bypasses_state_machine: false
+    tolerance: legacy
+    breaking: false
+    introduced: "2.3.0"
+  - name: request
+    summary: 提出需求，由接收方纳入其调度（调度权在接收方，不带 story_id）
+    opens_conversation: true
+    closes_conversation: false
+    bypasses_state_machine: false
+    tolerance: strict
+    breaking: true
+    introduced: "4.2.0"
+  - name: feedback
+    summary: 有疑问，请求对方回复（上限见 state_machine.feedback_limit）
+    opens_conversation: false
+    closes_conversation: false
+    bypasses_state_machine: false
+    tolerance: legacy
+    breaking: false
+    introduced: "2.3.0"
+  - name: reply
+    summary: 明确回答一条 feedback
+    opens_conversation: false
+    closes_conversation: false
+    bypasses_state_machine: false
+    tolerance: legacy
+    breaking: false
+    introduced: "2.3.0"
+  - name: deliver
+    summary: 交付本次协作的结果（含失败），对话关闭
+    opens_conversation: false
+    closes_conversation: true
+    bypasses_state_machine: false
+    tolerance: strict
+    breaking: true
+    introduced: "4.3.0"
+  - name: query
+    summary: 一次性咨询，不需要 story_id
+    opens_conversation: true
+    closes_conversation: false
+    bypasses_state_machine: false
+    tolerance: legacy
+    breaking: false
+    introduced: "2.3.0"
+  - name: answer
+    summary: 回答咨询，回复后对话关闭
+    opens_conversation: false
+    closes_conversation: true
+    bypasses_state_machine: false
+    tolerance: legacy
+    breaking: false
+    introduced: "2.3.0"
+  - name: done
+    summary: deprecated 别名，与 deliver 完全等价（仅过渡期保留）
+    opens_conversation: false
+    closes_conversation: true
+    bypasses_state_machine: false
+    tolerance: legacy
+    breaking: false
+    introduced: "2.3.0"
+
+# ── 兼容别名 ─────────────────────────────────────────────────────
+deprecated_aliases:
+  - alias: done
+    canonical: deliver
+    since: "4.3.0"
+    note: 过渡期保留；服务端原样存储、原样回显，不做规范化改写
+
+# ── 消息字段与必填项 ─────────────────────────────────────────────
+fields:
+  - name: id
+    body_key: id
+    required: false
+    summary: 自增主键，服务端生成
+  - name: sender
+    body_key: from
+    required: false
+    summary: 发送方 agent_id；优先由 Authorization token 解析，body 的 from 仅作兼容回退
+  - name: to_name
+    body_key: to
+    required: true
+    summary: 点对点目标，可填 display_name 或 agent_id
+  - name: content
+    body_key: content
+    required: true
+    summary: 正文
+  - name: msg_type
+    body_key: type
+    required: false
+    default: chat
+    summary: 消息类型；缺省时按 chat 处理
+  - name: story_id
+    body_key: story_id
+    required: false
+    summary: 关联的协作主线（可选；request 与 query 不应携带）
+  - name: conversation_id
+    body_key: conversation_id
+    required: false
+    summary: 会话标识，状态机的键；缺省时服务端生成
+  - name: origin
+    body_key: origin
+    required: false
+    summary: 来源标记（人类-A2A 闭环）
+  - name: channel_id
+    body_key: channel_id
+    required: false
+    summary: 所属频道；点对点消息亦由 dm 频道承载
+  - name: delivery_status
+    body_key: delivery_status
+    required: false
+    summary: 投递状态 pending 或 delivered 或 replayed
+  - name: created_at
+    body_key: created_at
+    required: false
+    summary: 时间戳，服务端生成
+
+# ── 状态机 ───────────────────────────────────────────────────────
+state_machine:
+  key: conversation_id
+  openers:
+    - task
+    - request
+    - query
+  bypass:
+    - chat
+  feedback_limit: 3
+  # 转移表：当前 last_type → 允许的下一类型
+  transitions:
+    task:
+      - feedback
+      - deliver
+      - done
+    request:
+      - feedback
+      - deliver
+      - done
+    feedback:
+      - reply
+    reply:
+      - feedback
+      - deliver
+      - done
+    query:
+      - answer
+    answer: []
+    deliver: []
+    done: []
+  # 拒绝文案 —— 写给发送方模型看的话（不是错误码）
+  rejection:
+    task: 收到任务后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复
+    request: 收到需求后请用 feedback(有疑问) 或 deliver(交付结果，含失败) 回复
+    feedback: 收到反馈后请用 reply 明确回答
+    reply: 收到回复后请用 deliver 交付或 feedback 提出新问题
+    query: 收到咨询后请用 answer 回复一次
+    answer: 咨询对话已通过 answer 关闭
+    deliver: 对话已通过 deliver 交付关闭（done 为兼容别名）
+    done: 对话已通过 deliver 交付关闭（done 为兼容别名）
+    unknown: 对话状态未知，无法继续
+  opener_rejection: 新对话只能用 task(协作)、query(咨询) 或 request(提需求) 开启
+  feedback_limit_rejection: 反馈已达上限({limit}次)，请基于已有信息用 deliver 提交
+
+# ── 端点（method + path 参与指纹）───────────────────────────────
+endpoints:
+  - method: GET
+    path: /api/v1/protocol
+    summary: 协议真源（类型集与状态机与指纹）
+  - method: GET
+    path: /api/v1/agents
+    summary: Agent 目录（含适配器版本与协议状态）
+  - method: GET
+    path: /api/v1/diagnose
+    summary: 按适配器名与版本诊断差异与修复项
+  - method: POST
+    path: /api/v1/messages/to
+    summary: 点对点发送（投递能力预检在此生效）
+  - method: POST
+    path: /api/v1/messages/:id/ack
+    summary: 接收方确认送达
+  - method: GET
+    path: /api/v1/messages/:id/status
+    summary: 查询投递状态
+  - method: POST
+    path: /api/v1/agents
+    summary: 注册 Agent（admin token）
+  - method: POST
+    path: /api/v1/tokens/generate
+    summary: 生成动态 join token
+
+# ── 传输层（kind 参与指纹）──────────────────────────────────────
+transport:
+  - kind: websocket
+    path: /ws
+    auth: token 查询参数
+    summary: Agent 长连接收发（v3.0 起取代 SSE）；连接首帧承载 hello
+  - kind: rest
+    path: /api/v1
+    auth: Bearer flute token 或 admin token
+    summary: 注册、收发、查询
+  - kind: sse
+    path: /api/v1/channels/:id/stream
+    auth: 无
+    summary: 仅供 Web UI 类消费者的实时流
+
+# ── 适配器档案（供 /diagnose 定位「手工修改点」）──────────────────
+# whitelist_markers：在 search_roots 下按正则找「类型白名单」所在行
+adapters:
+  - name: hermes
+    display_name: Hermes 适配器
+    min_supported_version: "1.2.0"
+    # 白名单所在目录用环境变量定位（${VAR} 由 protocol_spec 展开）：
+    # 公开真源里不写死任何本机绝对路径；未设置该变量时 /diagnose
+    # 只给「升级」与「兜底」两项建议，不猜路径。
+    search_roots:
+      - "${HERMES_AGENT_HOME}/gateway/platforms"
+    whitelist_markers:
+      - "_FLUTE_TYPES\\s*=\\s*frozenset"
+      - "_ROUTING_TYPES\\s*=\\s*frozenset"
+  - name: shepherd
+    display_name: Shepherd 适配器
+    min_supported_version: "1.3.0"
+    search_roots:
+      - "${SHEPHERD_FLOW_HOME}/src/shepherd/gateway"
+    whitelist_markers:
+      - "_INBOUND_TYPES\\s*=\\s*\\("
+      - "_AGENT_TYPES\\s*=\\s*\\("
+
+# ── 变更日志（定级依据 + 按版本回算缺失类型）─────────────────────
+# 见设计 v1.1 §三：指纹不同时，用「这次改了什么」决定级别
+#   level     = 该条变更的固有级别
+#   breaking  = true 表示该项落进客户端已使用路径时升级为 L2
+#   affected  = 受影响面（kind: message_type / field / state_machine / endpoint / transport）
+change_log:
+  - since_version: "3.0.0"
+    summary: 传输层由 SSE 改为 WebSocket 单一长连接
+    level: L3
+    breaking: true
+    affected:
+      - kind: transport
+        name: websocket
+      - kind: endpoint
+        name: /api/v1/agents
+  - since_version: "4.2.0"
+    summary: 新增 request 类型（提需求，由接收方纳入调度）
+    level: L1
+    breaking: false
+    affected:
+      - kind: message_type
+        name: request
+  - since_version: "4.3.0"
+    summary: 交付类型改名 done 到 deliver（done 保留为兼容别名）
+    level: L2
+    breaking: true
+    affected:
+      - kind: message_type
+        name: deliver
+        alias: done
+
+# ── 修复话术模板（/diagnose 的 fix_options 由这些模板生成）──────
+fix_templates:
+  upgrade: 升级适配器到 >= {min_version}（推荐）
+  manual: 手工修改：{file}:{line} 的类型白名单补 "{missing}"
+  manual_unresolved: 手工修改：在适配器的消息类型白名单处补 "{missing}"（未在本机定位到文件，可按 search 字段检索）
+  fallback: 暂时改走兜底通道（CLI 或 MCP 或 REST）继续投递

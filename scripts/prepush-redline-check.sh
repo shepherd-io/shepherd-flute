@@ -200,6 +200,8 @@ diff_added() {
 
 # untracked_added -> 逐行 "文件:行号: 内容"
 #   用 -z 解析，避免文件名含空格/特殊字符时被截断
+#   --untracked-files=all 必需: 默认模式下「全新目录」只报成 "?? dir/"，
+#   目录内的文件不会被枚举 —— 新目录里的红线会被整体漏检。
 untracked_added() {
   local entry xy f size
   while IFS= read -r -d '' entry; do
@@ -213,7 +215,7 @@ untracked_added() {
       continue
     fi
     awk -v f="$f" '{ printf "%s:%d: %s\n", f, NR, $0 }' "$f"
-  done < <(git status --porcelain -z 2>/dev/null)
+  done < <(git status --porcelain -z --untracked-files=all 2>/dev/null)
 }
 
 # ═══ 自测 ═══════════════════════════════════════════════════════════════
