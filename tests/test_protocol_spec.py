@@ -1,14 +1,14 @@
 """协议真源契约测试 · spec/protocol.yaml ←→ 派生产物 / 定级 / 预检
 =========================================================================
 
-验收对照（任务 §验收标准）：
-  1. 缺类型回算正确；`extra_types` 方向正确
-  2. L0 / L1 / L2 / L3 四类判定各一例
-  3. 投递预检拒绝路径（在 test_delivery_precheck.py，走真实 HTTP）
-  4. `/diagnose` 返回含 fix_options（纯逻辑在 test_protocol_spec.py §⑧，
-     真实 HTTP 在 test_delivery_precheck.py）
-  5. 回归：现有 8 类型语义不变（由既有 42 条测试保证）
-  6. 老客户端不握手 → 旧行为且不报错（在 test_handshake.py / test_delivery_precheck.py）
+验收对照（S2 卡 §验收标准）：
+  1. 缺类型回算正确（`missing_types`）
+  2. `extra_types` 方向正确（客户端多 → 服务端旧）
+  3. L0 / L1 / L2 / L3 四类判定各一例，且 change_class ↔ status 映射与真源一致
+  4. `fix_hint` 非空、点名缺失类型（可直接展示给用户）
+  5. 回归：老客户端不握手 → 旧行为且不报错（在 test_handshake.py / test_delivery_precheck.py）
+  6. 回归：现有 8 类型语义与状态机规则不变（由既有 42 条测试保证）
+  7. 投递预检 / `/diagnose`（S3 范围）在 test_delivery_precheck.py 走真实 HTTP
 
 本文件只测纯逻辑（不启服务），保证「一处改，四处同步」的四处真的同源。
 """
@@ -27,6 +27,11 @@ import pytest
 from protocol_spec import (
     DERIVED_DIR,
     SPEC_PATH,
+    STATUS_ADAPTER_STALE,
+    STATUS_BREAKING,
+    STATUS_OK,
+    STATUS_SERVER_STALE,
+    STATUS_UNNEGOTIATED,
     ProtocolSpec,
     compute_fingerprint,
     get_spec,
@@ -351,8 +356,25 @@ def test_new_type_in_the_source_propagates_to_every_consumer(spec):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ⑤ 差集回算 + 变更分级（验收 1、2）
+#  ⑤ 差集回算 + 变更分级（验收 1、2、3、4）
+#     · 验收 1/2：缺类型 → 客户端旧；多类型 → 服务端旧（方向必须双向可报）
+#     · 验收 3：L0 / L1 / L2 / L3 四类各一例，断言 change_class ↔ status 映射
+#     · 验收 4：fix_hint 非空、点名缺失类型（适配器可直接展示给用户）
 # ═══════════════════════════════════════════════════════════════
+
+def _report(spec, *, claims=None, fingerprint="sha256:deadbeef", version=None, **kw):
+    return spec.evaluate_client(
+        claimed_types=claims,
+        contract_fingerprint=fingerprint,
+        protocol_version=version,
+        **kw,
+    )
+
+
+def _all_but(spec, missing_type):
+    """除某个类型外全部声明 —— 造「缺一类」的客户端。"""
+    return [t for t in spec.message_type_names() if t != missing_type]
+
 
 def test_l0_same_fingerprint_never_alarms(spec):
     result = spec.classify_change(client_fingerprint=spec.fingerprint,
@@ -366,6 +388,15 @@ def test_l0_same_fingerprint_never_alarms(spec):
     assert report["missing_types"] == [] and report["extra_types"] == []
     assert report["responsibility"] == "none"
     assert "session_injection" not in report  # 正常状态不占 token
+
+
+def test_l0_client_claiming_a_subset_still_reports_the_gap(spec):
+    """指纹一致但少声明类型：证据优先于标签 —— 不能因为是 L0 就假装能力齐了。"""
+    report = _report(spec, claims=_all_but(spec, "request"),
+                     fingerprint=spec.fingerprint, version=spec.version)
+    assert report["change_class"] == "L0"
+    assert report["missing_types"] == ["request"]
+    assert report["status"] == "adapter_stale"
 
 
 def test_l1_extension_when_client_subset_is_unaffected(spec):
@@ -398,6 +429,111 @@ def test_unknown_claims_are_treated_conservatively(spec):
     assert result["change_class"] == "L2"
 
 
+# ── 验收 3：change_class ↔ status 映射（四类各一例）──────────────
+# 映射表只有一份，在真源 negotiation.change_class_status 里；下面四例是它
+# 在真实差集上的端到端表现（定级 → 状态 → fix_hint 三者必须互相自洽）。
+
+def test_the_mapping_table_covers_every_class_with_a_declared_status(spec):
+    table = spec.change_class_status_map()
+    assert set(table) == {"L0", "L1", "L2", "L3"}, table
+    assert set(table.values()) <= set(spec.status_values()), table
+    # 优先级表必须是取值域的一个排列（不许出现未声明的状态）
+    assert sorted(spec.status_precedence()) == sorted(spec.status_values())
+
+
+def test_acceptance3_l0_maps_to_ok(spec):
+    report = _report(spec, claims=spec.message_type_names(),
+                     fingerprint=spec.fingerprint, version=spec.version)
+    assert (report["change_class"], report["status"]) == ("L0", "ok")
+
+
+def test_acceptance3_l1_maps_to_adapter_stale(spec):
+    """L1 = 扩展性差异（老路径可用）→ 降级续跑：既不是硬失败，也不是静默 ok。"""
+    report = _report(spec, claims=spec.message_type_names(),
+                     fingerprint="sha256:older", version="4.3.0")
+    assert (report["change_class"], report["status"]) == ("L1", "adapter_stale")
+    assert report["missing_types"] == [] and report["extra_types"] == []
+    assert report["fix_hint"].strip()
+    assert "session_injection" in report
+
+
+def test_acceptance3_l1_with_missing_types_also_maps_to_adapter_stale(spec):
+    """L1 且真的缺类型（4.3.0 之后无 breaking）→ 仍是降级续跑，缺什么就报什么。"""
+    report = _report(spec, claims=_all_but(spec, "request"),
+                     fingerprint="sha256:older", version="4.3.0")
+    assert (report["change_class"], report["status"]) == ("L1", "adapter_stale")
+    assert report["missing_types"] == ["request"]
+
+
+def test_acceptance3_l2_maps_to_breaking(spec):
+    """L2 = 语义变更落在已用路径（done → deliver）：能跑但可能算错 → 硬失败。"""
+    report = _report(spec,
+                     claims=["chat", "task", "request", "feedback", "reply", "done", "query", "answer"],
+                     fingerprint="sha256:older", version="4.2.0")
+    assert (report["change_class"], report["status"]) == ("L2", "breaking")
+    assert report["responsibility"] == "adapter"
+    assert "硬失败" in report["fix_hint"]
+
+
+def test_acceptance3_l3_maps_to_breaking(spec):
+    """L3 = 端点/传输结构变更（SSE → WS）：连不上或解析不了握手 → 强制兜底。"""
+    report = _report(spec, claims=["task"], fingerprint="sha256:older", version="2.9.0")
+    assert (report["change_class"], report["status"]) == ("L3", "breaking")
+    assert "兜底" in report["fix_hint"]
+
+
+def test_breaking_is_not_masked_by_blame_direction(spec):
+    """破坏性优先于归因：即使同时多出类型，也不能把 L2/L3 降级成「服务端旧了」。"""
+    status = spec.resolve_status(change_class="L2", missing=[], extra=["broadcast"])
+    assert status == "breaking"
+    # 反过来：无破坏性变更时，多出类型就是服务端该升级
+    assert spec.resolve_status(change_class="L1", missing=[], extra=["broadcast"]) == "server_stale"
+
+
+def test_status_vocabulary_has_exactly_one_definition(spec):
+    """枚举只有一份（真源）；代码里的常量是镜像，服务端不得发出未声明的状态。"""
+    assert [STATUS_OK, STATUS_ADAPTER_STALE, STATUS_SERVER_STALE, STATUS_BREAKING,
+            STATUS_UNNEGOTIATED] == spec.status_values()
+
+    combos = [(None, "", ""), ([], "sha256:x", "4.1.0"),
+              (["task"], spec.fingerprint, spec.version),
+              (spec.message_type_names(), spec.fingerprint, spec.version),
+              (spec.message_type_names() + ["broadcast"], "sha256:x", "9.9.9")]
+    for claims, fp, ver in combos:
+        report = _report(spec, claims=claims, fingerprint=fp, version=ver)
+        assert report["status"] in spec.status_values(), report
+
+    # 废弃取值不得复活（产品代码里只允许真源那一份枚举）
+    for name in ("protocol_spec.py", "server.py", "db.py"):
+        with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
+            assert '"differs"' not in f.read(), f"{name} 里残留了已废弃的状态取值"
+
+
+def test_acceptance4_fix_hint_is_actionable_and_names_missing_types(spec):
+    """fix_hint 要能直接展示给用户：非空，且点名缺失类型（不是「出错了」）。"""
+    cases = [
+        ("adapter_stale", dict(claims=_all_but(spec, "request"),
+                               fingerprint="sha256:older", version="4.3.0")),
+        ("breaking", dict(claims=["chat", "task", "request", "feedback", "reply",
+                                  "done", "query", "answer"],
+                          fingerprint="sha256:older", version="4.2.0")),
+        ("breaking", dict(claims=["task"], fingerprint="sha256:older", version="2.9.0")),
+        ("server_stale", dict(claims=spec.message_type_names() + ["broadcast"],
+                              fingerprint="sha256:newer", version="9.9.9")),
+    ]
+    for expected, kw in cases:
+        report = _report(spec, **kw)
+        assert report["status"] == expected, report
+        assert report["fix_hint"].strip(), f"{expected} 的 fix_hint 不能为空"
+        for t in report["missing_types"]:
+            assert t in report["fix_hint"], f"fix_hint 必须点名缺失类型 {t}：{report['fix_hint']}"
+        assert report["session_injection"], "异常状态必须给会话注入行"
+
+    ok = _report(spec, claims=spec.message_type_names(),
+                 fingerprint=spec.fingerprint, version=spec.version)
+    assert ok["status"] == "ok" and ok["fix_hint"] == "" and "session_injection" not in ok
+
+
 def test_missing_types_are_computed_server_side(spec):
     claimed = ["chat", "task", "feedback", "reply", "query", "answer", "done"]
     report = spec.evaluate_client(claimed_types=claimed,
@@ -405,11 +541,12 @@ def test_missing_types_are_computed_server_side(spec):
                                   protocol_version="4.1.0")
     assert report["missing_types"] == ["deliver", "request"]
     assert report["extra_types"] == []
-    assert report["status"] == "adapter_stale"
+    # 缺了 breaking 类型（deliver/request）→ L2 → breaking（不是 adapter_stale）
+    assert (report["change_class"], report["status"]) == ("L2", "breaking")
     assert report["responsibility"] == "adapter"
     assert "升级适配器" in report["fix_hint"]
     injection = report["session_injection"]
-    assert injection.startswith("[flute-adapter] status=adapter_stale")
+    assert injection.startswith("[flute-adapter] status=breaking")
     assert 'missing=["deliver", "request"]' in injection
 
 

@@ -855,6 +855,9 @@ class FluteHandler(BaseHTTPRequestHandler):
         payload["mcp_tool_schema"] = SPEC.mcp_tool_schema()
         payload["strict_types"] = [t["name"] for t in SPEC.message_types if t.get("tolerance") == "strict"]
         payload["breaking_types"] = SPEC.breaking_types()
+        # 协商结论取值域（status 枚举 + 定级→状态映射）—— 适配器据此解释 protocol_status，
+        # 不必自己再写一份状态清单（那又是「复制知识」）。
+        payload["negotiation"] = SPEC.negotiation_payload()
         payload["agents_url"] = "/api/v1/agents"
         return self._send_json(payload)
 

@@ -99,6 +99,11 @@ python3 scripts/gen_protocol_artifacts.py --check  # 漂移检查
 守卫测试 `tests/test_protocol_spec.py::test_no_handwritten_type_list_residue`
 会在某行出现 ≥3 个带引号的类型名时拦下来。
 
+**协议状态也只有一个定义**：服务端回算后给出的 `protocol_status.status` 是
+`ok` / `adapter_stale` / `server_stale` / `breaking` / `unnegotiated` 之一
+（定级 L0→`ok`、L1→`adapter_stale`、L2/L3→`breaking`）。取值域与映射写在真源
+`negotiation` 段、随 `GET /api/v1/protocol` 一起下发，适配器**不要自己再写一份**。
+
 适配器侧只需要**回一句话**：
 
 ```json

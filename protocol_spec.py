@@ -307,11 +307,14 @@ def compute_fingerprint(raw: dict) -> str:
 HELLO_ACK_EVENT = "hello_ack"
 PROTOCOL_STATUS_EVENT = "protocol_status"
 
-#: 协商状态取值（服务端 → 客户端 / 运维界面）
+#: 协商状态取值 —— **名称镜像**自真源 `negotiation.status_values`（唯一真源在
+#: spec/protocol.yaml；顺序与真源一致，由 tests/test_protocol_spec.py 的
+#: 取值域守卫测试防漂移）。代码里不许再出现第二份「枚举 + 定级→状态」映射：
+#: 换算一律走 ProtocolSpec.resolve_status()。
 STATUS_OK = "ok"
 STATUS_ADAPTER_STALE = "adapter_stale"
 STATUS_SERVER_STALE = "server_stale"
-STATUS_DIFFERS = "differs"
+STATUS_BREAKING = "breaking"
 STATUS_UNNEGOTIATED = "unnegotiated"
 
 
@@ -383,6 +386,7 @@ class ProtocolSpec:
         self.bypass = list(self.sm.get("bypass") or [])
         self.feedback_limit = int(self.sm["feedback_limit"])
         self.change_log = list(raw.get("change_log") or [])
+        self.negotiation = dict(raw.get("negotiation") or {})
         self.adapters = list(raw.get("adapters") or [])
         self.fix_templates = dict(raw.get("fix_templates") or {})
 
@@ -514,6 +518,21 @@ class ProtocolSpec:
             "diagnose_url": "/api/v1/diagnose?adapter={adapter_name}&version={adapter_version}",
         }
 
+    # ── 协商结论取值域（供 CLI / MCP / 运维 / 适配器消费）─────
+    def negotiation_payload(self) -> dict:
+        """`GET /api/v1/protocol` 里的 negotiation 段 —— 与真源同源。
+
+        适配器据此解释 `protocol_status.status`，不必自己写一份状态清单。
+        """
+        return {
+            "status_values": [
+                {"name": s["name"], "summary": s.get("summary", "")}
+                for s in self.negotiation.get("status_values") or []
+            ],
+            "status_precedence": self.status_precedence(),
+            "change_class_status": self.change_class_status_map(),
+        }
+
     # ── 变更分级 ──────────────────────────────────────────────
     def _newer_entries(self, client_version):
         if not client_version:
@@ -580,6 +599,51 @@ class ProtocolSpec:
             "entries": entries,
         }
 
+    # ── 协商结论取值域（真源 negotiation）────────────────────
+    def status_values(self) -> list:
+        """协议状态的全部合法取值（真源顺序）。"""
+        return [s["name"] for s in self.negotiation.get("status_values") or []]
+
+    def status_summaries(self) -> dict:
+        return {s["name"]: s.get("summary", "") for s in self.negotiation.get("status_values") or []}
+
+    def status_precedence(self) -> list:
+        """状态判定优先级（自上而下，先命中先返回）—— 真源可配。"""
+        return list(self.negotiation.get("status_precedence") or self.status_values())
+
+    def change_class_status_map(self) -> dict:
+        """change_class → status 查表（唯一一份映射，在真源里）。"""
+        return dict(self.negotiation.get("change_class_status") or {})
+
+    def status_for_change_class(self, change_class: str) -> str:
+        return self.change_class_status_map().get(change_class or "", "")
+
+    def resolve_status(self, *, negotiated: bool = True, change_class: str = "",
+                       missing=None, extra=None) -> str:
+        """结论状态 = 「定级查表」+「差集证据」按真源优先级合成。
+
+        代码里**不写第二份映射**：定级→状态来自 `negotiation.change_class_status`，
+        优先级来自 `negotiation.status_precedence`（真源一改，此处行为即变）。
+
+        - 未握手 → `unnegotiated`（老客户端，不得报错）
+        - L2 / L3 → `breaking`（破坏性优先：先硬失败，不被归因掩盖）
+        - 客户端多出类型 → `server_stale`（责任方向翻转）
+        - 客户端缺类型，或 L1 仅细节落后 → `adapter_stale`（降级续跑）
+        - 其余（L0）→ `ok`
+        """
+        by_class = self.status_for_change_class(change_class)
+        triggers = {
+            STATUS_UNNEGOTIATED: not negotiated,
+            STATUS_BREAKING: by_class == STATUS_BREAKING,
+            STATUS_SERVER_STALE: bool(extra),
+            STATUS_ADAPTER_STALE: bool(missing) or by_class == STATUS_ADAPTER_STALE,
+            STATUS_OK: True,
+        }
+        for name in self.status_precedence():
+            if triggers.get(name):
+                return name
+        return by_class or STATUS_OK
+
     # ── 差集回算 + 定级 ───────────────────────────────────────
     def evaluate_client(self, *, claimed_types=None, contract_fingerprint=None,
                         protocol_version=None, adapter_name="", adapter_version="",
@@ -596,26 +660,43 @@ class ProtocolSpec:
             client_version=protocol_version,
         )
         change_class = cls["change_class"]
+        status = self.resolve_status(change_class=change_class, missing=missing, extra=extra)
 
         if extra:
-            status, responsibility = STATUS_SERVER_STALE, "server"
+            responsibility = "server"
+        elif missing:
+            responsibility = "adapter"
+        else:
+            responsibility = "none"
+
+        if status == STATUS_SERVER_STALE:
             fix_hint = (
                 f"服务端旧了：客户端声称支持 {extra}，本服务端不认识这些类型。"
                 "请升级牧笛服务端；同时客户端可用 CLI 或 MCP 或 REST 兜底继续投递。"
             )
+        elif status == STATUS_BREAKING:
+            # L2 硬失败 / L3 强制兜底（设计 v1.1 §四：能报错的降级续跑，不能报错的硬失败）
+            behavior = (
+                "该变更落在客户端已使用路径上：跑得通但可能算错，必须硬失败，不得静默降级"
+                if change_class == "L2" else
+                "端点或传输结构变了：客户端可能连不上或解析不了握手，强制改走兜底通道"
+            )
+            fix_hint = (
+                f"你的牧笛适配器与当前契约存在破坏性变更（{change_class}）"
+                + (f"，缺失类型 {missing}" if missing else "")
+                + f"。{behavior}。修复：升级适配器，或调 /api/v1/diagnose 取差异清单与手工修改点。"
+            )
         elif missing:
-            status, responsibility = STATUS_ADAPTER_STALE, "adapter"
             strict_missing = [t for t in missing if self.is_strict(t)]
             fix_hint = (
                 f"你的牧笛适配器缺少消息类型 {missing}"
                 + (f"（其中 {strict_missing} 属严格类型，服务端已拒绝投递）" if strict_missing else "")
                 + "。修复：升级适配器，或调 /api/v1/diagnose 取差异清单与手工修改点。"
             )
-        elif contract_fingerprint == self.fingerprint:
-            status, responsibility, fix_hint = STATUS_OK, "none", ""
-        else:
-            status, responsibility = STATUS_DIFFERS, "none"
+        elif status == STATUS_ADAPTER_STALE:
             fix_hint = "类型集双向一致，仅契约细节不同（L1）：无需动作，可择机升级适配器。"
+        else:
+            fix_hint = ""
 
         undeliverable = dict(undeliverable or {})
         report = {
@@ -976,6 +1057,8 @@ class ProtocolSpec:
                 "required_fields": self.required_body_keys(),
                 "openers": self.openers,
                 "feedback_limit": self.feedback_limit,
+                "status_values": self.status_values(),
+                "change_class_status": self.change_class_status_map(),
             }, ensure_ascii=False, indent=2) + "\n",
         }
 

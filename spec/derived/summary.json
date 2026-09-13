@@ -41,5 +41,18 @@
     "request",
     "query"
   ],
-  "feedback_limit": 3
+  "feedback_limit": 3,
+  "status_values": [
+    "ok",
+    "adapter_stale",
+    "server_stale",
+    "breaking",
+    "unnegotiated"
+  ],
+  "change_class_status": {
+    "L0": "ok",
+    "L1": "adapter_stale",
+    "L2": "breaking",
+    "L3": "breaking"
+  }
 }

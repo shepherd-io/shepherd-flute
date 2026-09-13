@@ -79,17 +79,30 @@
 
 ```json
 {"event": "protocol_status", "data": {
-  "status": "adapter_stale",
+  "status": "breaking",
   "server_version": "4.3.0", "adapter_version": "1.0.0",
   "missing_types": ["deliver", "request"],
   "extra_types": [],
   "change_class": "L2",
   "responsibility": "adapter",
-  "fix_hint": "你的牧笛适配器缺少消息类型 [...]（其中 [...] 属严格类型，服务端已拒绝投递）...",
-  "session_injection": "[flute-adapter] status=adapter_stale server=4.3.0 adapter=1.0.0 missing=[...] extra=[] undeliverable=0",
+  "fix_hint": "你的牧笛适配器与当前契约存在破坏性变更（L2），缺失类型 [...]。该变更落在客户端已使用路径上：跑得通但可能算错，必须硬失败，不得静默降级。修复：升级适配器，或调 /api/v1/diagnose 取差异清单与手工修改点。",
+  "session_injection": "[flute-adapter] status=breaking server=4.3.0 adapter=1.0.0 missing=[...] extra=[] undeliverable=0",
   "diagnose_url": "/api/v1/diagnose?adapter=hermes&version=1.0.0"
 }}
 ```
+
+`status` 只有五个取值，**全部由服务端算完给出**（适配器不再自己判断谁该升级）：
+
+| `status` | 含义 | 客户端该做什么 |
+|---|---|---|
+| `ok` | 契约一致，或仅无关紧要的差异（L0） | 什么都不用做 |
+| `adapter_stale` | 客户端缺类型或契约落后（L1） | 降级续跑；用到新能力时精确报错，择机升级 |
+| `server_stale` | 客户端自称支持、服务端不认识 | **是服务端旧了** —— 升级服务端，客户端可走兜底 |
+| `breaking` | 破坏性变更命中客户端已用路径（L2 / L3） | 硬失败 / 强制兜底 + 告警，**不得静默降级** |
+| `unnegotiated` | 没握手的老客户端 | 按旧行为照常，不报错 |
+
+取值域与「定级 → 状态」查表都写在真源 `negotiation` 段里（`GET /api/v1/protocol`
+的 `negotiation` 字段可直接取用），实现里**没有第二份枚举**。
 
 **两个方向都要报**：
 
@@ -123,6 +136,26 @@
 >
 > `version` 只是人类可读标签；**判定一律看 `contract_fingerprint`** —— 只改注释
 > 或文档不会让指纹变。
+
+### 定级 → 状态（`change_class` ↔ `status`）
+
+定级回答「这次服务端改了什么」，状态回答「对端该做什么」；后者由前者加差集证据
+合成，表在真源 `negotiation.change_class_status` 里：
+
+| 定级 | → `status` | 触发条件 |
+|---|---|---|
+| **L0** | `ok`（指纹一致时）／ `adapter_stale`（客户端少声明了类型） | 契约无变化；差异只在客户端的能力声明 |
+| **L1** | `adapter_stale` | 扩展性差异：老路径可用 → 降级续跑 |
+| **L2** | `breaking` | `breaking` 条目落进客户端已使用路径 → 硬失败 |
+| **L3** | `breaking` | 端点 / 传输结构变更 → 强制兜底 |
+
+判定优先级（先命中先返回，真源 `negotiation.status_precedence`）：
+`unnegotiated` → `breaking` → `server_stale` → `adapter_stale` → `ok`。
+
+- **破坏性优先于归因**：即使客户端同时「多出类型」，L2 / L3 也报 `breaking`，
+  不会被降级成「服务端旧了」—— 硬失败的策略不能被归因问题掩盖。
+- **证据优先于标签**：指纹一致（L0）但客户端少声明了类型，仍报 `adapter_stale`，
+  不假装能力齐了。
 
 ---
 
@@ -201,9 +234,11 @@ export SHEPHERD_FLOW_HOME=/path/to/shepherd-flow      # Shepherd 适配器目录
 
 ```json
 {"agent_id": "smoke:old", "protocol": {"adapter_name": "hermes", "adapter_version": "1.0.0",
-  "status": "adapter_stale", "change_class": "L2", "missing_types": ["deliver", "request"],
+  "status": "breaking", "change_class": "L2", "missing_types": ["deliver", "request"],
   "undeliverable": {}}}
 ```
+
+`status` 取值即上方五个（真源 `negotiation.status_values`）。
 
 ### CLI
 
@@ -243,6 +278,14 @@ python3 scripts/gen_protocol_artifacts.py --check  # 漂移检查（CI / 提交�
 `test_no_handwritten_type_list_residue` 会在产品代码某行出现 ≥3 个带引号的
 类型名时直接失败 —— 上一版就是 CLI 里那份硬编码列表漏改才出的事。
 
+**协议状态也同理**：`negotiation.status_values` 是 `status` 的唯一取值域，
+`negotiation.change_class_status` 是「定级 → 状态」的唯一映射；代码里只做查表
+（`ProtocolSpec.resolve_status()`），守卫测试
+`test_status_vocabulary_has_exactly_one_definition` 会把复活的旧取值拦下来。
+运行时可从 `GET /api/v1/protocol` 的 `negotiation` 字段整段取走，适配器不必抄。
+`negotiation` 段**不参与指纹**（指纹只覆盖上面六项），所以调整取值域或映射不会
+让所有适配器瞬间变成「L0 以外的差异」。
+
 ---
 
 ## 九、老客户端怎么退化（不得报错）
@@ -251,7 +294,7 @@ python3 scripts/gen_protocol_artifacts.py --check  # 漂移检查（CI / 提交�
 |---|---|
 | 从未连接 | 完全旧行为；投递不预检、不带 advisory |
 | 连接但不回 `hello_ack` | 旧行为照旧；`/api/v1/agents` 记 `status=unnegotiated`、`negotiated=false`、`fix_hint` 给运维一句可读说明 |
-| 握手但没带 `claimed_types` | **不假装正常**：记为缺全部类型（`adapter_stale`），否则又回到「两头都软」 |
+| 握手但没带 `claimed_types` | **不假装正常**：记为缺全部类型且版本未知 → 保守定级 L3 → `status=breaking`，否则又回到「两头都软」 |
 | 重连未握手 | 上一次的能力声明作废（`claims_active=0`），历史声明仍可在 `/agents` 看到 |
 
 ---

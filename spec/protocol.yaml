@@ -309,6 +309,41 @@ change_log:
         name: deliver
         alias: done
 
+# ── 协商结论的取值域（protocol_status / agents[].protocol.status）──────
+# 依据：设计 v1.1 §二（四级分类）+ §四（能报错的降级续跑，不能报错的硬失败）。
+#   change_class 回答「这次服务端改了什么」；status 回答「对端该做什么」。
+#   服务端算定级 → 查下表得状态 → 客户端照状态分档：适配器不必自己写比对逻辑
+#   （又是一次「复制知识」）。除本表外，代码里不许再出现第二份枚举或映射。
+negotiation:
+  status_values:
+    - name: ok
+      summary: 契约一致或仅无关紧要的差异（L0）—— 不告警、不要求升级
+    - name: adapter_stale
+      summary: 客户端缺类型或契约落后（L1）—— 降级续跑，用到新能力时精确报错
+    - name: server_stale
+      summary: 客户端自称支持而服务端不认识 —— 是服务端旧了（责任方向翻转）
+    - name: breaking
+      summary: 破坏性变更命中客户端已用路径（L2 硬失败 / L3 强制兜底）
+    - name: unnegotiated
+      summary: 未握手的老客户端 —— 按旧行为宽容投递，不得报错
+  # change_class → status 查表（验收 3 断言的就是这张表）
+  change_class_status:
+    L0: ok
+    L1: adapter_stale
+    L2: breaking
+    L3: breaking
+  # 判定优先级（自上而下，先命中先返回）：
+  #   unnegotiated 未握手 → breaking L2/L3（破坏性优先，避免被归因掩盖）
+  #   → server_stale 客户端多出类型（extra_types 非空，责任翻转）
+  #   → adapter_stale 客户端缺类型（missing_types 非空）或 L1
+  #   → ok 其余（L0）
+  status_precedence:
+    - unnegotiated
+    - breaking
+    - server_stale
+    - adapter_stale
+    - ok
+
 # ── 修复话术模板（/diagnose 的 fix_options 由这些模板生成）──────
 fix_templates:
   upgrade: 升级适配器到 >= {min_version}（推荐）

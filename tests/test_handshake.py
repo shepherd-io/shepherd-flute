@@ -1,11 +1,13 @@
 """握手 · 差集回算 · 老客户端宽容（走真实 WebSocket）
 =========================================================================
 
-验收对照：
+验收对照（S2 卡 §验收标准）：
   * 服务端连接首帧下发 ``hello{protocol_version, message_types[], state_machine,
     deprecated_aliases[], contract_fingerprint}``
   * 客户端 ``hello_ack`` → 服务端**回算差集**并回报 ``protocol_status``
   * ``extra_types`` 方向正确（客户端自称支持而服务端没有 → 是服务端旧了）
+  * ``change_class`` L0–L3 与 ``status`` 映射正确（L0→ok / L1→adapter_stale /
+    L2·L3→breaking），``fix_hint`` 非空且点名缺失类型
   * 老客户端（不握手）→ 退化为旧行为、服务端记录「未协商」、**不得报错**
   * hello 帧本身不得弄坏既有适配器（Hermes / Shepherd 的解析规则）
 """
@@ -133,16 +135,18 @@ def test_missing_types_are_computed_server_side(client, ws_url, identity):
         ws_url, token, ack=_ok_ack(claimed=claimed, fingerprint="sha256:stale", version="4.1.0")
     )
     report = status_frame["data"]
-    assert report["status"] == "adapter_stale"
+    assert report["status"] == "breaking"
     assert report["missing_types"] == ["deliver", "request"]
     assert report["extra_types"] == []
     assert report["responsibility"] == "adapter"
     # 该客户端用了 done 路径，而 4.3.0 的「别名改主名」正是落在它已使用的路径上
-    # → 设计 v1.1 §三 规则 3 = L2（跑得通但可能算错）。
+    # → 设计 v1.1 §三 规则 3 = L2；§四：能跑但可能算错 → 硬失败（status=breaking）。
     # 注意：跟上改名的适配器会带当前指纹 → 直接 L0 短路，不会误报。
     assert report["change_class"] == "L2"
     assert "升级适配器" in report["fix_hint"]
-    assert report["session_injection"].startswith("[flute-adapter] status=adapter_stale")
+    for t in report["missing_types"]:                  # 验收 4：fix_hint 点名缺失类型
+        assert t in report["fix_hint"]
+    assert report["session_injection"].startswith("[flute-adapter] status=breaking")
     assert report["diagnose_url"].startswith("/api/v1/diagnose?adapter=probe")
 
     protocol = _protocol_of(client, agent_id)
@@ -185,6 +189,18 @@ def test_flat_hello_ack_is_accepted_too(client, ws_url, identity):
     assert status_frame["data"]["status"] == "ok"
 
 
+def test_http_protocol_endpoint_publishes_the_negotiation_vocabulary(client):
+    """状态取值域与映射随服务端下发 —— 适配器（与 S3 的 /agents）不必自己写一份。"""
+    status, payload = client.get("/protocol")
+    assert status == 200, payload
+    neg = payload["negotiation"]
+    assert [s["name"] for s in neg["status_values"]] == SPEC.status_values()
+    assert neg["change_class_status"] == SPEC.change_class_status_map()
+    assert neg["status_precedence"] == SPEC.status_precedence()
+    assert neg["change_class_status"]["L2"] == "breaking"
+    assert neg["change_class_status"]["L3"] == "breaking"
+
+
 def test_hello_ack_without_claimed_types_is_not_silently_tolerated(client, ws_url, identity):
     """握手了但没声明类型 → 不能假装一切正常（否则又回到「两头都软」）。"""
     _, token, _display = identity
@@ -193,20 +209,25 @@ def test_hello_ack_without_claimed_types_is_not_silently_tolerated(client, ws_ur
     report = status_frame["data"]
     assert report["claims_declared"] is False
     assert report["missing_types"] == sorted(SPEC.message_type_names())
-    assert report["status"] == "adapter_stale"
+    # 未声明 = 保守视为「全都用」，且版本未知 → 连最老的传输变更也视为未采纳
+    # → L3 / breaking（保守判定宁可喊重，不能假装正常）
+    assert report["change_class"] == "L3"
+    assert report["status"] == "breaking"
 
 
-def test_changed_but_not_missing_reports_differs(client, ws_url, identity):
-    """类型集双向一致但指纹不同 → L1（扩展性差异），不喊缺类型。"""
+def test_changed_but_not_missing_reports_adapter_stale(client, ws_url, identity):
+    """类型集双向一致但指纹不同 → L1（扩展性差异），不喊缺类型，也不是 ok。"""
     _, token, _display = identity
     claimed = SPEC.message_type_names()
     _, status_frame = ws.ws_session(
         ws_url, token, ack=_ok_ack(claimed=claimed, fingerprint="sha256:other", version="4.3.0")
     )
     report = status_frame["data"]
-    assert report["status"] == "differs"
+    assert report["status"] == "adapter_stale"
     assert report["change_class"] == "L1"
     assert report["missing_types"] == [] and report["extra_types"] == []
+    assert report["responsibility"] == "none"
+    assert report["fix_hint"].strip()
 
 
 # ═══════════════════════════════════════════════════════════════
