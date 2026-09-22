@@ -7,6 +7,9 @@ Usage:
 
 v3.1: A2A v4.3 — 消息类型 `deliver`（交付结果）取代 `done`；`done` 保留为
       deprecated 兼容别名，两者在状态机中视为同一类型（不因改名改变语义）。
+v4.4: 归属校验 Ownership Gate（设计 §L1「通信 ≠ 调度」）—— 点对点消息只能送给
+      本条会话的对端；不属于在办任务的一律拒绝 + 审计、不投递不回话。
+      开关 FLUTE_OWNERSHIP_GATE=enforce|observe|off。
 v3.0: WebSocket replaces SSE — single WS transport for all agent messages.
 v2.3: A2A session control — message type field (chat/task/query/done/deliver) + 6-round limit.
 v2.2: Message storm fix (self-filter + replayed marking), channel removal, sender-based bridge API.
@@ -42,6 +45,7 @@ from db import (
     get_connection, init_db, DB_PATH,
     get_adapter_state, list_adapter_states, begin_adapter_connection,
     record_adapter_negotiation, record_undeliverable,
+    record_ownership_rejection, list_ownership_audit,
 )
 
 # ── 协议真源（v4.4）─────────────────────────────────────────────
@@ -447,6 +451,172 @@ def _recipients_for_channel(channel_id: str, sender: str) -> list:
 
 
 # ═══════════════════════════════════════════════════════════════
+#  v4.4 归属校验 · Ownership Gate（设计 §L1「通信 ≠ 调度」）
+#  ─────────────────────────────────────────────────────────────
+#  第一性结论（设计 §五）：**能回话 ≠ 能派任务**；**回应不构成授权**。
+#  落地成一条可执行的入口规则 ——
+#    点对点消息**只能送给「本条会话的对端」**（即派发者）。
+#  两个视角看的是同一条规则：
+#    · 发送方视角：**只能回给派发者** —— 不得向第三方发起
+#    · 收信方视角：**不属于我在办的那一条任务** —— 不属于就收不到
+#  拒绝发生在**投递之前**：消息不落库、不进延迟队列 ⇒ 接收方根本收不到
+#  ⇒ **不处理、不回话**（不依赖接收方的自觉，是结构性的）。
+#
+#  开关：`FLUTE_OWNERSHIP_GATE` = `enforce`（默认）| `observe`（只记账不拦）| `off`（整层摘除）
+# ═══════════════════════════════════════════════════════════════
+
+OWNERSHIP_OK = "ok"
+OWNERSHIP_MISSING = "missing_ownership"
+OWNERSHIP_UNKNOWN_CONVERSATION = "unknown_conversation"
+OWNERSHIP_SENDER_NOT_PARTICIPANT = "sender_not_participant"
+OWNERSHIP_NOT_MY_TASK = "not_my_task"
+OWNERSHIP_DISPATCHER_MISMATCH = "dispatcher_mismatch"
+OWNERSHIP_PARENT_NOT_MINE = "parent_not_mine"
+
+#: 原因码全集（审计面 / 运维可见面共用；顺序即文档顺序）
+OWNERSHIP_REASON_CODES = [
+    OWNERSHIP_MISSING,
+    OWNERSHIP_UNKNOWN_CONVERSATION,
+    OWNERSHIP_SENDER_NOT_PARTICIPANT,
+    OWNERSHIP_NOT_MY_TASK,
+    OWNERSHIP_DISPATCHER_MISMATCH,
+    OWNERSHIP_PARENT_NOT_MINE,
+]
+
+#: 拒绝文案 —— 写给**发送方模型**看的话（不是错误码），与状态机拒绝对齐
+OWNERSHIP_REASONS = {
+    OWNERSHIP_MISSING:
+        "本条消息没有归属信息：既不是开启新会话的类型(task/request/query)，"
+        "也没有携带 conversation_id，无法判断它属于哪一条任务，拒绝进入流程。"
+        "开启协作请用 task，提出需求请用 request，一次性咨询请用 query。",
+    OWNERSHIP_UNKNOWN_CONVERSATION:
+        "本条消息引用的会话不存在（conversation_id 未知），无法确认归属，拒绝进入流程。",
+    OWNERSHIP_SENDER_NOT_PARTICIPANT:
+        "你不是这条会话的参与方，无权在这条会话里发言 —— 归属校验拒绝。",
+    OWNERSHIP_NOT_MY_TASK:
+        "本条消息不属于收信方正在办的那一条任务：会话 {conv} 的对端不是 {recipient}。"
+        "只能回给派发者（该会话的对端）；要拉动别人，请由本条会话的调度者开新会话。",
+    OWNERSHIP_DISPATCHER_MISMATCH:
+        "dispatcher 与会话的实际发起者不一致：本条会话由 {initiator} 发起，拒绝冒名派发。",
+    OWNERSHIP_PARENT_NOT_MINE:
+        "归属链断开：parent_task_id={parent} 不存在，或不是派给本条发送方的任务。"
+        "只能推进派发给你的那一条。",
+}
+
+
+def ownership_gate_mode() -> str:
+    """归属校验开关（**可开关 / 可摘除**）。
+
+    - `enforce`（默认）：拒绝 + 审计
+    - `observe`：只审计不拦（灰度观察期）
+    - `off`：整层摘除，回落既有行为
+    """
+    raw = (os.environ.get("FLUTE_OWNERSHIP_GATE") or "").strip().lower()
+    if raw in ("0", "off", "false", "no", "disabled"):
+        return "off"
+    if raw in ("observe", "audit", "warn", "dry-run", "dryrun"):
+        return "observe"
+    return "enforce"
+
+
+def _dm_participants(channel_id: str) -> list:
+    """从 dm 频道键解出两方 agent_id：``dm:{fw}:{id}:{fw}:{id}``。"""
+    if not channel_id or not channel_id.startswith("dm:"):
+        return []
+    parts = channel_id.split(":")
+    if len(parts) < 5:
+        return []
+    return [f"{parts[1]}:{parts[2]}", f"{parts[3]}:{parts[4]}"]
+
+
+def validate_ownership(conn, *, sender: str, recipient: str, msg_type: str,
+                       conversation_id: str, channel_id: str = "",
+                       body: dict | None = None, recipient_label: str = ""):
+    """归属校验（设计 §L1）。返回 ``(allowed, code, reason)``。
+
+    ``allowed=False`` = 「不属于收信方在办的任务 / 无归属信息」⇒ 拒绝 + 审计。
+    唯一豁免是**绕行类型**（真源 ``state_machine.bypass``，即 `chat`）：它不是
+    协作、不参与状态机、从来没有归属可言 —— 逐字不变地放行。
+
+    判定顺序（先命中先返回）：
+      ① 绕行类型 → 放行
+      ② 非开启类型且无 conversation_id → ``missing_ownership``
+      ③ 会话不存在且非开启类型 → ``unknown_conversation``
+      ④ 发送方不是会话参与方 → ``sender_not_participant``
+      ⑤ 接收方不是会话对端 → ``not_my_task``（同一规则的另一视角「只能回给派发者」）
+      ⑥ dispatcher 与会话发起者不一致 → ``dispatcher_mismatch``
+      ⑦ parent_task_id 不是派给本条发送方的 → ``parent_not_mine``
+    """
+    body = body or {}
+    label = recipient_label or recipient
+
+    # ① 绕行类型（chat）：归属校验不适用 —— 保持既有行为
+    if SPEC.is_bypass(msg_type):
+        return (True, OWNERSHIP_OK, "")
+
+    # ② 无归属信息：协作类消息却没有会话可归属
+    if not conversation_id:
+        if msg_type in SPEC.openers:
+            return (True, OWNERSHIP_OK, "")
+        # 未知/旧类型：放行给状态机的兜底分支 —— **类型错误按类型错误报**
+        if not SPEC.is_known_type(msg_type):
+            return (True, OWNERSHIP_OK, "")
+        return (False, OWNERSHIP_MISSING, OWNERSHIP_REASONS[OWNERSHIP_MISSING])
+
+    row = conn.execute(
+        "SELECT conversation_id, channel_id, initiator, last_type"
+        " FROM flute_conversations WHERE conversation_id = ?",
+        (conversation_id,),
+    ).fetchone()
+    if row is None:
+        # 开启类型（或未知类型）：会话尚未落库，由状态机判定 —— 放行
+        if msg_type in SPEC.openers or not SPEC.is_known_type(msg_type):
+            return (True, OWNERSHIP_OK, "")
+        return (False, OWNERSHIP_UNKNOWN_CONVERSATION,
+                OWNERSHIP_REASONS[OWNERSHIP_UNKNOWN_CONVERSATION])
+
+    # ③ 点对点会话：双方明确 ⇒ 归属可判定
+    participants = _dm_participants(row["channel_id"] or channel_id)
+    if participants:
+        if sender not in participants:
+            return (False, OWNERSHIP_SENDER_NOT_PARTICIPANT,
+                    OWNERSHIP_REASONS[OWNERSHIP_SENDER_NOT_PARTICIPANT])
+        peers = [p for p in participants if p != sender]
+        if peers and recipient != peers[0]:
+            # 发送方视角的「只能回给派发者」与收信方视角的「不属于我在办的任务」
+            # 是同一条规则的两面 —— 一次判定同时覆盖两条验收项。
+            return (False, OWNERSHIP_NOT_MY_TASK,
+                    OWNERSHIP_REASONS[OWNERSHIP_NOT_MY_TASK].format(
+                        conv=conversation_id, recipient=label))
+
+    # ④ 派发者自洽：显式给出时必须等于会话发起者（不得冒名派发）
+    dispatcher = str(body.get("dispatcher") or "").strip()
+    if dispatcher and dispatcher != (row["initiator"] or ""):
+        return (False, OWNERSHIP_DISPATCHER_MISMATCH,
+                OWNERSHIP_REASONS[OWNERSHIP_DISPATCHER_MISMATCH].format(
+                    initiator=row["initiator"] or "?"))
+
+    # ⑤ 归属链：parent_task_id 指向的那条消息必须是「派给本条发送方」的
+    parent_id = str(body.get("parent_task_id") or "").strip()
+    if parent_id:
+        pm = conn.execute(
+            "SELECT sender, to_name FROM flute_messages WHERE id = ?", (parent_id,)
+        ).fetchone()
+        owner_id = ""
+        if pm is not None:
+            owner = conn.execute(
+                "SELECT agent_id FROM flute_agents WHERE agent_id = ? OR display_name = ?",
+                (pm["to_name"] or "", pm["to_name"] or ""),
+            ).fetchone()
+            owner_id = owner["agent_id"] if owner else (pm["to_name"] or "")
+        if pm is None or (owner_id and owner_id != sender):
+            return (False, OWNERSHIP_PARENT_NOT_MINE,
+                    OWNERSHIP_REASONS[OWNERSHIP_PARENT_NOT_MINE].format(parent=parent_id))
+
+    return (True, OWNERSHIP_OK, "")
+
+
+# ═══════════════════════════════════════════════════════════════
 #  v4.4 协议协商 · 握手 / 差集回算 / 投递能力预检
 #  真源：spec/protocol.yaml · 模型说明：docs/protocol-negotiation.md
 # ═══════════════════════════════════════════════════════════════
@@ -687,6 +857,10 @@ class FluteHandler(BaseHTTPRequestHandler):
         if parts[0] == "diagnose":
             return self._diagnose(qs)
 
+        # /api/v1/ownership/audit?limit=&code=  (v4.4: 归属校验拒绝记录)
+        if parts[0] == "ownership" and len(parts) >= 2 and parts[1] == "audit":
+            return self._ownership_audit(qs)
+
         # /api/v1/agents  or  /api/v1/agents?name=xxx
         if parts[0] == "agents":
             return self._list_agents(qs)
@@ -909,6 +1083,34 @@ class FluteHandler(BaseHTTPRequestHandler):
                         "由服务端回算精确差集。",
             })
         return self._send_json(payload)
+
+    def _ownership_audit(self, qs):
+        """GET /api/v1/ownership/audit?limit=&code=
+
+        归属校验的**审计面**（设计 §L1：拒绝必须留痕、原因可查）。
+        只读，不含正文（只有内容摘要），可以放心地被运维/复盘直接拉取。
+        """
+        limit_raw = (qs.get("limit", ["50"])[0] or "").strip()
+        code = (qs.get("code", [""])[0] or "").strip()
+        try:
+            limit = int(limit_raw) if limit_raw else 50
+        except ValueError:
+            return self._send_error(400, f"limit 需为整数（收到 {limit_raw!r}）")
+        if code and code not in OWNERSHIP_REASON_CODES:
+            return self._send_error(
+                400, f"未知原因码 {code!r}；合法取值：{', '.join(OWNERSHIP_REASON_CODES)}")
+        conn = get_connection()
+        try:
+            items = list_ownership_audit(limit=limit, reason_code=code, conn=conn)
+        finally:
+            conn.close()
+        return self._send_json({
+            "mode": ownership_gate_mode(),
+            "reason_codes": list(OWNERSHIP_REASON_CODES),
+            "filter": {"limit": limit, "code": code},
+            "count": len(items),
+            "items": items,
+        })
 
     def _register_agent(self, body):
         """Register a new agent. Requires admin token in header."""
@@ -1157,7 +1359,38 @@ class FluteHandler(BaseHTTPRequestHandler):
         # Store message with to_name for bridge display
         msg_channel = f"dm:{min(sender, target_agent_id)}:{max(sender, target_agent_id)}"
         conversation_id = body.get("conversation_id", "")
-        
+
+        # ── v4.4 归属校验（设计 §L1）──────────────────────────────
+        # 「这条消息是否属于收信方正在办的那一条任务？」
+        #   否 ⇒ 拒绝 + 审计 ⇒ **不落库、不投递** ⇒ 接收方根本收不到 ⇒ 不处理、不回话。
+        # 开关 `FLUTE_OWNERSHIP_GATE`：enforce（默认）/ observe（只记账）/ off（摘除）。
+        gate_mode = ownership_gate_mode()
+        if gate_mode != "off":
+            _ok, _code, _why = validate_ownership(
+                conn, sender=sender, recipient=target_agent_id, msg_type=msg_type,
+                conversation_id=conversation_id, channel_id=msg_channel, body=body,
+                recipient_label=to_name,
+            )
+            if _code != OWNERSHIP_OK:
+                audit_id = record_ownership_rejection(
+                    reason_code=_code, reason=_why, mode=gate_mode, msg_type=msg_type,
+                    sender=sender, recipient=target_agent_id,
+                    conversation_id=conversation_id, story_id=story_id,
+                    parent_task_id=str(body.get("parent_task_id") or ""),
+                    content=content, conn=conn,
+                )
+                print(f"[flute] ownership rejected: code={_code} mode={gate_mode} "
+                      f"{sender} -> {to_name} conv={conversation_id or '-'} audit={audit_id}")
+                if gate_mode == "enforce":
+                    conn.close()
+                    return self._send_json({
+                        "error": "ownership_rejected",
+                        "code": _code,
+                        "reason": _why,
+                        "conversation_id": conversation_id,
+                        "audit_id": audit_id,
+                    }, 409)
+
         # v2.0: Server-side conversation management
         if not conversation_id:
             conversation_id = _generate_conv_id(sender)

@@ -420,6 +420,14 @@ class ProtocolSpec:
         """strict = 服务端对该类型的「接收方未声明支持」严格拒绝。"""
         return self.types_by_name.get(msg_type, {}).get("tolerance") == "strict"
 
+    def is_known_type(self, msg_type: str) -> bool:
+        """该类型名是否在真源类型集内（含 deprecated 别名，如 `done`）。
+
+        归属校验用它把**未知类型**放行给状态机的兜底分支 —— 类型错误按类型
+        错误报，归属错误按归属错误报，两者不互相顶替（错误信息更准）。
+        """
+        return msg_type in self.types_by_name
+
     def closing_types(self) -> list:
         """会关闭会话的类型（含 deprecated 别名）—— 「该会话是否已闭合」判定用。
 

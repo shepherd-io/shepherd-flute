@@ -47,7 +47,11 @@ def test_all_eight_types_are_recognised(client, db):
         else:
             assert status == 409, f"{msg_type} must not open a conversation: {status} {data}"
             assert data.get("reason"), f"{msg_type} rejection lacks a readable reason"
-            assert "新对话只能用" in data["reason"]
+            # v4.4 归属校验（§L1）比状态机更早一层：无归属信息 ⇒ 拒绝。
+            # 是哪一层拒的不重要，重要的是**文案仍然可执行**、且没有落库。
+            assert data["error"] in ("conversation_limit", "ownership_rejected"), data
+            assert ("新对话只能用" in data["reason"]
+                    or "没有归属信息" in data["reason"]), data["reason"]
 
 
 def test_unknown_type_is_rejected_with_readable_reason(client, db):

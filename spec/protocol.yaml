@@ -23,7 +23,7 @@ protocol:
   name: flute
   display_name: 牧笛
   # version 只是人类可读标签 —— 判定一律看 contract_fingerprint（设计 §三）
-  version: "4.3.0"
+  version: "4.4.0"
   fingerprint:
     algo: sha256
     # 参与指纹的五项 = 「影响下游的部分」
@@ -147,6 +147,14 @@ fields:
     body_key: story_id
     required: false
     summary: 关联的协作主线（可选；request 与 query 不应携带）
+  - name: parent_task_id
+    body_key: parent_task_id
+    required: false
+    summary: 归属链的上一环 —— 本条消息由哪条消息派发而来；该消息的接收方必须是本条发送方
+  - name: dispatcher
+    body_key: dispatcher
+    required: false
+    summary: 派发者 agent_id（本条会话的授权来源，等于会话发起者）；给出时必须自洽
   - name: conversation_id
     body_key: conversation_id
     required: false
@@ -224,6 +232,9 @@ endpoints:
   - method: GET
     path: /api/v1/diagnose
     summary: 按适配器名与版本诊断差异与修复项
+  - method: GET
+    path: /api/v1/ownership/audit
+    summary: 归属校验拒绝记录（审计留痕：原因码 + 参与方 + 归属会话）
   - method: POST
     path: /api/v1/messages/to
     summary: 点对点发送（投递能力预检在此生效）
@@ -308,6 +319,17 @@ change_log:
       - kind: message_type
         name: deliver
         alias: done
+  - since_version: "4.4.0"
+    summary: 归属校验 —— 消息须携带归属信封（story_id / parent_task_id / dispatcher / conversation_id）；点对点消息只能送给「本条会话的对端」，否则拒绝并审计留痕
+    level: L1
+    breaking: false
+    affected:
+      - kind: field
+        name: parent_task_id
+      - kind: field
+        name: dispatcher
+      - kind: endpoint
+        name: /api/v1/ownership/audit
 
 # ── 协商结论的取值域（protocol_status / agents[].protocol.status）──────
 # 依据：设计 v1.1 §二（四级分类）+ §四（能报错的降级续跑，不能报错的硬失败）。

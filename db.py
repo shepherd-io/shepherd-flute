@@ -4,6 +4,7 @@
 import sqlite3
 import os
 import json
+import hashlib
 
 # DB path: 独立服务，不依赖 HOME · Independent service, no HOME dependency
 # 优先级: FLUTE_DATA_DIR 环境变量 > ~/.shepherd-flute/data > 项目内 data/
@@ -118,6 +119,29 @@ CREATE TABLE IF NOT EXISTS flute_adapters (
     negotiated_at        TEXT,
     updated_at           TEXT DEFAULT (datetime('now','localtime'))
 );
+-- v4.4: 归属校验审计（设计 §L1 —— 「不属于我在办的任务 ⇒ 拒绝 + 审计」）
+-- 一行 = 一次被归属校验拦下的消息。**不存正文**，只存内容摘要，避免把
+-- 会话内容带进审计面；原因码是机器可读的，reason 是写给发送方模型看的话。
+CREATE TABLE IF NOT EXISTS flute_ownership_audit (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    reason_code     TEXT NOT NULL,
+    reason          TEXT DEFAULT '',
+    mode            TEXT DEFAULT 'enforce',
+    msg_type        TEXT DEFAULT '',
+    sender          TEXT DEFAULT '',
+    recipient       TEXT DEFAULT '',
+    conversation_id TEXT DEFAULT '',
+    story_id        TEXT DEFAULT '',
+    parent_task_id  TEXT DEFAULT '',
+    content_digest  TEXT DEFAULT '',
+    created_at      TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_ownership_audit_code
+    ON flute_ownership_audit(reason_code, id);
+
+CREATE INDEX IF NOT EXISTS idx_ownership_audit_sender
+    ON flute_ownership_audit(sender, id);
 """
 
 DEFAULT_CHANNELS = [
@@ -331,6 +355,63 @@ def record_undeliverable(agent_id: str, msg_type: str, conn=None) -> dict:
     if own:
         conn.close()
     return counts
+
+
+# ── v4.4: 归属校验审计读写 ────────────────────────────────────────
+# 设计 §L1：收信方「不属于我在办的那一条任务」⇒ **拒绝 + 审计**（不处理、不回话）。
+# 拒绝发生在投递之前，所以接收方根本收不到 —— 收不到 = 不可能回话。
+# 审计表是这条规则的**唯一可见面**（谁被拦了、为什么），因此必须写全原因。
+
+def content_digest(content: str) -> str:
+    """内容摘要（sha256 前 16 位 + 长度）—— 审计不落正文。"""
+    raw = (content or "").encode("utf-8")
+    return f"{hashlib.sha256(raw).hexdigest()[:16]}:{len(raw)}"
+
+
+def record_ownership_rejection(*, reason_code: str, reason: str = "",
+                               mode: str = "enforce", msg_type: str = "",
+                               sender: str = "", recipient: str = "",
+                               conversation_id: str = "", story_id: str = "",
+                               parent_task_id: str = "", content: str = "",
+                               conn=None) -> int:
+    """记一笔「归属校验拒绝」。返回审计行 id。
+
+    ``mode='observe'`` 时也记账（灰度期只观察不拦截），所以 mode 本身也是
+    审计字段 —— 事后能分清「这条是被拦下的」还是「只是被观察到的」。
+    """
+    own = conn is None
+    conn = conn or get_connection()
+    cur = conn.execute(
+        "INSERT INTO flute_ownership_audit (reason_code, reason, mode, msg_type,"
+        " sender, recipient, conversation_id, story_id, parent_task_id, content_digest)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (reason_code, reason, mode, msg_type, sender, recipient,
+         conversation_id, story_id, str(parent_task_id or ""), content_digest(content)),
+    )
+    conn.commit()
+    row_id = cur.lastrowid
+    if own:
+        conn.close()
+    return int(row_id or 0)
+
+
+def list_ownership_audit(limit: int = 50, reason_code: str = "", conn=None) -> list:
+    """最近的归属校验拒绝记录（新的在前）。"""
+    own = conn is None
+    conn = conn or get_connection()
+    sql = ("SELECT id, reason_code, reason, mode, msg_type, sender, recipient,"
+           " conversation_id, story_id, parent_task_id, content_digest, created_at"
+           " FROM flute_ownership_audit")
+    params: list = []
+    if reason_code:
+        sql += " WHERE reason_code = ?"
+        params.append(reason_code)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(max(1, min(int(limit or 50), 500)))
+    rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    if own:
+        conn.close()
+    return rows
 
 
 if __name__ == "__main__":

@@ -72,6 +72,7 @@ curl -X POST http://localhost:8765/api/v1/agents \
 | `/api/v1/agents` | GET | Agent directory + **adapter protocol status**（谁该升级一眼可见） |
 | `/api/v1/protocol` | GET | 协议真源（类型集 / 状态机 / 契约指纹 / 严格类型） |
 | `/api/v1/diagnose` | GET | 适配器失配诊断（`?adapter=&version=`）→ 缺失类型 / conformance 用例 / 修复项 |
+| `/api/v1/ownership/audit` | GET | 归属校验拒绝记录（`?limit=&code=`）—— 审计留痕：原因码 + 参与方 + 归属会话 |
 | `/api/v1/tokens/generate` | POST | Generate dynamic join token |
 
 ## Channels
@@ -86,6 +87,10 @@ Public channels were removed in v2.2 — communication is **point-to-point** by 
 
 **协议协商与变更分级**（握手 `hello`/`hello_ack`、差集回算、L0/L1/L2/L3、投递能力
 预检、`/diagnose`）见 [docs/protocol-negotiation.md](docs/protocol-negotiation.md)。
+
+**归属校验**（「通信能力 ≠ 调度权限」：点对点消息只能送给本条会话的对端，
+不属于在办任务的一律拒绝 + 审计、不投递不回话；开关 `FLUTE_OWNERSHIP_GATE`）
+见 [docs/ownership.md](docs/ownership.md)。
 协议真源是 [`spec/protocol.yaml`](spec/protocol.yaml) —— 一处改，四处同步（服务端校验 /
 CLI choices / MCP schema / conformance 用例）：
 

@@ -185,6 +185,7 @@ def _drain_state(db):
     """Keep test cases independent: wipe conversations/messages between tests."""
     db.execute("DELETE FROM flute_conversations")
     db.execute("DELETE FROM flute_messages")
+    db.execute("DELETE FROM flute_ownership_audit")  # v4.4 归属校验审计
     db.commit()
     yield
 

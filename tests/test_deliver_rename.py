@@ -103,8 +103,11 @@ def test_deliver_closes_conversation(client, db):
 def test_deliver_and_done_cannot_open_a_conversation(client, db, msg_type):
     status, data = client.send(AGENT_A, NAME_B, f"rename: 开启探测 {msg_type}", msg_type)
     assert status == 409
-    assert data["error"] == "conversation_limit"
-    assert "新对话只能用" in data["reason"]
+    # v4.4 归属校验（§L1）先于状态机拦下「无归属信息」的消息 —— 同样是 409，
+    # 文案同样可执行，且**一样不落库**（不自动长出会话）。
+    assert data["error"] in ("conversation_limit", "ownership_rejected"), data
+    assert ("新对话只能用" in data["reason"]
+            or "没有归属信息" in data["reason"]), data["reason"]
     assert db.execute("SELECT COUNT(*) FROM flute_conversations").fetchone()[0] == 0
 
 
