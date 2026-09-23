@@ -389,6 +389,8 @@ class ProtocolSpec:
         self.negotiation = dict(raw.get("negotiation") or {})
         self.adapters = list(raw.get("adapters") or [])
         self.fix_templates = dict(raw.get("fix_templates") or {})
+        # v4.5 会话收敛：取值域（modes / reason_codes）—— 代码里不写第二份字面量
+        self.convergence = dict(raw.get("convergence") or {})
 
     # ── 类型集 ────────────────────────────────────────────────
     def message_type_names(self) -> list:
@@ -481,6 +483,52 @@ class ProtocolSpec:
     def feedback_limit_rejection(self) -> str:
         tpl = self.sm.get("feedback_limit_rejection") or "反馈已达上限({limit}次)，请基于已有信息用 deliver 提交"
         return tpl.format(limit=self.feedback_limit)
+
+    # ── v4.5 会话收敛：终态 / 允许集 / 类型对齐（真源派生，代码里不写第二份）──
+    def terminal_types(self) -> list:
+        """**终态**类型（deliver / answer，含别名 done）—— 到达即「对话已关闭」。
+
+        真源依据：`message_types[].closes_conversation`。与 `closing_types()` 同源，
+        但语义更窄且只说一件事：**到达这个状态之后，对方不得再回**。
+        """
+        return [t for t in self.closing_types() if not self.is_bypass(t)]
+
+    def is_terminal_type(self, msg_type: str) -> bool:
+        return self.canonical_type(msg_type or "") in set(self.terminal_types())
+
+    def allowed_after(self, last_type) -> list:
+        """当前状态之后**允许**的下一类型集（真源转移表；无状态则是开启集）。
+
+        回带这个集合是「类型对齐」的关键：发送方不必试探，一次就能选对。
+        绕行类型（chat）不在任何转移表里 —— 它不建立状态，所以「无状态」
+        就是它的语义（`state_machine.bypass`）。
+        """
+        if last_type is None or last_type == "" or self.is_bypass(last_type):
+            return list(self.openers)
+        return list(self.transitions.get(last_type, []))
+
+    def terminal_rejection(self, closed_type: str) -> str:
+        tpl = self.sm.get("terminal_rejection") or (
+            "对话已由 {closed_type} 关闭（deliver / answer 为终态），对方不得再回；"
+            "要发起新任务请另起新会话（task / request / query）")
+        return tpl.format(closed_type=closed_type or (self.terminal_types() or ["deliver"])[0])
+
+    def unknown_type_rejection(self, msg_type: str) -> str:
+        tpl = self.sm.get("unknown_type_rejection") or (
+            "服务端不认识消息类型 {type}；合法类型：{types}。请改用合法类型重发，不要改道试探")
+        return tpl.format(type=msg_type or "", types=", ".join(self.message_type_names()))
+
+    def convergence_reason_codes(self) -> list:
+        """会话收敛的**原因码取值域**（拒绝信封加法字段 `code` 的合法取值）。
+
+        真源 `convergence.reason_codes` —— 审计面 `reason_code` 与回执里的
+        `code` 共用这一套，代码里不再摆第二份字面量。
+        """
+        return [c["name"] for c in (self.convergence.get("reason_codes") or [])]
+
+    def convergence_modes(self) -> list:
+        """三道光门的运行模式取值域（真源 `convergence.modes`）。"""
+        return [m["name"] for m in (self.convergence.get("modes") or [])]
 
     # ── 握手负载 ──────────────────────────────────────────────
     def hello_payload(self) -> dict:

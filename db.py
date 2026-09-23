@@ -90,6 +90,8 @@ CREATE TABLE IF NOT EXISTS flute_conversations (
     query_replied   INTEGER DEFAULT 0,
     feedback_count  INTEGER DEFAULT 0,
     last_type       TEXT DEFAULT '',
+    closed_at       TEXT DEFAULT '',
+    closed_type     TEXT DEFAULT '',
     created_at      TEXT DEFAULT (datetime('now','localtime')),
     updated_at      TEXT DEFAULT (datetime('now','localtime'))
 );
@@ -142,6 +144,46 @@ CREATE INDEX IF NOT EXISTS idx_ownership_audit_code
 
 CREATE INDEX IF NOT EXISTS idx_ownership_audit_sender
     ON flute_ownership_audit(sender, id);
+-- v4.5: 会话收敛审计（终态拒绝 / 未知类型拒绝 / 重复投递去重）
+-- 一行 = 一次「协议层拦下或去重」的消息。**不存正文**，只存内容摘要；
+--   reason_code: terminal_conversation | unknown_type | duplicate_message
+--   decision:    refused（拦下）| deduplicated（只处理一次）| observed（灰度只观察）
+CREATE TABLE IF NOT EXISTS flute_convergence_audit (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    reason_code     TEXT NOT NULL,
+    reason          TEXT DEFAULT '',
+    mode            TEXT DEFAULT 'enforce',
+    decision        TEXT DEFAULT 'refused',
+    msg_type        TEXT DEFAULT '',
+    sender          TEXT DEFAULT '',
+    recipient       TEXT DEFAULT '',
+    conversation_id TEXT DEFAULT '',
+    last_type       TEXT DEFAULT '',
+    idem_digest     TEXT DEFAULT '',
+    content_digest  TEXT DEFAULT '',
+    created_at      TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_convergence_audit_code
+    ON flute_convergence_audit(reason_code, id);
+
+CREATE INDEX IF NOT EXISTS idx_convergence_audit_sender
+    ON flute_convergence_audit(sender, id);
+
+-- v4.5: 幂等账本 —— 发送方幂等键 ⇒ 首次落库的那条消息
+--   idem_key = sha256(sender + NUL + msg_id)：键本身也不落原值，保持一致的内容纪律
+CREATE TABLE IF NOT EXISTS flute_idempotency (
+    idem_key        TEXT PRIMARY KEY,
+    sender          TEXT NOT NULL,
+    msg_id          TEXT NOT NULL,
+    message_id      INTEGER NOT NULL,
+    conversation_id TEXT DEFAULT '',
+    msg_type        TEXT DEFAULT '',
+    created_at      TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_idempotency_sender
+    ON flute_idempotency(sender, created_at);
 """
 
 DEFAULT_CHANNELS = [
@@ -171,6 +213,11 @@ def _migrate_conversations(conn):
         conn.execute("ALTER TABLE flute_conversations ADD COLUMN feedback_count INTEGER DEFAULT 0")
     if "last_type" not in cols:
         conn.execute("ALTER TABLE flute_conversations ADD COLUMN last_type TEXT DEFAULT ''")
+    # v4.5 会话收敛：关闭时刻与关闭类型（终态一旦成立即持久留痕）
+    if "closed_at" not in cols:
+        conn.execute("ALTER TABLE flute_conversations ADD COLUMN closed_at TEXT DEFAULT ''")
+    if "closed_type" not in cols:
+        conn.execute("ALTER TABLE flute_conversations ADD COLUMN closed_type TEXT DEFAULT ''")
 
 
 def _migrate_messages(conn):
@@ -412,6 +459,109 @@ def list_ownership_audit(limit: int = 50, reason_code: str = "", conn=None) -> l
     if own:
         conn.close()
     return rows
+
+
+# ── v4.5: 会话收敛审计 + 幂等账本读写 ─────────────────────────────
+# 设计 §L3：生命周期 `发起 → 执行 → 交付 → 关闭`，`deliver` / `answer` 是终态；
+# 同 `msg_id` 不重复处理。三道门（终态 / 幂等 / 类型对齐）的**唯一可见面**
+# 就是这张审计表 —— 拦了几次、去重了几次、为什么，都要能事后回答。
+
+def idempotency_digest(sender: str, msg_id: str) -> str:
+    """幂等键摘要：sha256(sender \\x00 msg_id)。
+
+    键本身也不落原值（与正文摘要同一纪律）；分隔符用 NUL 避免
+    `sender="a", msg_id="b:c"` 与 `sender="a:b", msg_id="c"` 撞键。
+    """
+    raw = f"{sender or ''}\x00{msg_id or ''}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def record_convergence_audit(*, reason_code: str, reason: str = "",
+                             mode: str = "enforce", decision: str = "refused",
+                             msg_type: str = "", sender: str = "",
+                             recipient: str = "", conversation_id: str = "",
+                             last_type: str = "", idem_digest: str = "",
+                             content: str = "", conn=None) -> int:
+    """记一笔「会话收敛」事件（拦下 / 去重 / 观察）。返回审计行 id。"""
+    own = conn is None
+    conn = conn or get_connection()
+    cur = conn.execute(
+        "INSERT INTO flute_convergence_audit (reason_code, reason, mode, decision,"
+        " msg_type, sender, recipient, conversation_id, last_type, idem_digest,"
+        " content_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (reason_code, reason, mode, decision, msg_type, sender, recipient,
+         conversation_id, last_type, idem_digest, content_digest(content)),
+    )
+    conn.commit()
+    row_id = cur.lastrowid
+    if own:
+        conn.close()
+    return int(row_id or 0)
+
+
+def list_convergence_audit(limit: int = 50, reason_code: str = "", conn=None) -> list:
+    """最近的会话收敛记录（新的在前）。"""
+    own = conn is None
+    conn = conn or get_connection()
+    sql = ("SELECT id, reason_code, reason, mode, decision, msg_type, sender,"
+           " recipient, conversation_id, last_type, idem_digest, content_digest,"
+           " created_at FROM flute_convergence_audit")
+    params: list = []
+    if reason_code:
+        sql += " WHERE reason_code = ?"
+        params.append(reason_code)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(max(1, min(int(limit or 50), 500)))
+    rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    if own:
+        conn.close()
+    return rows
+
+
+def lookup_idempotency(idem_key: str, conn=None):
+    """幂等账本查询：返回首次落库的那条消息记录（dict）或 None。"""
+    own = conn is None
+    conn = conn or get_connection()
+    row = conn.execute(
+        "SELECT idem_key, sender, msg_id, message_id, conversation_id, msg_type,"
+        " created_at FROM flute_idempotency WHERE idem_key = ?", (idem_key,),
+    ).fetchone()
+    if own:
+        conn.close()
+    return dict(row) if row else None
+
+
+def record_idempotency(*, idem_key: str, sender: str, msg_id: str,
+                       message_id: int, conversation_id: str = "",
+                       msg_type: str = "", conn=None) -> bool:
+    """写入幂等账本。返回 True = 本次是首投（写成功），False = 已被别的请求抢先。"""
+    own = conn is None
+    conn = conn or get_connection()
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO flute_idempotency (idem_key, sender, msg_id, message_id,"
+        " conversation_id, msg_type) VALUES (?, ?, ?, ?, ?, ?)",
+        (idem_key, sender, msg_id, int(message_id), conversation_id, msg_type),
+    )
+    conn.commit()
+    inserted = cur.rowcount > 0
+    if own:
+        conn.close()
+    return inserted
+
+
+def mark_conversation_closed(conversation_id: str, closed_type: str, conn=None) -> None:
+    """终态落痕：记录关闭类型与时刻（终态一旦成立就不再是普通状态）。"""
+    own = conn is None
+    conn = conn or get_connection()
+    conn.execute(
+        "UPDATE flute_conversations SET closed_at = datetime('now','localtime'),"
+        " closed_type = ?, updated_at = datetime('now','localtime')"
+        " WHERE conversation_id = ? AND COALESCE(closed_at, '') = ''",
+        (closed_type, conversation_id),
+    )
+    conn.commit()
+    if own:
+        conn.close()
 
 
 if __name__ == "__main__":

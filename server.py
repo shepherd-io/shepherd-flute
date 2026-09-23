@@ -46,6 +46,9 @@ from db import (
     get_adapter_state, list_adapter_states, begin_adapter_connection,
     record_adapter_negotiation, record_undeliverable,
     record_ownership_rejection, list_ownership_audit,
+    record_convergence_audit, list_convergence_audit,
+    lookup_idempotency, record_idempotency, idempotency_digest,
+    mark_conversation_closed,
 )
 
 # ── 协议真源（v4.4）─────────────────────────────────────────────
@@ -617,6 +620,199 @@ def validate_ownership(conn, *, sender: str, recipient: str, msg_type: str,
 
 
 # ═══════════════════════════════════════════════════════════════
+#  v4.5 会话收敛 · Session Convergence（设计 §L3）
+#  ─────────────────────────────────────────────────────────────
+#  第一性结论（设计 §L3）：生命周期 `发起 → 执行 → 交付 → 关闭`。
+#    ① **终态收敛**：`deliver` / `answer` 是终态 ⇒ **对方不得再回**
+#       （含绕行类型 `chat` —— 关闭之后**任何**类型都不得再推进这条会话）
+#    ② **幂等**：同 `msg_id` 不重复处理
+#       （不重复落库 / 不重复投递 / 不重复推进状态）
+#    ③ **类型对齐**：不认识类型 ⇒ **直接失败 + 列出合法类型**
+#       （不给「被拒再改道」留口子 —— 改道重发 = 纯浪费一轮）
+#
+#  终态类型集**不在代码里手写**：取自真源 `message_types[].closes_conversation`
+#  （`SPEC.terminal_types()`）；合法类型集取自真源类型表。
+#
+#  三道光门都是**加法**，各自可单独关掉、回落既有行为：
+#    FLUTE_TERMINAL_GATE = enforce（默认）| observe（只审计不拦）| off
+#    FLUTE_IDEMPOTENCY   = enforce（默认，仅在发送方给了 msg_id 时生效）| off
+#    FLUTE_TYPE_ALIGN    = enforce（默认）| observe（只审计不拦）| off
+#
+#  ⚠️ **拒绝码纪律（卡片约束：既有对外行为逐字不变）**：
+#    既有拒绝信封的键（`error` / `reason` / `conversation_id`）**一律原样不动** ——
+#    本层不新增拒绝码进 `error`。精确原因走**加法字段** `code`
+#    （取值域 `convergence_code`：`conversation_limit` | `terminal_conversation` |
+#     `unknown_type` | `duplicate_message`）。
+#    唯一一处**新增拒绝**是「绕行类型穿过终态」（`chat` 在关闭后的会话上）：
+#    既有状态机旁路不拦，本层拦（`FLUTE_TERMINAL_GATE=off` 即回落 201 旧行为）。
+# ═══════════════════════════════════════════════════════════════
+
+CONVERGENCE_TERMINAL = "terminal_conversation"
+CONVERGENCE_UNKNOWN_TYPE = "unknown_type"
+CONVERGENCE_DUPLICATE = "duplicate_message"
+CONVERGENCE_LIMIT = "conversation_limit"   # 既有拒绝码原样（加法：`code` 里也认它）
+
+#: 原因码全集（审计面 / 运维可见面共用）—— **真源一份**，代码里不摆第二份字面量。
+#: 真源：`spec/protocol.yaml · convergence.reason_codes`；缺失（老真源）时兜底。
+CONVERGENCE_REASON_CODES = SPEC.convergence_reason_codes() or [
+    CONVERGENCE_LIMIT,
+    CONVERGENCE_TERMINAL,
+    CONVERGENCE_UNKNOWN_TYPE,
+    CONVERGENCE_DUPLICATE,
+]
+
+
+def _tri_mode(env_name: str, default: str = "enforce") -> str:
+    """三态开关解析：`enforce` / `observe` / `off`（别名见下）。"""
+    raw = (os.environ.get(env_name) or "").strip().lower()
+    if raw in ("0", "off", "false", "no", "disabled"):
+        return "off"
+    if raw in ("observe", "audit", "warn", "dry-run", "dryrun"):
+        return "observe"
+    if raw in ("enforce", "on", "true", "yes", "1"):
+        return "enforce"
+    return default
+
+
+def terminal_gate_mode() -> str:
+    """终态收敛开关（**可开关 / 可摘除**）。"""
+    return _tri_mode("FLUTE_TERMINAL_GATE")
+
+
+def type_align_mode() -> str:
+    """类型对齐开关（**可开关 / 可摘除**）。"""
+    return _tri_mode("FLUTE_TYPE_ALIGN")
+
+
+def idempotency_mode() -> str:
+    """幂等开关（**可开关 / 可摘除**）。"""
+    return _tri_mode("FLUTE_IDEMPOTENCY")
+
+
+def conversation_state(conn, conversation_id: str):
+    """读一条会话的当前状态；不存在返回 None。"""
+    if not conversation_id:
+        return None
+    return conn.execute(
+        "SELECT conversation_id, channel_id, initiator, msg_type, round_count,"
+        " feedback_count, last_type, COALESCE(closed_at, '') AS closed_at,"
+        " COALESCE(closed_type, '') AS closed_type"
+        " FROM flute_conversations WHERE conversation_id = ?",
+        (conversation_id,),
+    ).fetchone()
+
+
+def conversation_receipt(row, *, msg_type: str = "", conversation_id: str = "") -> dict:
+    """会话回执 —— 让发送方**一次就选对类型**，不必试探。
+
+    「被拒 / 改道 / 重发」的浪费，根子是发送方看不到会话状态、只能猜。
+    回执把状态机**摊开给发送方看**：当前状态、下一步允许什么、是否已关闭。
+
+    ``row`` = 推进之后的会话行（None 表示这条消息**正在开启**新会话）。
+    """
+    if row is None:
+        last_type = msg_type
+        closed = bool(SPEC.is_terminal_type(msg_type))
+        feedback_count = 0
+        conv_id = conversation_id
+        closed_type = msg_type if closed else ""
+    else:
+        last_type = row["last_type"] or row["msg_type"]
+        closed = bool(row["closed_at"] or "") or SPEC.is_terminal_type(last_type)
+        closed_type = (row["closed_type"] or "") or (last_type if closed else "")
+        feedback_count = int(row["feedback_count"] or 0)
+        conv_id = row["conversation_id"]
+    return {
+        "conversation_id": conv_id,
+        "last_type": last_type,
+        "allowed_types": [] if closed else SPEC.allowed_after(last_type),
+        "closed": closed,
+        "closed_type": closed_type,
+        "feedback_remaining": max(0, MAX_FEEDBACK - feedback_count),
+    }
+
+
+def terminal_check(conn, *, msg_type: str, conversation_id: str) -> tuple:
+    """终态收敛判定（设计 §L3 ①）。返回 ``(allowed, code, reason, receipt)``。
+
+    **关闭之后任何类型都不得再推进这条会话** —— 包括绕行类型 `chat`。
+    判定依据是**持久化的关闭痕**（`closed_at` / `closed_type`），不是
+    「此刻的 last_type 恰好是终态」—— 关闭一旦成立就不再是普通状态。
+    """
+    if not conversation_id:
+        return (True, "", "", None)
+    row = conversation_state(conn, conversation_id)
+    if row is None:
+        return (True, "", "", None)
+    closed_type = (row["closed_type"] or "") or (
+        row["last_type"] if SPEC.is_terminal_type(row["last_type"]) else "")
+    if not closed_type:
+        return (True, "", "", None)
+    return (False, CONVERGENCE_TERMINAL, SPEC.terminal_rejection(closed_type),
+            conversation_receipt(row))
+
+
+def type_alignment_check(msg_type: str) -> tuple:
+    """类型对齐判定（设计 §L3 ③）。返回 ``(allowed, code, reason)``。
+
+    不认识类型就**直接失败并列出合法类型**。既有行为是把未知类型放进状态机，
+    报出「请用 feedback 或 deliver 回复」这种**指向错误类型的**话 —— 发送方
+    照着改道重发，正是那 30–50% 浪费的来源。
+
+    本层**不新增拒绝码**：既有状态机对未知类型本来就会拒（409
+    `conversation_limit`），本层只在既有拒绝上补「精确原因码 + 合法类型集」。
+    """
+    if SPEC.is_known_type(msg_type):
+        return (True, "", "")
+    return (False, CONVERGENCE_UNKNOWN_TYPE, SPEC.unknown_type_rejection(msg_type))
+
+
+def refusal_envelope(error: str, reason: str, *, conversation_id: str = "",
+                     code: str = "", allowed_types=None, receipt=None,
+                     audit_id: int = 0) -> dict:
+    """拒绝信封 —— 既有键**原样不动**，新增的一律是加法键。
+
+    既有拒绝（HEAD 起就在线上的形状）只有三个键：`error` / `reason` /
+    `conversation_id`。本卡的三道门**不改这三个键的值**（卡片约束：既有对外
+    行为逐字不变），新信息全部走加法键：
+
+      · `code`          — 精确原因码（取值域见 `CONVERGENCE_REASON_CODES`）
+      · `allowed_types` — 这条会话此刻的合法类型集（下一步一次选对，不必试探）
+      · `conversation`  — 会话回执（状态摊开：`closed` / `last_type` …）
+      · `audit_id`      — `flute_convergence_audit` 留痕行，便于事后追溯
+    """
+    payload: dict = {"error": error, "reason": reason, "conversation_id": conversation_id}
+    if code:
+        payload["code"] = code
+    if allowed_types is not None:
+        payload["allowed_types"] = list(allowed_types)
+    if receipt is not None:
+        payload["conversation"] = receipt
+    if audit_id:
+        payload["audit_id"] = audit_id
+    return payload
+
+
+def convergence_code(*, closed: bool = False, align_code: str = "",
+                     align_mode: str = "off", term_mode: str = "off") -> str:
+    """既有拒绝的**精确原因码**（加法字段，永不进 `error`）。
+
+    优先级＝「最贴近根因的先答」：不认识类型（`unknown_type`）→ 会话已关闭
+    （`terminal_conversation`）→ 普通状态不允许（`conversation_limit`，与既有
+    `error` 同名，便于对账）。三道光门全 off ⇒ 返回 `""`（信封回到纯既有形状）。
+
+    ⚠️ `closed` 必须是**既有状态机推进之前**的判定结果（见调用点的注释）。
+    """
+    if align_code and align_mode != "off":
+        return align_code
+    if term_mode != "off" and closed:
+        return CONVERGENCE_TERMINAL
+    if align_mode != "off" or term_mode != "off":
+        return CONVERGENCE_LIMIT
+    return ""
+
+
+# ═══════════════════════════════════════════════════════════════
 #  v4.4 协议协商 · 握手 / 差集回算 / 投递能力预检
 #  真源：spec/protocol.yaml · 模型说明：docs/protocol-negotiation.md
 # ═══════════════════════════════════════════════════════════════
@@ -860,6 +1056,10 @@ class FluteHandler(BaseHTTPRequestHandler):
         # /api/v1/ownership/audit?limit=&code=  (v4.4: 归属校验拒绝记录)
         if parts[0] == "ownership" and len(parts) >= 2 and parts[1] == "audit":
             return self._ownership_audit(qs)
+
+        # /api/v1/convergence/audit?limit=&code=  (v4.5: 会话收敛审计)
+        if parts[0] == "convergence" and len(parts) >= 2 and parts[1] == "audit":
+            return self._convergence_audit(qs)
 
         # /api/v1/agents  or  /api/v1/agents?name=xxx
         if parts[0] == "agents":
@@ -1112,6 +1312,41 @@ class FluteHandler(BaseHTTPRequestHandler):
             "items": items,
         })
 
+    def _convergence_audit(self, qs):
+        """GET /api/v1/convergence/audit?limit=&code=
+
+        会话收敛的**审计面**（设计 §L3：终态收敛 / 幂等 / 类型对齐都要留痕）。
+        只读，不含正文（只有内容摘要），可以放心地被运维/复盘直接拉取。
+
+        这也是验收的证据面：改造前后「被拒 / 改道 / 重发」的次数，
+        直接按 `reason_code` 分组数就能对比。
+        """
+        limit_raw = (qs.get("limit", ["50"])[0] or "").strip()
+        code = (qs.get("code", [""])[0] or "").strip()
+        try:
+            limit = int(limit_raw) if limit_raw else 50
+        except ValueError:
+            return self._send_error(400, f"limit 需为整数（收到 {limit_raw!r}）")
+        if code and code not in CONVERGENCE_REASON_CODES:
+            return self._send_error(
+                400, f"未知原因码 {code!r}；合法取值：{', '.join(CONVERGENCE_REASON_CODES)}")
+        conn = get_connection()
+        try:
+            items = list_convergence_audit(limit=limit, reason_code=code, conn=conn)
+        finally:
+            conn.close()
+        return self._send_json({
+            "modes": {
+                "terminal_gate": terminal_gate_mode(),
+                "type_align": type_align_mode(),
+                "idempotency": idempotency_mode(),
+            },
+            "reason_codes": list(CONVERGENCE_REASON_CODES),
+            "filter": {"limit": limit, "code": code},
+            "count": len(items),
+            "items": items,
+        })
+
     def _register_agent(self, body):
         """Register a new agent. Requires admin token in header."""
         # Auth check
@@ -1334,6 +1569,58 @@ class FluteHandler(BaseHTTPRequestHandler):
             conn.close()
             return self._send_error(400, "不能给自己发消息 · Cannot send to self")
 
+        # ── v4.5 幂等（设计 §L3 ②）──────────────────────────────
+        # 同一发送方重复投递同一 `msg_id` ⇒ **只处理一次**：不重复落库、
+        # 不重复投递、不重复推进状态；直接回带首投的收据（message_id 相同）。
+        # 只在发送方**主动给了** msg_id 时生效 —— 没给就一切照旧（不回归）。
+        idem_mode = idempotency_mode()
+        msg_id_raw = str(body.get("msg_id") or "").strip()
+        idem_key = (idempotency_digest(sender, msg_id_raw)
+                    if (idem_mode != "off" and msg_id_raw) else "")
+        if idem_key:
+            prev = lookup_idempotency(idem_key, conn=conn)
+            if prev:
+                record_convergence_audit(
+                    reason_code=CONVERGENCE_DUPLICATE,
+                    reason="同一 msg_id 重复投递：只处理一次（未重复落库、未重复投递、未重复推进状态）",
+                    mode=idem_mode, decision="deduplicated", msg_type=msg_type,
+                    sender=sender, recipient=target_agent_id,
+                    conversation_id=prev["conversation_id"] or "",
+                    idem_digest=idem_key, content=content, conn=conn,
+                )
+                conn.close()
+                return self._send_json({
+                    "message_id": prev["message_id"],
+                    "status": "duplicate",
+                    "duplicate": True,
+                    "recipient": to_name,
+                    "conversation_id": prev["conversation_id"] or "",
+                    "dm": True,
+                    "reason": "同一 msg_id 重复投递：只处理一次（返回首投的消息 id）",
+                }, 200)
+
+        # ── v4.5 类型对齐（设计 §L3 ③）──────────────────────────
+        # 「不静默改道」＝ 服务端**不替发送方猜类型**，也不在拒绝里把话说成
+        # 「请你改用 X」（那正是「被拒 → 改道 → 重发」的诱因）。
+        # 未知类型既有状态机本来就会拒 ⇒ 本层**不另造拒绝码**（既有 `error` 逐字
+        # 不变），只在既有拒绝上加两个加法键：`code` = 精确原因码（真源取值域）、
+        # `allowed_types` = 合法类型集。唯一一处新增拦截在下方「放行兜底」。
+        # 开关 `FLUTE_TYPE_ALIGN` = enforce（默认）| observe（只审计）| off（摘除）。
+        align_mode = type_align_mode()
+        align_code, align_why, align_audit = "", "", 0
+        if align_mode != "off":
+            _align_ok, _acode, _awhy = type_alignment_check(msg_type)
+            if not _align_ok:
+                align_code, align_why = _acode, _awhy
+                align_audit = record_convergence_audit(
+                    reason_code=_acode, reason=_awhy, mode=align_mode,
+                    decision=("refused" if align_mode == "enforce" else "observed"),
+                    msg_type=msg_type, sender=sender, recipient=target_agent_id,
+                    content=content, conn=conn,
+                )
+                print(f"[flute] type alignment: code={_acode} mode={align_mode} "
+                      f"{sender} -> {to_name} type={msg_type} audit={align_audit}")
+
         # v2.5: Echo dedup at intake — skip if same sender+content within window
         if _check_echo(sender, content):
             conn.close()
@@ -1359,6 +1646,7 @@ class FluteHandler(BaseHTTPRequestHandler):
         # Store message with to_name for bridge display
         msg_channel = f"dm:{min(sender, target_agent_id)}:{max(sender, target_agent_id)}"
         conversation_id = body.get("conversation_id", "")
+        requested_conv = conversation_id   # 快照：下面会为新会话生成 id
 
         # ── v4.4 归属校验（设计 §L1）──────────────────────────────
         # 「这条消息是否属于收信方正在办的那一条任务？」
@@ -1391,31 +1679,125 @@ class FluteHandler(BaseHTTPRequestHandler):
                         "audit_id": audit_id,
                     }, 409)
 
+        term_mode = terminal_gate_mode()
         # v2.0: Server-side conversation management
         if not conversation_id:
             conversation_id = _generate_conv_id(sender)
-        
+
+        # ── v4.5 终态收敛判定（设计 §L3 ①）──────────────────────
+        # ⚠️ 判定必须发生在既有状态机**推进之前**：`_check_conversation_limit`
+        # 允许一条消息时会把 `last_type` 改写成当前类型 —— 用改写后的状态判
+        # 「这条会话是不是已经关了」，会把「本条消息正在关闭」误判成「早就关了」
+        # （deliver 自己会被自己拒掉）。
+        # 关闭之后**任何**类型都不得再推进这条会话（含绕行类型 chat）：
+        #   · 绕行类型 —— 既有状态机旁路不拦，本层拦（本卡唯一的新增拒绝）
+        #   · 非绕行类型 —— 让既有那句拒绝原样出口（`error` / `reason` 逐字不变），
+        #     本层只补 `code` + 审计（见下方 conversation_limit 分支）
+        # 开关 `FLUTE_TERMINAL_GATE`：enforce（默认）/ observe（只审计）/ off。
+        term_closed, term_code, term_why, term_receipt = False, "", "", None
+        if term_mode != "off" and requested_conv:
+            _tok, term_code, term_why, term_receipt = terminal_check(
+                conn, msg_type=msg_type, conversation_id=requested_conv)
+            term_closed = not _tok
+            if term_closed:
+                audit_id = record_convergence_audit(
+                    reason_code=term_code, reason=term_why, mode=term_mode,
+                    decision=("refused" if term_mode == "enforce" else "observed"),
+                    msg_type=msg_type, sender=sender, recipient=target_agent_id,
+                    conversation_id=requested_conv,
+                    last_type=(term_receipt or {}).get("last_type", ""),
+                    content=content, conn=conn,
+                )
+                print(f"[flute] terminal gate: code={term_code} mode={term_mode} "
+                      f"{sender} -> {to_name} conv={requested_conv} "
+                      f"type={msg_type} audit={audit_id}")
+                if term_mode == "enforce" and SPEC.is_bypass(msg_type):
+                    conn.close()
+                    return self._send_json(refusal_envelope(
+                        "conversation_limit", term_why,
+                        conversation_id=requested_conv, code=term_code,
+                        allowed_types=(term_receipt or {}).get("allowed_types", []),
+                        receipt=term_receipt, audit_id=audit_id,
+                    ), 409)
+
         # Always check/create conversation record (first message creates, subsequent enforce limits)
         allowed, reason = _check_conversation_limit(conversation_id, msg_type, sender, msg_channel, conn, content)
         if not allowed:
+            _row = conversation_state(conn, conversation_id)
+            _receipt = conversation_receipt(_row, msg_type=msg_type,
+                                            conversation_id=conversation_id)
+            # v4.5 会话收敛 · 加法部分：既有 `error` / `reason` / `conversation_id`
+            # **逐字不动**（卡片约束），只在上面补 `code` / 合法类型 / 回执 / 审计号。
+            _code = convergence_code(closed=term_closed,
+                                     align_code=align_code, align_mode=align_mode,
+                                     term_mode=term_mode)
+            _audit = align_audit
+            if align_code:
+                # 未知类型：既有那句「指向错误类型」的话保留在前，精确诊断追加在后
+                _why = f"{reason}［{align_why}］"
+            elif term_closed:
+                # 已关闭：既有那句「交付关闭」保留在前，追加「去哪儿开新会话」
+                _why = (f"{reason}［{SPEC.terminal_rejection((term_receipt or {}).get('closed_type', ''))}］")
+            else:
+                _why = reason
             conn.close()
-            return self._send_json({
-                "error": "conversation_limit",
-                "reason": reason,
-                "conversation_id": conversation_id,
-            }, 409)
+            return self._send_json(refusal_envelope(
+                "conversation_limit", _why, conversation_id=conversation_id,
+                code=_code,
+                allowed_types=(_receipt["allowed_types"] if term_mode != "off" else None),
+                receipt=(_receipt if term_mode != "off" else None),
+                audit_id=_audit,
+            ), 409)
+
+        # 兜底（enforce）：既有状态机**放行**了本该拦下的消息 —— 未知类型，或
+        # 「已关闭的会话 + 非绕行类型」在既有转移表上碰巧放行。拦下，但**不动**
+        # `error`（沿用 `conversation_limit`），精确原因在加法字段 `code`。
+        if align_mode == "enforce" and align_code:
+            conn.close()
+            return self._send_json(refusal_envelope(
+                "conversation_limit", align_why, conversation_id=conversation_id,
+                code=align_code, allowed_types=SPEC.message_type_names(),
+                audit_id=align_audit,
+            ), 409)
+        if term_mode == "enforce" and term_closed:
+            conn.close()
+            return self._send_json(refusal_envelope(
+                "conversation_limit", term_why,
+                conversation_id=requested_conv, code=term_code,
+                allowed_types=(term_receipt or {}).get("allowed_types", []),
+                receipt=term_receipt,
+            ), 409)
         cursor = conn.execute(
             "INSERT INTO flute_messages (channel_id, sender, content, msg_type, story_id, delivery_status, to_name, conversation_id, origin) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
             (msg_channel, sender, content, msg_type, story_id, to_name, conversation_id, origin)
         )
         msg_id = cursor.lastrowid
         row = conn.execute("SELECT * FROM flute_messages WHERE id = ?", (msg_id,)).fetchone()
+
+        # v4.5 幂等账本：首投就记（重复投递查到的就是这一条）
+        if idem_key:
+            record_idempotency(
+                idem_key=idem_key, sender=sender, msg_id=msg_id_raw,
+                message_id=int(msg_id or 0), conversation_id=conversation_id,
+                msg_type=msg_type, conn=conn,
+            )
+
+        # v4.5 终态落痕：本条消息让会话到达终态 ⇒ 记下关闭类型与时刻
+        # （`FLUTE_TERMINAL_GATE=off` 时不落痕 ⇒ 库与拦截面一起回到既有形状）
+        if term_mode != "off" and SPEC.is_terminal_type(msg_type):
+            mark_conversation_closed(conversation_id, msg_type, conn=conn)
+
         conn.commit()
 
         # v4.4 宽容但记账：类型不在接收方声明内（且非 strict）→ 照投，但记一笔，
         # 供该客户端的会话注入报告「有 N 条未处理消息（类型 X，原因：适配器旧）」。
         for _acct_id in precheck["account"]:
             record_undeliverable(_acct_id, msg_type, conn=conn)
+        # v4.5 会话回执（加法）：`FLUTE_TERMINAL_GATE=off` 时为 None ⇒ 响应回到既有形状
+        receipt = (conversation_receipt(conversation_state(conn, conversation_id),
+                                        msg_type=msg_type,
+                                        conversation_id=conversation_id)
+                   if term_mode != "off" else None)
         conn.close()
 
         msg_dict = dict(row)
@@ -1434,6 +1816,10 @@ class FluteHandler(BaseHTTPRequestHandler):
             "conversation_id": conversation_id,
             "dm": True,
         }
+        if receipt is not None:
+            # v4.5 会话回执（加法）：把会话状态摊开给发送方看 ⇒ 下一步能用什么
+            # 类型一目了然，不必「被拒再改道」地试探。
+            response["conversation"] = receipt
         if precheck["account"]:
             response["delivery_advisory"] = {
                 "msg_type": msg_type,
@@ -1529,6 +1915,54 @@ class FluteHandler(BaseHTTPRequestHandler):
         if _check_echo(sender, content):
             return self._send_json({"status": "echo_skipped"}, 200)
 
+        # ── v4.5 幂等（设计 §L3 ②）—— 频道路径与点对点同一套规则 ──
+        idem_mode = idempotency_mode()
+        msg_id_raw = str(body.get("msg_id") or "").strip()
+        idem_key = (idempotency_digest(sender, msg_id_raw)
+                    if (idem_mode != "off" and msg_id_raw) else "")
+        if idem_key:
+            _ic = get_connection()
+            prev = lookup_idempotency(idem_key, conn=_ic)
+            if prev:
+                record_convergence_audit(
+                    reason_code=CONVERGENCE_DUPLICATE,
+                    reason="同一 msg_id 重复投递：只处理一次（未重复落库、未重复投递、未重复推进状态）",
+                    mode=idem_mode, decision="deduplicated", msg_type=msg_type,
+                    sender=sender, recipient=channel_id,
+                    conversation_id=prev["conversation_id"] or "",
+                    idem_digest=idem_key, content=content, conn=_ic,
+                )
+                _ic.close()
+                return self._send_json({
+                    "message_id": prev["message_id"],
+                    "status": "duplicate",
+                    "duplicate": True,
+                    "channel_id": channel_id,
+                    "conversation_id": prev["conversation_id"] or "",
+                    "reason": "同一 msg_id 重复投递：只处理一次（返回首投的消息 id）",
+                }, 200)
+            _ic.close()
+
+        # ── v4.5 类型对齐（设计 §L3 ③）—— 频道路径与点对点同一套规则 ──
+        # 未知类型既有状态机本来就会拒 ⇒ 本层**不另造拒绝码**，只在既有拒绝上加
+        # 加法键（`code` / `allowed_types`）；唯一新增拦截在下方「放行兜底」。
+        align_mode = type_align_mode()
+        align_code, align_why, align_audit = "", "", 0
+        if align_mode != "off":
+            _align_ok, _acode, _awhy = type_alignment_check(msg_type)
+            if not _align_ok:
+                align_code, align_why = _acode, _awhy
+                _ac = get_connection()
+                align_audit = record_convergence_audit(
+                    reason_code=_acode, reason=_awhy, mode=align_mode,
+                    decision=("refused" if align_mode == "enforce" else "observed"),
+                    msg_type=msg_type, sender=sender,
+                    recipient=channel_id, content=content, conn=_ac,
+                )
+                _ac.close()
+                print(f"[flute] type alignment: code={_acode} mode={align_mode} "
+                      f"{sender} -> {channel_id} type={msg_type} audit={align_audit}")
+
         # ── v4.4 投递能力预检 ──
         # 私聊（单一接收方）→ 不可投递即拒（回报发送方）；
         # 频道广播（多接收方）→ 不能因一个成员旧就拒发全员，改为记账 + 回执提醒。
@@ -1550,22 +1984,90 @@ class FluteHandler(BaseHTTPRequestHandler):
                 undeliverable_payload(msg_type, label, blocked_id, blocked_state), 409
             )
 
-        conversation_id = body.get("conversation_id", "")
-        if not conversation_id:
-            conversation_id = _generate_conv_id(sender)
+        requested_conv = body.get("conversation_id", "")
+        conversation_id = requested_conv or _generate_conv_id(sender)
         conn = get_connection()
+
+        term_mode = terminal_gate_mode()
+
+        # ── v4.5 终态收敛判定（设计 §L3 ①）—— 与点对点同一套规则、同一时机 ──
+        # ⚠️ 必须在既有状态机推进之前判定（`_check_conversation_limit` 会改写
+        # `last_type`）；只对**显式引用已有会话**的消息生效 —— 不带 conversation_id
+        # 就是新会话。绕行类型（chat）既有旁路不拦，本层拦；非绕行类型让既有那句
+        # 拒绝原样出口，本层只补 `code`。
+        term_closed, term_code, term_why, term_receipt = False, "", "", None
+        if term_mode != "off" and requested_conv:
+            _tok, term_code, term_why, term_receipt = terminal_check(
+                conn, msg_type=msg_type, conversation_id=requested_conv)
+            term_closed = not _tok
+            if term_closed:
+                audit_id = record_convergence_audit(
+                    reason_code=term_code, reason=term_why, mode=term_mode,
+                    decision=("refused" if term_mode == "enforce" else "observed"),
+                    msg_type=msg_type, sender=sender, recipient=channel_id,
+                    conversation_id=requested_conv,
+                    last_type=(term_receipt or {}).get("last_type", ""),
+                    content=content, conn=conn,
+                )
+                print(f"[flute] terminal gate: code={term_code} mode={term_mode} "
+                      f"{sender} -> {channel_id} conv={requested_conv} "
+                      f"type={msg_type} audit={audit_id}")
+                if term_mode == "enforce" and SPEC.is_bypass(msg_type):
+                    conn.close()
+                    return self._send_json(refusal_envelope(
+                        "conversation_limit", term_why,
+                        conversation_id=requested_conv, code=term_code,
+                        allowed_types=(term_receipt or {}).get("allowed_types", []),
+                        receipt=term_receipt, audit_id=audit_id,
+                    ), 409)
+
         # A2A v4.1: channel endpoint now enforces the same state machine as
         # point-to-point. chat bypasses (allowed without tracking).
         # v4.4: 绕过类型由真源判定（state_machine.bypass）。
         if not SPEC.is_bypass(msg_type):
             allowed, reason = _check_conversation_limit(conversation_id, msg_type, sender, channel_id, conn, content)
             if not allowed:
+                _row = conversation_state(conn, conversation_id)
+                _receipt = conversation_receipt(_row, msg_type=msg_type,
+                                                conversation_id=conversation_id)
+                # v4.5 会话收敛 · 加法部分：既有 `error` / `reason` / `conversation_id`
+                # **逐字不动**，只补 `code` / 合法类型 / 回执 / 审计号。
+                _code = convergence_code(closed=term_closed,
+                                         align_code=align_code, align_mode=align_mode,
+                                         term_mode=term_mode)
+                _audit = align_audit
+                if align_code:
+                    _why = f"{reason}［{align_why}］"
+                elif term_closed:
+                    _why = (f"{reason}［{SPEC.terminal_rejection((term_receipt or {}).get('closed_type', ''))}］")
+                else:
+                    _why = reason
                 conn.close()
-                return self._send_json({
-                    "error": "conversation_limit",
-                    "reason": reason,
-                    "conversation_id": conversation_id,
-                }, 409)
+                return self._send_json(refusal_envelope(
+                    "conversation_limit", _why, conversation_id=conversation_id,
+                    code=_code,
+                    allowed_types=(_receipt["allowed_types"] if term_mode != "off" else None),
+                    receipt=(_receipt if term_mode != "off" else None),
+                    audit_id=_audit,
+                ), 409)
+
+        # 兜底（enforce）：既有状态机放行了本该拦下的消息（未知类型 / 已关闭会话
+        # 在既有转移表上碰巧放行）⇒ 拦下，但**不动** `error`。
+        if align_mode == "enforce" and align_code:
+            conn.close()
+            return self._send_json(refusal_envelope(
+                "conversation_limit", align_why, conversation_id=conversation_id,
+                code=align_code, allowed_types=SPEC.message_type_names(),
+                audit_id=align_audit,
+            ), 409)
+        if term_mode == "enforce" and term_closed:
+            conn.close()
+            return self._send_json(refusal_envelope(
+                "conversation_limit", term_why,
+                conversation_id=requested_conv, code=term_code,
+                allowed_types=(term_receipt or {}).get("allowed_types", []),
+                receipt=term_receipt,
+            ), 409)
         cursor = conn.execute(
             "INSERT INTO flute_messages (channel_id, sender, content, msg_type, story_id, conversation_id, origin) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (channel_id, sender, content, msg_type, story_id, conversation_id, origin)
@@ -1599,11 +2101,32 @@ class FluteHandler(BaseHTTPRequestHandler):
         # v4.4 宽容但记账（频道广播场景同样适用于历史类型）
         for _acct_id in precheck["account"]:
             record_undeliverable(_acct_id, msg_type, conn=conn)
+
+        # v4.5 幂等账本：首投就记（重复投递查到的就是这一条）
+        if idem_key:
+            record_idempotency(
+                idem_key=idem_key, sender=sender, msg_id=msg_id_raw,
+                message_id=int(msg_id or 0), conversation_id=conversation_id,
+                msg_type=msg_type, conn=conn,
+            )
+
+        # v4.5 终态落痕：本条消息让会话到达终态 ⇒ 记下关闭类型与时刻
+        # （`FLUTE_TERMINAL_GATE=off` 时不落痕 ⇒ 库与拦截面一起回到既有形状）
+        if term_mode != "off" and SPEC.is_terminal_type(msg_type):
+            mark_conversation_closed(conversation_id, msg_type, conn=conn)
+
+        # v4.5 会话回执（加法）：`FLUTE_TERMINAL_GATE=off` 时为 None ⇒ 响应回到既有形状
+        receipt = (conversation_receipt(conversation_state(conn, conversation_id),
+                                        msg_type=msg_type,
+                                        conversation_id=conversation_id)
+                   if term_mode != "off" else None)
         conn.commit()
         conn.close()
 
         msg_dict = dict(row)
         msg_dict["type"] = msg_type  # v2.3
+        if receipt is not None:
+            msg_dict["conversation"] = receipt   # v4.5 会话回执（加法）
 
         _notify_channel(channel_id, msg_dict)
 

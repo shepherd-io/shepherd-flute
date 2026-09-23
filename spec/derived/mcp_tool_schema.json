@@ -1,6 +1,6 @@
 {
   "name": "flute_send",
-  "description": "通过牧笛（Flute）向另一个智能体发送 A2A 消息。协议版本 4.4.0，契约指纹 sha256:b3c5d6d7ebbed6937fc464d74e6642fa7a7711c0c33ccf95d019cfa5bb2ea7ba。类型集与状态机由 spec/protocol.yaml 生成，勿手改。",
+  "description": "通过牧笛（Flute）向另一个智能体发送 A2A 消息。协议版本 4.5.0，契约指纹 sha256:426ae7b1137fc91c5e65273d91caed38958ae9ffca3a8979e174c5856c999b37。类型集与状态机由 spec/protocol.yaml 生成，勿手改。",
   "input_schema": {
     "type": "object",
     "properties": {
@@ -44,8 +44,8 @@
     "additionalProperties": false
   },
   "x-protocol": {
-    "protocol_version": "4.4.0",
-    "contract_fingerprint": "sha256:b3c5d6d7ebbed6937fc464d74e6642fa7a7711c0c33ccf95d019cfa5bb2ea7ba",
+    "protocol_version": "4.5.0",
+    "contract_fingerprint": "sha256:426ae7b1137fc91c5e65273d91caed38958ae9ffca3a8979e174c5856c999b37",
     "state_machine": {
       "openers": [
         "task",

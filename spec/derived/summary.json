@@ -1,7 +1,7 @@
 {
   "_generated": "本文件由 spec/protocol.yaml 生成，请勿手改。\nRegenerate: python3 scripts/gen_protocol_artifacts.py\n",
-  "protocol_version": "4.4.0",
-  "contract_fingerprint": "sha256:b3c5d6d7ebbed6937fc464d74e6642fa7a7711c0c33ccf95d019cfa5bb2ea7ba",
+  "protocol_version": "4.5.0",
+  "contract_fingerprint": "sha256:426ae7b1137fc91c5e65273d91caed38958ae9ffca3a8979e174c5856c999b37",
   "message_types": [
     "chat",
     "task",

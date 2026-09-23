@@ -23,7 +23,7 @@ protocol:
   name: flute
   display_name: 牧笛
   # version 只是人类可读标签 —— 判定一律看 contract_fingerprint（设计 §三）
-  version: "4.4.0"
+  version: "4.5.0"
   fingerprint:
     algo: sha256
     # 参与指纹的五项 = 「影响下游的部分」
@@ -159,6 +159,10 @@ fields:
     body_key: conversation_id
     required: false
     summary: 会话标识，状态机的键；缺省时服务端生成
+  - name: msg_id
+    body_key: msg_id
+    required: false
+    summary: 发送方幂等键 —— 同一发送方重复投递同一 msg_id 只处理一次（服务端回带 duplicate=true，不重复落库、不重复投递、不重复推进状态）
   - name: origin
     body_key: origin
     required: false
@@ -220,6 +224,11 @@ state_machine:
     unknown: 对话状态未知，无法继续
   opener_rejection: 新对话只能用 task(协作)、query(咨询) 或 request(提需求) 开启
   feedback_limit_rejection: 反馈已达上限({limit}次)，请基于已有信息用 deliver 提交
+  # v4.5 终态收敛：关闭之后**任何**类型都不得再推进这条会话（含绕行类型 chat）。
+  # 终态类型集不在此处手写 —— 由 message_types[].closes_conversation 派生。
+  terminal_rejection: 对话已由 {closed_type} 关闭（deliver / answer 为终态），对方不得再回；要发起新任务请另起新会话（task / request / query）
+  # v4.5 类型对齐：不认识类型就**直接失败并列出合法类型**，不给「改道试探」留口子
+  unknown_type_rejection: 服务端不认识消息类型 {type}；合法类型：{types}。请改用合法类型重发，不要改道试探
 
 # ── 端点（method + path 参与指纹）───────────────────────────────
 endpoints:
@@ -235,6 +244,9 @@ endpoints:
   - method: GET
     path: /api/v1/ownership/audit
     summary: 归属校验拒绝记录（审计留痕：原因码 + 参与方 + 归属会话）
+  - method: GET
+    path: /api/v1/convergence/audit
+    summary: 会话收敛审计（终态拒绝 / 未知类型拒绝 / 重复投递去重，均留痕）
   - method: POST
     path: /api/v1/messages/to
     summary: 点对点发送（投递能力预检在此生效）
@@ -330,6 +342,17 @@ change_log:
         name: dispatcher
       - kind: endpoint
         name: /api/v1/ownership/audit
+  - since_version: "4.5.0"
+    summary: 会话收敛 —— deliver/answer 为终态（关闭后任何类型不得再推进，含绕行类型 chat）；幂等键 msg_id 重复投递只处理一次；未知类型直接失败并列出合法类型（不改道）。既有拒绝信封的键（error/reason/conversation_id）一律不动，精确原因码只走加法字段 code；三者均可开关（FLUTE_TERMINAL_GATE / FLUTE_IDEMPOTENCY / FLUTE_TYPE_ALIGN）
+    level: L1
+    breaking: false
+    affected:
+      - kind: field
+        name: msg_id
+      - kind: state_machine
+        name: deliver
+      - kind: endpoint
+        name: /api/v1/convergence/audit
 
 # ── 协商结论的取值域（protocol_status / agents[].protocol.status）──────
 # 依据：设计 v1.1 §二（四级分类）+ §四（能报错的降级续跑，不能报错的硬失败）。
@@ -366,8 +389,32 @@ negotiation:
     - adapter_stale
     - ok
 
-# ── 修复话术模板（/diagnose 的 fix_options 由这些模板生成）──────
-fix_templates:
+# ── 会话收敛的取值域（拒绝信封的加法字段 `code` / /api/v1/convergence/audit）──
+# 依据：设计 §L3（终态收敛 / 幂等 / 类型对齐）。**不参与指纹**（本地策略面）。
+# ⚠️ 拒绝信封里既有键（`error` / `reason` / `conversation_id`）一律不动：
+#    新增的原因码只进加法字段 `code` —— 不认识它的老客户端不受影响。
+convergence:
+  # 三道光门的运行模式（环境变量 FLUTE_TERMINAL_GATE / FLUTE_IDEMPOTENCY /
+  # FLUTE_TYPE_ALIGN 取同一套取值；`off` = 整层摘除，回落既有行为）
+  modes:
+    - name: enforce
+      summary: 拦下（默认）
+    - name: observe
+      summary: 只审计不拦（灰度观察）
+    - name: "off"
+      summary: 整层摘除，回落既有行为
+  # 拒绝 / 去重的原因码取值域（加法字段 `code`；审计面 `reason_code` 同一套）
+  reason_codes:
+    - name: conversation_limit
+      summary: 该状态不允许这个消息类型（与既有 `error` 同名，便于对账）
+    - name: terminal_conversation
+      summary: 会话已由终态（deliver / answer）关闭 —— 任何类型不得再推进
+    - name: unknown_type
+      summary: 服务端不认识该消息类型（附合法类型集，不发「指向别的类型」的话）
+    - name: duplicate_message
+      summary: 同一 msg_id 重复投递 —— 只处理一次
+
+fix_templates:   # 修复话术模板（/diagnose 的 fix_options 由这些模板生成）
   upgrade: 升级适配器到 >= {min_version}（推荐）
   manual: 手工修改：{file}:{line} 的类型白名单补 "{missing}"
   manual_unresolved: 手工修改：在适配器的消息类型白名单处补 "{missing}"（未在本机定位到文件，可按 search 字段检索）
