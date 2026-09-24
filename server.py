@@ -7,6 +7,10 @@ Usage:
 
 v3.1: A2A v4.3 — 消息类型 `deliver`（交付结果）取代 `done`；`done` 保留为
       deprecated 兼容别名，两者在状态机中视为同一类型（不因改名改变语义）。
+v4.7: 投递语义（P1）—— 补投的**时效判断**（待投消息超 N 小时 ⇒ 不再补投、归档为
+      `expired`）／**待投堆积告警**（滞留 > 30 分钟 或 条数 > 5 ⇒ 告警）。只做加法、
+      逐项可摘除（开关见 FLUTE_WS_REPLAY_TTL_HOURS / FLUTE_WS_BACKLOG_*）。
+      设计依据 docs/design/message-reliability.md 附录。既有补投（replay）主体逐字未改。
 v4.6: 连接层可靠性（P0）—— 队列随 agent 常驻（断连不丢）／推送失败不静默（告警留痕）
       ／心跳参数可配（连接不该无故被判死）／双向健康检查（客户端自知失联 + 自动重连）。
       设计依据 docs/design/message-reliability.md 附录。逐项开关见 FLUTE_WS_* 环境变量。
@@ -1412,6 +1416,12 @@ class FluteHandler(BaseHTTPRequestHandler):
                 "idle_ping": _WS_IDLE_PING,
                 "ping_interval": _WS_PING_INTERVAL,
                 "ping_timeout": _WS_PING_TIMEOUT,
+                # v4.7 P1：补投时效 / 待投堆积判据（enabled=False ⇒ 该层已摘除）
+                "replay_ttl_hours": _WS_REPLAY_TTL_HOURS,
+                "replay_ttl_enabled": _WS_REPLAY_TTL_HOURS > 0,
+                "backlog_max_age": _WS_BACKLOG_MAX_AGE,
+                "backlog_max_count": _WS_BACKLOG_MAX_COUNT,
+                "backlog_sweep_interval": _WS_BACKLOG_SWEEP_INTERVAL,
             },
             "agents": items,
             "alerts": alerts,
@@ -2311,6 +2321,7 @@ class FluteHandler(BaseHTTPRequestHandler):
 # ═══════════════════════════════════════════════════════
 #  v4.6 连接层可靠性（P0 · 设计依据 docs/design/message-reliability.md 附录）
 #  「投递链路可靠性修复要求」：F1 队列常驻 / F2 失败不静默 / F3 心跳排查 / F4 双向健康检查
+#  v4.7 投递语义（P1）追加：F5 补投时效（超时归档 expired）/ F6 待投堆积告警
 #
 #  本段全部是**加法**：既有投递路径（_delayed_worker → _ws_notify_agent → 队列 →
 #  泵 → _mark_delivered）与既有补投逻辑（_ws_replay_pending）逐字未改。
@@ -2319,6 +2330,9 @@ class FluteHandler(BaseHTTPRequestHandler):
 #    FLUTE_WS_PUSH_ALERT=0      摘除 F2 告警留痕（日志仍会打一条 WARN）
 #    FLUTE_WS_IDLE_PING=1       恢复「泵内每 30s 手动 ping」（库自带 keepalive 已足够）
 #    FLUTE_WS_PING_INTERVAL / FLUTE_WS_PING_TIMEOUT  心跳间隔／超时阈值（秒）
+#    FLUTE_WS_REPLAY_TTL_HOURS=0   摘除 F5（待投一律补投，回到接线前行为）
+#    FLUTE_WS_BACKLOG_MAX_AGE / _MAX_COUNT  堆积判据（秒／条；任一为 0 ⇒ 该判据摘除，
+#                                 两者同时为 0 ⇒ 整层摘除）
 # ═══════════════════════════════════════════════════════
 
 #: F1 队列随 agent 常驻（不随连接销毁）
@@ -2334,6 +2348,18 @@ _WS_PING_TIMEOUT = float(os.environ.get("FLUTE_WS_PING_TIMEOUT", "90"))
 _WS_IDLE_PING = os.environ.get("FLUTE_WS_IDLE_PING", "0") != "0"
 #: v4.6 F1：泵内取队列的轮询间隔（秒）。投递延迟上限 = 该值。
 _WS_PUMP_POLL = float(os.environ.get("FLUTE_WS_PUMP_POLL", "0.1"))
+
+#: v4.7 F5 补投时效（小时）：待投消息超过该年龄 ⇒ **不再补投**，改归档为 `expired`。
+#:   <= 0 ⇒ 整层摘除（回到接线前行为：待投一律补投）。
+#:   ⚠️ 阈值设太短会误伤正常慢速会话 —— 设计定默认 1 小时，先观察。
+_WS_REPLAY_TTL_HOURS = float(os.environ.get("FLUTE_WS_REPLAY_TTL_HOURS", "1"))
+#: v4.7 F6 待投堆积判据：滞留超过该秒数 **或** 条数超过 _WS_BACKLOG_MAX_COUNT ⇒ 告警。
+#:   任一为 0 ⇒ 该判据摘除；两者同时为 0 ⇒ 整层摘除。
+_WS_BACKLOG_MAX_AGE = float(os.environ.get("FLUTE_WS_BACKLOG_MAX_AGE", "1800"))
+_WS_BACKLOG_MAX_COUNT = int(os.environ.get("FLUTE_WS_BACKLOG_MAX_COUNT", "5"))
+#: v4.7 F6 巡检周期（秒）/ 同 agent 告警冷却（秒，避免每轮巡检重复刷同一条堆积）
+_WS_BACKLOG_SWEEP_INTERVAL = float(os.environ.get("FLUTE_WS_BACKLOG_SWEEP_INTERVAL", "60"))
+_WS_BACKLOG_ALERT_COOLDOWN = float(os.environ.get("FLUTE_WS_BACKLOG_ALERT_COOLDOWN", "1800"))
 
 #: F4 双向健康检查事件名（客户端发 ping，服务端回 pong；老客户端不发 → 行为不变）
 WS_PING_EVENT = "ping"
@@ -2355,6 +2381,10 @@ _ws_queues_by_agent: dict[str, "queue.Queue"] = {}
 #: 最近一次「本 agent 有活动连接」的证明（连接建立 / 收到客户端 ping）
 _ws_last_seen: dict[str, float] = {}
 _ws_alert_lock = threading.Lock()
+#: v4.7 F6：堆积告警冷却表（agent_id → 上次告警时刻）；pending 清零后自动解除
+_ws_backlog_alerted: dict = {}
+#: v4.7 F6：巡检线程停止闸（进程退出/测试收尾用）
+_ws_backlog_stop = threading.Event()
 
 
 def _ws_log(line: str) -> None:
@@ -2402,6 +2432,122 @@ def _ws_msg_id(msg_json: str):
         return json.loads(msg_json).get("id")
     except Exception:
         return None
+
+
+# ── v4.7 F5：补投的「时效判断」（加法，只在补投前加这一层） ──────────
+
+def _ws_age_seconds(created_at) -> float | None:
+    """DB 时间戳 ⇒ 已滞留秒数。取不到／解析不了 ⇒ None（调用方按「未知」保守处理）。"""
+    if not created_at:
+        return None
+    text = str(created_at).strip().replace("T", " ")
+    if "." in text:
+        text = text.split(".", 1)[0]
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            ts = time.mktime(time.strptime(text, fmt))
+        except ValueError:
+            continue
+        return max(0.0, time.time() - ts)
+    return None
+
+
+def _ws_split_replay_rows(rows):
+    """F5：把待投行按**时效**分成 ``(fresh, expired_ids)``。
+
+    - 超时（age > ``_WS_REPLAY_TTL_HOURS`` 小时）⇒ 进 ``expired_ids``（调用方归档，不补投）
+    - 时效内、**或**时间戳解析不了 ⇒ 进 ``fresh``（**照常补投**，与接线前一致）
+    - 开关摘除（``_WS_REPLAY_TTL_HOURS <= 0``）⇒ 全部 ``fresh``（这一层完全摘除）
+    """
+    if _WS_REPLAY_TTL_HOURS <= 0:
+        return list(rows), []
+    ttl = _WS_REPLAY_TTL_HOURS * 3600.0
+    fresh, expired_ids = [], []
+    for row in rows:
+        age = _ws_age_seconds(row["created_at"])
+        if age is not None and age > ttl:
+            expired_ids.append(row["id"])
+        else:
+            fresh.append(row)
+    return fresh, expired_ids
+
+
+# ── v4.7 F6：待投堆积告警（周期巡检，把「静默堆积」变成可对账事件） ──
+
+def _ws_backlog_snapshot(conn=None) -> dict:
+    """按 agent 汇总「待投」点对点消息：``{agent_id: {count, oldest_age_s}}``。
+
+    通道键形态 ``dm:{a}:{b}`` 而两端 agent_id 自身含冒号，故按「子串命中」归属
+    —— 与 ``/connections`` 的 ``pending_dm`` 同一口径。
+    """
+    own = conn is None
+    conn = conn or get_connection()
+    try:
+        agents = [r["agent_id"] for r in conn.execute(
+            "SELECT agent_id FROM flute_agents").fetchall()]
+        rows = conn.execute(
+            "SELECT channel_id, created_at FROM flute_messages"
+            " WHERE delivery_status = 'pending'").fetchall()
+    finally:
+        if own:
+            conn.close()
+    snap: dict = {}
+    for row in rows:
+        ch = row["channel_id"] or ""
+        if not ch.startswith("dm:"):
+            continue
+        age = _ws_age_seconds(row["created_at"])
+        for aid in agents:
+            if aid not in ch:
+                continue
+            slot = snap.setdefault(aid, {"count": 0, "oldest_age_s": None})
+            slot["count"] += 1
+            if age is not None and (slot["oldest_age_s"] is None or age > slot["oldest_age_s"]):
+                slot["oldest_age_s"] = age
+    return snap
+
+
+def _ws_backlog_alert_once(conn=None) -> list:
+    """F6 一轮巡检：滞留 > 阈值 **或** 条数 > 阈值 ⇒ 对命中 agent 告警一次。
+
+    带**冷却**：同一 agent 在 ``_WS_BACKLOG_ALERT_COOLDOWN`` 内只报一次（否则每轮巡检
+    都刷一条，反而淹没日志）；pending 清零后冷却自动解除，下次堆积能再报。
+    返回本轮告警的 agent 列表（可对账）。
+    """
+    if _WS_BACKLOG_MAX_AGE <= 0 and _WS_BACKLOG_MAX_COUNT <= 0:
+        return []                      # 整层摘除
+    snap = _ws_backlog_snapshot(conn)
+    now = time.time()
+    fired: list = []
+    for aid, slot in sorted(snap.items()):
+        too_old = _WS_BACKLOG_MAX_AGE > 0 and (slot["oldest_age_s"] or 0.0) > _WS_BACKLOG_MAX_AGE
+        too_many = _WS_BACKLOG_MAX_COUNT > 0 and slot["count"] > _WS_BACKLOG_MAX_COUNT
+        if not (too_old or too_many):
+            _ws_backlog_alerted.pop(aid, None)
+            continue
+        last = _ws_backlog_alerted.get(aid)
+        if last is not None and (now - last) < _WS_BACKLOG_ALERT_COOLDOWN:
+            continue
+        _ws_backlog_alerted[aid] = now
+        reasons = []
+        if too_many:
+            reasons.append(f"count={slot['count']}>{_WS_BACKLOG_MAX_COUNT}")
+        if too_old:
+            reasons.append(f"oldest={int(slot['oldest_age_s'])}s>{int(_WS_BACKLOG_MAX_AGE)}s")
+        _ws_alert("pending_backlog", aid,
+                  detail="pending DM backlog (" + ", ".join(reasons)
+                         + ") - messages retained, awaiting reconnect/replay")
+        fired.append(aid)
+    return fired
+
+
+def _ws_backlog_sweeper(stop: "threading.Event") -> None:
+    """F6 后台巡检线程体：周期扫描待投堆积（出错绝不弄死线程）。"""
+    while not stop.wait(max(0.1, _WS_BACKLOG_SWEEP_INTERVAL)):
+        try:
+            _ws_backlog_alert_once()
+        except Exception as exc:  # pragma: no cover - 巡检异常只留痕
+            _ws_log(f"[flute][WARN] backlog sweep failed: {exc!r}")
 
 
 def _ws_prune_agent_queue(agent_id: str) -> int:
@@ -2755,6 +2901,24 @@ async def _ws_replay_pending(agent_id: str, websocket):
             conn.close()
             return
 
+        # v4.7 F5（加法）：补投前的**时效判断** —— 超过 N 小时的待投不再补投，改归档为
+        # `expired`（既不投给接收方、也不再算待投）。时效内的行照常走下面的发送循环：
+        # 既有补投主体（查询 / 发送 / 置 replayed）**逐字未改**。
+        rows, expired_ids = _ws_split_replay_rows(rows)
+        if expired_ids:
+            placeholders = ",".join("?" * len(expired_ids))
+            conn.execute(
+                f"UPDATE flute_messages SET delivery_status = 'expired' "
+                f"WHERE delivery_status = 'pending' AND id IN ({placeholders})",
+                expired_ids,
+            )
+            conn.commit()
+            _ws_log(f"[flute] WS replay: {len(expired_ids)} pending expired "
+                    f"(>{_WS_REPLAY_TTL_HOURS}h) for {agent_id} — archived, not replayed")
+        if not rows:
+            conn.close()
+            return
+
         print(f"[flute] WS replay: found {len(rows)} pending for {agent_id}, sending...")
         replayed_ids = []
         for row in rows:
@@ -2848,9 +3012,18 @@ def _start_ws_server(host: str, port: int):
 
     t = threading.Thread(target=_thread_target, daemon=True, name="flute-ws")
     t.start()
+    # v4.7 F6：待投堆积巡检（独立守护线程；纯 DB 扫描，不依赖 WS 连接）
+    if _WS_BACKLOG_MAX_AGE > 0 or _WS_BACKLOG_MAX_COUNT > 0:
+        threading.Thread(target=_ws_backlog_sweeper, args=(_ws_backlog_stop,),
+                         daemon=True, name="flute-backlog").start()
     _ws_log(f"[flute] WS server listening on {host}:{port} "
             f"(ping_interval={ping_interval}s, ping_timeout={ping_timeout}s, "
             f"queue_resident={_WS_QUEUE_RESIDENT}, alerts={_WS_PUSH_ALERT})")
+    _age_knob = f">{int(_WS_BACKLOG_MAX_AGE)}s" if _WS_BACKLOG_MAX_AGE > 0 else "off"
+    _cnt_knob = f">{_WS_BACKLOG_MAX_COUNT}条" if _WS_BACKLOG_MAX_COUNT > 0 else "off"
+    _ws_log(f"[flute] 投递语义（P1 v4.7）：补投时效={_WS_REPLAY_TTL_HOURS}h（F5，<=0 即摘除）；"
+            f"堆积判据：滞留{_age_knob} / 条数{_cnt_knob}"
+            f"（F6，巡检 {_WS_BACKLOG_SWEEP_INTERVAL}s，冷却 {int(_WS_BACKLOG_ALERT_COOLDOWN)}s）")
 
 
 def main():

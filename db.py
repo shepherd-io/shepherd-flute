@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS flute_messages (
     content         TEXT NOT NULL,
     msg_type        TEXT DEFAULT 'text',
     story_id        TEXT,
+    -- v4.7: pending（待投）/ delivered（已送达）/ replayed（补投过）/ expired（超补投时效，已归档）
     delivery_status TEXT DEFAULT 'pending',
     to_name         TEXT DEFAULT '',
     conversation_id TEXT DEFAULT '',
@@ -192,6 +193,7 @@ CREATE INDEX IF NOT EXISTS idx_idempotency_sender
 --        | push_failed（推送中途连接断，消息保留待投）
 --        | queue_full（常驻队列已满，消息保留待投）
 --        | connection_reaped（服务端判定连接已死并回收）
+--        | pending_backlog（v4.7 F6：待投堆积 —— 滞留 > 30min 或 条数 > 5）
 -- 纪律：不存正文，只存 msg_id 与短摘要。
 CREATE TABLE IF NOT EXISTS flute_connection_alerts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,

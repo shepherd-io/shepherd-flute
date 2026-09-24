@@ -174,7 +174,7 @@ fields:
   - name: delivery_status
     body_key: delivery_status
     required: false
-    summary: 投递状态 pending 或 delivered 或 replayed
+    summary: 投递状态 pending 或 delivered 或 replayed 或 expired（expired = 待投超过补投时效，已归档、不再补投）
   - name: created_at
     body_key: created_at
     required: false
