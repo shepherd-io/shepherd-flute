@@ -1413,6 +1413,8 @@ class FluteHandler(BaseHTTPRequestHandler):
             "knobs": {
                 "queue_resident": _WS_QUEUE_RESIDENT,
                 "push_alert": _WS_PUSH_ALERT,
+                # v4.8 F2 收口：同一 agent 同一次失联只打第一行日志（DB 仍逐条记账）
+                "alert_dedup": _WS_ALERT_DEDUP,
                 "idle_ping": _WS_IDLE_PING,
                 "ping_interval": _WS_PING_INTERVAL,
                 "ping_timeout": _WS_PING_TIMEOUT,
@@ -2328,6 +2330,7 @@ class FluteHandler(BaseHTTPRequestHandler):
 #  新增能力逐项可摘除（环境变量，默认开）：
 #    FLUTE_WS_QUEUE_RESIDENT=0  摘除 F1（回到「找不到队列即丢」的接线前行为）
 #    FLUTE_WS_PUSH_ALERT=0      摘除 F2 告警留痕（日志仍会打一条 WARN）
+#    FLUTE_WS_ALERT_DEDUP=0     摘除 F2 收口「失联期日志去重」（每次投递都打一行）
 #    FLUTE_WS_IDLE_PING=1       恢复「泵内每 30s 手动 ping」（库自带 keepalive 已足够）
 #    FLUTE_WS_PING_INTERVAL / FLUTE_WS_PING_TIMEOUT  心跳间隔／超时阈值（秒）
 #    FLUTE_WS_REPLAY_TTL_HOURS=0   摘除 F5（待投一律补投，回到接线前行为）
@@ -2386,6 +2389,20 @@ _ws_backlog_alerted: dict = {}
 #: v4.7 F6：巡检线程停止闸（进程退出/测试收尾用）
 _ws_backlog_stop = threading.Event()
 
+#: v4.8 F2 收口：`no_connection` 的**失联期去重**。
+#:   设计依据 docs/design/message-reliability.md 附录「投递链路可靠性修复要求」
+#:   六、收口 C1（失联期告警去重）——失联期间**每条**待投消息都打一行 ERROR
+#:   会把日志刷成同一个 agent 的复读机；但「首次必须看得见」不能丢。
+#:   故只收敛**日志**：同一 agent 在同一次失联期内**只打第一行**
+#:   （含那条 NO QUEUE debug 行），DB（连接层告警表）仍**逐条**
+#:   记账 ⇒ 对账能力不丢。
+#:   失联期 = 从「首次发现无活动连接」到「重新武装」之间；重新武装 =
+#:   重连成功（_ws_handler 登记连接）**或** 投递成功（泵内标记 delivered）。
+#:   FLUTE_WS_ALERT_DEDUP=0 ⇒ 摘除本层（每次投递都打一行，回到接线后的行为）。
+_WS_ALERT_DEDUP = os.environ.get("FLUTE_WS_ALERT_DEDUP", "1") != "0"
+#: 处于「本次失联已打过第一行」状态的 agent 集合
+_ws_no_conn_alerted: set = set()
+
 
 def _ws_log(line: str) -> None:
     """连接生命周期日志：stderr + 立即 flush（stdout 在 systemd 下块缓冲，
@@ -2411,12 +2428,43 @@ def _ws_connection_alive(agent_id: str) -> bool:
         return _ws_connections.get(agent_id) is not None
 
 
+def _ws_outage_first_line(agent_id: str) -> bool:
+    """v4.8 F2 收口：本次「失联期」是否为该 agent 的**第一行**。
+
+    返回 True ⇒ 调用方照常打日志；返回 False ⇒ 本次失联已经打过第一行 ⇒ 收敛
+    （返回 False 时**不再**重复打）。`_WS_ALERT_DEDUP=0`（摘除本层）恒返回 True。
+    """
+    if not _WS_ALERT_DEDUP:
+        return True
+    with _ws_alert_lock:
+        if agent_id in _ws_no_conn_alerted:
+            return False
+        _ws_no_conn_alerted.add(agent_id)
+        return True
+
+
+def _ws_alert_rearm(agent_id: str) -> None:
+    """结束该 agent 的「失联期」：下一次 no_connection 重新打第一行。
+
+    触发点 = **重连成功**（_ws_handler 登记连接）或 **投递成功**（泵内标记 delivered）。
+    """
+    if not _WS_ALERT_DEDUP:
+        return
+    with _ws_alert_lock:
+        _ws_no_conn_alerted.discard(agent_id)
+
+
 def _ws_alert(event: str, agent_id: str, *, msg_id=None, detail: str = "",
-              level: str = "ERROR") -> None:
-    """F2：连接层异常 ⇒ ERROR 级日志 ＋ 审计落库（不得静默丢弃）。"""
+              level: str = "ERROR", muted: bool = False) -> None:
+    """F2：连接层异常 ⇒ ERROR 级日志 ＋ 审计落库（不得静默丢弃）。
+
+    v4.8 F2 收口：`muted=True` ⇒ 只收敛**这一行日志**（同一 agent 同一失联期内的
+    后续条目），DB 审计照旧**逐条**落账。
+    """
     tag = "ERROR" if level == "ERROR" else "WARN"
-    _ws_log(f"[flute][{tag}] connection-layer {event}: agent={agent_id} "
-            f"msg_id={msg_id if msg_id is not None else '-'} {detail}".rstrip())
+    if not muted:
+        _ws_log(f"[flute][{tag}] connection-layer {event}: agent={agent_id} "
+                f"msg_id={msg_id if msg_id is not None else '-'} {detail}".rstrip())
     if not _WS_PUSH_ALERT:
         return
     try:
@@ -2662,6 +2710,9 @@ async def _ws_handler(websocket, path=None):
         _ws_refcount[agent_id] = _ws_refcount.get(agent_id, 0) + 1
         _ws_last_seen[agent_id] = time.time()
 
+    # v4.8 F2 收口：**重连成功** ⇒ 结束上一次的失联期（下次真的再失联才重新打第一行）
+    _ws_alert_rearm(agent_id)
+
     conn = get_connection()
     conn.execute(
         "INSERT OR REPLACE INTO flute_connections (agent_id, connected_at) VALUES (?, datetime('now','localtime'))",
@@ -2778,6 +2829,8 @@ async def _ws_handler(websocket, path=None):
                 break
             # Mark as delivered to prevent replay on reconnect
             await loop.run_in_executor(None, _mark_delivered, msg, agent_id)
+            # v4.8 F2 收口：**投递成功** ⇒ 重新武装（下次失联重新打第一行）
+            _ws_alert_rearm(agent_id)
             pump_count += 1
             if pump_count <= 3 or pump_count % 50 == 0:
                 sys.stderr.write(f"[flute-dbg] pump_messages: sent #{pump_count} to {agent_id} (qsize={msg_queue.qsize()})\n")
@@ -2957,21 +3010,30 @@ def _ws_notify_agent(agent_id: str, msg_json: str):
     q = _ws_queues_by_agent.get(agent_id)
     if q is None and not _WS_QUEUE_RESIDENT:
         # 摘除开关：回到接线前行为（找不到队列 ⇒ 丢弃），但仍必须告警
-        sys.stderr.write(f"[flute-dbg] _ws_notify_agent: NO QUEUE for {agent_id}\n")
-        sys.stderr.flush()
+        # v4.8 F2 收口：同一失联期只打第一行（DB 仍逐条记账）
+        first = _ws_outage_first_line(agent_id)
+        if first:
+            sys.stderr.write(f"[flute-dbg] _ws_notify_agent: NO QUEUE for {agent_id}\n")
+            sys.stderr.flush()
         _ws_alert("no_connection", agent_id, msg_id=_ws_msg_id(msg_json),
-                  detail="no resident queue (F1 disabled) — message dropped")
+                  detail="no resident queue (F1 disabled) — message dropped",
+                  muted=not first)
         return
     if q is None:
         q = _ws_agent_queue(agent_id)
 
     if not _ws_connection_alive(agent_id):
         # 保留待投：消息在 DB 里仍是 pending，重连时由补投（DM）或常驻队列送达。
-        sys.stderr.write(f"[flute-dbg] _ws_notify_agent: NO QUEUE for {agent_id}\n")
-        sys.stderr.flush()
+        # v4.8 F2 收口：失联期内**只打第一行** —— 否则一个 1.5h 的失联期会把
+        # journal 刷成同一个 agent 的复读机（DB 仍逐条记账，对账不丢）。
+        first = _ws_outage_first_line(agent_id)
+        if first:
+            sys.stderr.write(f"[flute-dbg] _ws_notify_agent: NO QUEUE for {agent_id}\n")
+            sys.stderr.flush()
         _ws_alert("no_connection", agent_id, msg_id=_ws_msg_id(msg_json),
                   detail="no live WS connection — message retained as pending "
-                         "(delivered on reconnect)")
+                         "(delivered on reconnect)",
+                  muted=not first)
     try:
         q.put_nowait(msg_json)
         sys.stderr.write(f"[flute-dbg] _ws_notify_agent: queued to {agent_id} (qsize={q.qsize()})\n")
