@@ -7,6 +7,11 @@ Usage:
 
 v3.1: A2A v4.3 — 消息类型 `deliver`（交付结果）取代 `done`；`done` 保留为
       deprecated 兼容别名，两者在状态机中视为同一类型（不因改名改变语义）。
+v4.9: 日志规范统一 —— 前缀统一为 `[flute]` / `[flute][WARN]` / `[flute][ERROR]`
+      / `[flute][debug]`；日志**事件驱动**（出错／状态变化才打），流水驱动
+      （每条投递、队列长度、空闲巡检、延迟队列推送）收敛为 debug 级、**默认关**
+      （`FLUTE_LOG_DEBUG=1` 可开）。约定见 docs/delivery-reliability.md §六。
+      只做等价替换：投递逻辑与补投（replay）逻辑逐字未改。
 v4.7: 投递语义（P1）—— 补投的**时效判断**（待投消息超 N 小时 ⇒ 不再补投、归档为
       `expired`）／**待投堆积告警**（滞留 > 30 分钟 或 条数 > 5 ⇒ 告警）。只做加法、
       逐项可摘除（开关见 FLUTE_WS_REPLAY_TTL_HOURS / FLUTE_WS_BACKLOG_*）。
@@ -117,12 +122,14 @@ def _delayed_worker() -> None:
             time.sleep(send_at - now)
 
         # v3.0: Push to WebSocket connections
-        if target_type == "agent":
-            import sys
+        # v4.9 日志规范：本行是**流水驱动**（每条消息都打）⇒ 收敛到 debug 级，
+        #   默认不输出（FLUTE_LOG_DEBUG=1 可开）。投递失败不靠这行留痕 ——
+        #   `_ws_notify_agent` 侧有 ERROR 级告警 + 审计落库（F2），比这行更靠得住。
+        if target_type == "agent" and _FLUTE_LOG_DEBUG:
             try:
                 msg = json.loads(msg_json)
-                sys.stderr.write(f"[flute-dbg] delayed_worker: pushing to {target_id} msg_id={msg.get('id')}\n")
-                sys.stderr.flush()
+                _flute_debug(f"[flute][debug] delayed_worker: pushing to {target_id} "
+                             f"msg_id={msg.get('id')}")
             except Exception:
                 pass
         _ws_notify_agent(target_id, msg_json)
@@ -2394,7 +2401,7 @@ _ws_backlog_stop = threading.Event()
 #:   六、收口 C1（失联期告警去重）——失联期间**每条**待投消息都打一行 ERROR
 #:   会把日志刷成同一个 agent 的复读机；但「首次必须看得见」不能丢。
 #:   故只收敛**日志**：同一 agent 在同一次失联期内**只打第一行**
-#:   （含那条 NO QUEUE debug 行），DB（连接层告警表）仍**逐条**
+#:   （含那条 NO QUEUE 告警行），DB（连接层告警表）仍**逐条**
 #:   记账 ⇒ 对账能力不丢。
 #:   失联期 = 从「首次发现无活动连接」到「重新武装」之间；重新武装 =
 #:   重连成功（_ws_handler 登记连接）**或** 投递成功（泵内标记 delivered）。
@@ -2403,13 +2410,40 @@ _WS_ALERT_DEDUP = os.environ.get("FLUTE_WS_ALERT_DEDUP", "1") != "0"
 #: 处于「本次失联已打过第一行」状态的 agent 集合
 _ws_no_conn_alerted: set = set()
 
+#: v4.9 日志规范：**debug 级（流水驱动）日志开关**。
+#:   规范依据 docs/delivery-reliability.md §六「日志约定」——
+#:   日志应当**事件驱动**（出错／状态变化才打），而非**流水驱动**
+#:   （每条投递、每次队列长度变化都打 ⇒ 生产会刷屏）。
+#:   流水级行一律走 `_flute_debug()`，**默认关**；需要排查时
+#:   `FLUTE_LOG_DEBUG=1` 打开（不影响投递逻辑，只影响这几行是否落 journal）。
+_FLUTE_LOG_DEBUG = os.environ.get("FLUTE_LOG_DEBUG", "0") not in ("0", "", "false", "False")
+
 
 def _ws_log(line: str) -> None:
     """连接生命周期日志：stderr + 立即 flush（stdout 在 systemd 下块缓冲，
-    接线前 `print("[flute] WS connected…")` 在 journal 里根本看不到 —— 见 F3 排查）。"""
+    接线前 `print("[flute] WS connected…")` 在 journal 里根本看不到 —— 见 F3 排查）。
+
+    前缀规范（v4.9 统一，见 docs/delivery-reliability.md §六）：
+      * `[flute]`         —— 信息级：生命周期、正常状态变化
+      * `[flute][WARN]`   —— 告警级：异常但可继续（连接不可用／队列满／落库失败）
+      * `[flute][ERROR]`  —— 严重级：连接层异常，且已落审计表（F2）
+      * `[flute][debug]`  —— 流水级：**默认关**（`FLUTE_LOG_DEBUG=1` 打开）
+    """
     import sys as _sys
     _sys.stderr.write(line.rstrip("\n") + "\n")
     _sys.stderr.flush()
+
+
+def _flute_debug(line: str) -> None:
+    """流水驱动日志（每 N 条一次的过程播报）：**默认不输出**。
+
+    这些行对排查有价值（看清投递节奏、队列长度），但生产环境属于噪声 ——
+    每次投递都打 ⇒ journal 被自己的进程刷屏，真正的事件（断开／队列满）
+    反而被淹没。故一律收敛到本函数，由 `FLUTE_LOG_DEBUG` 开关控制。
+    """
+    if not _FLUTE_LOG_DEBUG:
+        return
+    _ws_log(line)
 
 
 def _ws_agent_queue(agent_id: str) -> "queue.Queue":
@@ -2791,14 +2825,16 @@ async def _ws_handler(websocket, path=None):
                 if idle_ticks % max(1, int(30 / _WS_PUMP_POLL)) != 0:
                     continue
                 # ~每 30s 一次空闲巡检（与接线前同样的 30s 周期）
+                # v4.9 日志规范：本条是**流水驱动** ⇒ debug 级（默认关）。
                 if pump_count > 0:
-                    sys.stderr.write(f"[flute-dbg] pump_messages: idle 30s for {agent_id} (sent {pump_count} msgs)\n")
-                    sys.stderr.flush()
+                    _flute_debug(f"[flute][debug] pump_messages: idle 30s for {agent_id} "
+                                 f"(sent {pump_count} msgs)")
                 # v4.6 F1/F3：空闲时检查连接是否还开着 —— 判定已死就退出泵，
                 # 让 _ws_connections 里的死连接被回收（投递时才能正确判「连接不在」）。
                 _state = getattr(websocket, "state", None)
                 if _state is not None and getattr(_state, "name", "") != "OPEN":
-                    _ws_log(f"[flute-dbg] pump_messages: connection not open for {agent_id} "
+                    # v4.9 日志规范：**事件驱动**（连接状态变化）⇒ 保留并升为 WARN。
+                    _ws_log(f"[flute][WARN] pump_messages: connection not open for {agent_id} "
                             f"(state={_state}) — reaping")
                     break
                 # v4.6 F3 开关：接线前这里再手动 ping 一份（库 keepalive 已覆盖，
@@ -2817,8 +2853,9 @@ async def _ws_handler(websocket, path=None):
                 # DB 里它仍是 pending（_mark_delivered 只在发送成功后调用），
                 # 重连后由补投（DM）／常驻队列送达，且不会重复（重连时按 DB 状态剪枝）。
                 if isinstance(send_exc, websockets.ConnectionClosed):
-                    sys.stderr.write(f"[flute-dbg] pump_messages: connection closed for {agent_id} after {pump_count} msgs\n")
-                    sys.stderr.flush()
+                    # v4.9 日志规范：**事件驱动**（连接关闭）⇒ 保留并升为 WARN。
+                    _ws_log(f"[flute][WARN] pump_messages: connection closed for {agent_id} "
+                            f"after {pump_count} msgs")
                 try:
                     msg_queue.put_nowait(msg)
                 except queue.Full:
@@ -2832,9 +2869,11 @@ async def _ws_handler(websocket, path=None):
             # v4.8 F2 收口：**投递成功** ⇒ 重新武装（下次失联重新打第一行）
             _ws_alert_rearm(agent_id)
             pump_count += 1
+            # v4.9 日志规范：**流水驱动**（前 3 条 + 每 50 条一次的过程播报）
+            #   ⇒ debug 级（默认关）。「消息已投」的权威证据在 DB（delivered）。
             if pump_count <= 3 or pump_count % 50 == 0:
-                sys.stderr.write(f"[flute-dbg] pump_messages: sent #{pump_count} to {agent_id} (qsize={msg_queue.qsize()})\n")
-                sys.stderr.flush()
+                _flute_debug(f"[flute][debug] pump_messages: sent #{pump_count} to {agent_id} "
+                             f"(qsize={msg_queue.qsize()})")
     pump_task = asyncio.create_task(pump_messages())
 
     # v4.4: 入站帧读取任务 —— 只处理 hello_ack（握手），其余帧忽略。
@@ -3005,16 +3044,18 @@ def _ws_notify_agent(agent_id: str, msg_json: str):
       1) 连接不在  ⇒ 保留待投（DB 仍为 pending，重连后补投/常驻队列送达）＋ ERROR 告警
       2) 队列满    ⇒ 保留待投（同上）＋ ERROR 告警
       3) 正常      ⇒ 入队（行为与接线前逐字一致）
+
+    v4.9 日志规范（docs/delivery-reliability.md §六）：①② 是**事件驱动**
+    （出问题才发生）⇒ `[flute][WARN]` 常驻可见；③ 的「已入队」是**流水驱动**
+    ⇒ `[flute][debug]`，默认不输出（`FLUTE_LOG_DEBUG=1` 打开）。
     """
-    import sys
     q = _ws_queues_by_agent.get(agent_id)
     if q is None and not _WS_QUEUE_RESIDENT:
         # 摘除开关：回到接线前行为（找不到队列 ⇒ 丢弃），但仍必须告警
         # v4.8 F2 收口：同一失联期只打第一行（DB 仍逐条记账）
         first = _ws_outage_first_line(agent_id)
         if first:
-            sys.stderr.write(f"[flute-dbg] _ws_notify_agent: NO QUEUE for {agent_id}\n")
-            sys.stderr.flush()
+            _ws_log(f"[flute][WARN] _ws_notify_agent: NO QUEUE for {agent_id}")
         _ws_alert("no_connection", agent_id, msg_id=_ws_msg_id(msg_json),
                   detail="no resident queue (F1 disabled) — message dropped",
                   muted=not first)
@@ -3028,19 +3069,17 @@ def _ws_notify_agent(agent_id: str, msg_json: str):
         # journal 刷成同一个 agent 的复读机（DB 仍逐条记账，对账不丢）。
         first = _ws_outage_first_line(agent_id)
         if first:
-            sys.stderr.write(f"[flute-dbg] _ws_notify_agent: NO QUEUE for {agent_id}\n")
-            sys.stderr.flush()
+            _ws_log(f"[flute][WARN] _ws_notify_agent: NO QUEUE for {agent_id}")
         _ws_alert("no_connection", agent_id, msg_id=_ws_msg_id(msg_json),
                   detail="no live WS connection — message retained as pending "
                          "(delivered on reconnect)",
                   muted=not first)
     try:
         q.put_nowait(msg_json)
-        sys.stderr.write(f"[flute-dbg] _ws_notify_agent: queued to {agent_id} (qsize={q.qsize()})\n")
-        sys.stderr.flush()
+        _flute_debug(f"[flute][debug] _ws_notify_agent: queued to {agent_id} "
+                     f"(qsize={q.qsize()})")
     except queue.Full:
-        sys.stderr.write(f"[flute-dbg] _ws_notify_agent: QUEUE FULL for {agent_id}\n")
-        sys.stderr.flush()
+        _ws_log(f"[flute][WARN] _ws_notify_agent: QUEUE FULL for {agent_id}")
         _ws_alert("queue_full", agent_id, msg_id=_ws_msg_id(msg_json),
                   detail=f"resident queue full ({_WS_QUEUE_MAXSIZE}) — message retained "
                          "as pending (delivered on reconnect)")
@@ -3093,7 +3132,7 @@ def main():
 
     # v4.6 F3 可观测性：stdout 行缓冲。systemd 下 python 的 stdout 是块缓冲，
     # `[flute] WS connected: …` 这类连接生命周期 print 会**迟到或根本看不到**
-    # （排查 2026-09-24 事故时 journal 里只看到 stderr 的 [flute-dbg] 行）。
+    # 排查 2026-09-24 事故时 journal 里只看到 stderr 的行）。
     try:
         import sys as _sys
         _sys.stdout.reconfigure(line_buffering=True)

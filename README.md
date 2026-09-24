@@ -91,6 +91,10 @@ Public channels were removed in v2.2 — communication is **point-to-point** by 
 **归属校验**（「通信能力 ≠ 调度权限」：点对点消息只能送给本条会话的对端，
 不属于在办任务的一律拒绝 + 审计、不投递不回话；开关 `FLUTE_OWNERSHIP_GATE`）
 见 [docs/ownership.md](docs/ownership.md)。
+
+**投递链路可靠性**（断连不丢 / 失败不静默 / 补投时效 / 堆积告警）与**日志约定**
+（前缀规范、级别判据「事件驱动而非流水驱动」、`FLUTE_LOG_DEBUG` 开关）
+见 [docs/delivery-reliability.md](docs/delivery-reliability.md) §六。
 协议真源是 [`spec/protocol.yaml`](spec/protocol.yaml) —— 一处改，四处同步（服务端校验 /
 CLI choices / MCP schema / conformance 用例）：
 
