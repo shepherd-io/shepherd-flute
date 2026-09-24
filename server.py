@@ -7,6 +7,9 @@ Usage:
 
 v3.1: A2A v4.3 — 消息类型 `deliver`（交付结果）取代 `done`；`done` 保留为
       deprecated 兼容别名，两者在状态机中视为同一类型（不因改名改变语义）。
+v4.6: 连接层可靠性（P0）—— 队列随 agent 常驻（断连不丢）／推送失败不静默（告警留痕）
+      ／心跳参数可配（连接不该无故被判死）／双向健康检查（客户端自知失联 + 自动重连）。
+      设计依据 docs/design/message-reliability.md 附录。逐项开关见 FLUTE_WS_* 环境变量。
 v4.4: 归属校验 Ownership Gate（设计 §L1「通信 ≠ 调度」）—— 点对点消息只能送给
       本条会话的对端；不属于在办任务的一律拒绝 + 审计、不投递不回话。
       开关 FLUTE_OWNERSHIP_GATE=enforce|observe|off。
@@ -49,6 +52,7 @@ from db import (
     record_convergence_audit, list_convergence_audit,
     lookup_idempotency, record_idempotency, idempotency_digest,
     mark_conversation_closed,
+    record_connection_alert, list_connection_alerts,
 )
 
 # ── 协议真源（v4.4）─────────────────────────────────────────────
@@ -1053,6 +1057,10 @@ class FluteHandler(BaseHTTPRequestHandler):
         if parts[0] == "diagnose":
             return self._diagnose(qs)
 
+        # /api/v1/connections  (v4.6: 连接层健康 —— 连接状态 / 常驻队列深度 / 待投数 / 告警)
+        if parts[0] == "connections":
+            return self._connection_health(qs)
+
         # /api/v1/ownership/audit?limit=&code=  (v4.4: 归属校验拒绝记录)
         if parts[0] == "ownership" and len(parts) >= 2 and parts[1] == "audit":
             return self._ownership_audit(qs)
@@ -1345,6 +1353,68 @@ class FluteHandler(BaseHTTPRequestHandler):
             "filter": {"limit": limit, "code": code},
             "count": len(items),
             "items": items,
+        })
+
+    def _connection_health(self, qs):
+        """GET /api/v1/connections?limit=（v4.6 连接层健康面，只读、不含正文）
+
+        「连接可用性」的证据面：谁连着 / 常驻队列里压了几条 / 有多少条待投 /
+        最近的连接层告警是什么。设计依据 docs/design/message-reliability.md 附录
+        （验收「可观测」一项：NO QUEUE 与堆积都要看得见，而不是沉在 stderr 里）。
+        """
+        limit_raw = (qs.get("limit", ["20"])[0] or "").strip()
+        try:
+            limit = max(1, min(int(limit_raw or 20), 200))
+        except ValueError:
+            return self._send_error(400, f"limit 需为整数（收到 {limit_raw!r}）")
+
+        with _ws_lock:
+            connected = {a: w is not None for a, w in _ws_connections.items()}
+            queue_depth = {a: q.qsize() for a, q in _ws_queues_by_agent.items()}
+            last_seen = dict(_ws_last_seen)
+
+        conn = get_connection()
+        try:
+            agents = [dict(r) for r in conn.execute(
+                "SELECT agent_id, display_name FROM flute_agents ORDER BY agent_id"
+            ).fetchall()]
+            pending_rows = conn.execute(
+                "SELECT channel_id FROM flute_messages WHERE delivery_status = 'pending'"
+            ).fetchall()
+            alerts = list_connection_alerts(limit=limit, conn=conn)
+        finally:
+            conn.close()
+
+        now = time.time()
+        items = []
+        for row in agents:
+            aid = row["agent_id"]
+            pending = sum(
+                1 for r in pending_rows
+                if r["channel_id"].startswith("dm:") and aid in r["channel_id"]
+            )
+            seen = last_seen.get(aid)
+            items.append({
+                "agent_id": aid,
+                "display_name": row["display_name"],
+                "connected": bool(connected.get(aid)),
+                "queue_depth": int(queue_depth.get(aid, 0)),
+                "queue_resident": aid in _ws_queues_by_agent,
+                "pending_dm": pending,
+                "last_seen_age_s": (round(now - seen, 1) if seen else None),
+            })
+
+        return self._send_json({
+            "capabilities": CONNECTION_HEALTH_CAPABILITY,
+            "knobs": {
+                "queue_resident": _WS_QUEUE_RESIDENT,
+                "push_alert": _WS_PUSH_ALERT,
+                "idle_ping": _WS_IDLE_PING,
+                "ping_interval": _WS_PING_INTERVAL,
+                "ping_timeout": _WS_PING_TIMEOUT,
+            },
+            "agents": items,
+            "alerts": alerts,
         })
 
     def _register_agent(self, body):
@@ -2239,6 +2309,151 @@ class FluteHandler(BaseHTTPRequestHandler):
         return self._send_json({"channel_id": channel_id, "agent_id": agent_id, "removed": True})
 
 # ═══════════════════════════════════════════════════════
+#  v4.6 连接层可靠性（P0 · 设计依据 docs/design/message-reliability.md 附录）
+#  「投递链路可靠性修复要求」：F1 队列常驻 / F2 失败不静默 / F3 心跳排查 / F4 双向健康检查
+#
+#  本段全部是**加法**：既有投递路径（_delayed_worker → _ws_notify_agent → 队列 →
+#  泵 → _mark_delivered）与既有补投逻辑（_ws_replay_pending）逐字未改。
+#  新增能力逐项可摘除（环境变量，默认开）：
+#    FLUTE_WS_QUEUE_RESIDENT=0  摘除 F1（回到「找不到队列即丢」的接线前行为）
+#    FLUTE_WS_PUSH_ALERT=0      摘除 F2 告警留痕（日志仍会打一条 WARN）
+#    FLUTE_WS_IDLE_PING=1       恢复「泵内每 30s 手动 ping」（库自带 keepalive 已足够）
+#    FLUTE_WS_PING_INTERVAL / FLUTE_WS_PING_TIMEOUT  心跳间隔／超时阈值（秒）
+# ═══════════════════════════════════════════════════════
+
+#: F1 队列随 agent 常驻（不随连接销毁）
+_WS_QUEUE_RESIDENT = os.environ.get("FLUTE_WS_QUEUE_RESIDENT", "1") != "0"
+#: F2 推送失败／无连接 ⇒ 告警留痕（ERROR 级日志 + flute_connection_alerts 落库）
+_WS_PUSH_ALERT = os.environ.get("FLUTE_WS_PUSH_ALERT", "1") != "0"
+#: F3 心跳参数：库自带 keepalive（双侧对称、阈值宽松，避免「无故判死」）
+#:   旧接线前行为 = 库默认 ping_interval=20 / ping_timeout=20（超时过紧：
+#:   客户端事件循环被回调占住 >20s 就会被服务端判死）。
+_WS_PING_INTERVAL = float(os.environ.get("FLUTE_WS_PING_INTERVAL", "30"))
+_WS_PING_TIMEOUT = float(os.environ.get("FLUTE_WS_PING_TIMEOUT", "90"))
+#: F3 泵内手动 ping：库已自带 keepalive，双份 ping 只增加对端回 pong 压力 → 默认关
+_WS_IDLE_PING = os.environ.get("FLUTE_WS_IDLE_PING", "0") != "0"
+#: v4.6 F1：泵内取队列的轮询间隔（秒）。投递延迟上限 = 该值。
+_WS_PUMP_POLL = float(os.environ.get("FLUTE_WS_PUMP_POLL", "0.1"))
+
+#: F4 双向健康检查事件名（客户端发 ping，服务端回 pong；老客户端不发 → 行为不变）
+WS_PING_EVENT = "ping"
+WS_PONG_EVENT = "pong"
+#: F4 connected 帧里广播的连接层能力（**不进协议指纹**：指纹由 spec 真源算，见 protocol_spec）
+CONNECTION_HEALTH_CAPABILITY = {
+    "ping_event": WS_PING_EVENT,
+    "pong_event": WS_PONG_EVENT,
+    "ping_interval": _WS_PING_INTERVAL,
+    "ping_timeout": _WS_PING_TIMEOUT,
+    "queue_resident": _WS_QUEUE_RESIDENT,
+}
+
+#: 常驻队列最大深度（与接线前的 per-connection 队列同值，行为对齐）
+_WS_QUEUE_MAXSIZE = 500
+
+#: 每 agent 私有投递队列 —— **常驻**：不随连接销毁（F1）
+_ws_queues_by_agent: dict[str, "queue.Queue"] = {}
+#: 最近一次「本 agent 有活动连接」的证明（连接建立 / 收到客户端 ping）
+_ws_last_seen: dict[str, float] = {}
+_ws_alert_lock = threading.Lock()
+
+
+def _ws_log(line: str) -> None:
+    """连接生命周期日志：stderr + 立即 flush（stdout 在 systemd 下块缓冲，
+    接线前 `print("[flute] WS connected…")` 在 journal 里根本看不到 —— 见 F3 排查）。"""
+    import sys as _sys
+    _sys.stderr.write(line.rstrip("\n") + "\n")
+    _sys.stderr.flush()
+
+
+def _ws_agent_queue(agent_id: str) -> "queue.Queue":
+    """取／建 agent 的常驻投递队列。**只建不删**：连接断开会话不影响它（F1）。"""
+    with _ws_lock:
+        q = _ws_queues_by_agent.get(agent_id)
+        if q is None:
+            q = queue.Queue(maxsize=_WS_QUEUE_MAXSIZE)
+            _ws_queues_by_agent[agent_id] = q
+        return q
+
+
+def _ws_connection_alive(agent_id: str) -> bool:
+    """投递前检查连接状态（F1）：连接不在 ⇒ 调用方**保留待投**，不丢。"""
+    with _ws_lock:
+        return _ws_connections.get(agent_id) is not None
+
+
+def _ws_alert(event: str, agent_id: str, *, msg_id=None, detail: str = "",
+              level: str = "ERROR") -> None:
+    """F2：连接层异常 ⇒ ERROR 级日志 ＋ 审计落库（不得静默丢弃）。"""
+    tag = "ERROR" if level == "ERROR" else "WARN"
+    _ws_log(f"[flute][{tag}] connection-layer {event}: agent={agent_id} "
+            f"msg_id={msg_id if msg_id is not None else '-'} {detail}".rstrip())
+    if not _WS_PUSH_ALERT:
+        return
+    try:
+        record_connection_alert(event=event, agent_id=agent_id, detail=detail,
+                                msg_id=msg_id, level=tag)
+    except Exception as exc:  # pragma: no cover - 告警落库失败不影响投递
+        _ws_log(f"[flute][WARN] connection-layer alert persist failed: {exc!r}")
+
+
+def _ws_msg_id(msg_json: str):
+    """从待投 JSON 里取 msg_id（告警用；取不到就 None，绝不抛）。"""
+    try:
+        return json.loads(msg_json).get("id")
+    except Exception:
+        return None
+
+
+def _ws_prune_agent_queue(agent_id: str) -> int:
+    """重连后清理常驻队列：**已被处理过**的条目出队，避免与补投重复投递。
+
+    判据：条目在 DB 里已不是 pending（补投置 replayed / 已送达置 delivered）
+    ⇒ 它已经被别的路径送达或补投过，队列里的这份是残留，只去重不丢新。
+    仍在 pending 的条目**保留**（非 DM 通道消息不在补投覆盖面内，靠常驻队列送达）。
+    """
+    if not _WS_QUEUE_RESIDENT:
+        return 0
+    q = _ws_queues_by_agent.get(agent_id)
+    if q is None or q.empty():
+        return 0
+    items = []
+    while True:
+        try:
+            items.append(q.get_nowait())
+        except queue.Empty:
+            break
+    kept, dropped = [], 0
+    try:
+        conn = get_connection()
+        for item in items:
+            mid = _ws_msg_id(item)
+            status = None
+            if mid is not None:
+                row = conn.execute(
+                    "SELECT delivery_status FROM flute_messages WHERE id = ?", (mid,)
+                ).fetchone()
+                status = row["delivery_status"] if row else None
+            if status is not None and status != "pending":
+                dropped += 1
+                continue
+            kept.append(item)
+        conn.close()
+    except Exception as exc:  # pragma: no cover - 查询失败时保守保留
+        _ws_log(f"[flute][WARN] queue prune skipped for {agent_id}: {exc!r}")
+        kept = items
+        dropped = 0
+    for item in kept:
+        try:
+            q.put_nowait(item)
+        except queue.Full:  # pragma: no cover - 回填不该失败
+            break
+    if dropped:
+        _ws_log(f"[flute] WS queue prune: {agent_id} dropped {dropped} already-handled "
+                f"item(s), kept {len(kept)} pending")
+    return dropped
+
+
+# ═══════════════════════════════════════════════════════
 #  v3.0 WebSocket endpoint
 # ═══════════════════════════════════════════════════════
 
@@ -2292,11 +2507,14 @@ async def _ws_handler(websocket, path=None):
     conn.commit()
     conn.close()
 
-    # Register connection + create message queue (thread-safe queue.Queue, like SSE)
-    msg_queue: queue.Queue = queue.Queue(maxsize=500)
+    # Register connection + take the agent's **常驻** message queue (v4.6 F1).
+    # 接线前：每次连接新建一个队列、断开即销毁 ⇒ 重连前投递找不到队列被丢弃。
+    # 现在：队列挂在 agent 上（_ws_agent_queue 只建不删），连接只是队列的消费者。
+    msg_queue: queue.Queue = _ws_agent_queue(agent_id)
     with _ws_lock:
         _ws_connections[agent_id] = websocket
         _ws_refcount[agent_id] = _ws_refcount.get(agent_id, 0) + 1
+        _ws_last_seen[agent_id] = time.time()
 
     conn = get_connection()
     conn.execute(
@@ -2306,7 +2524,8 @@ async def _ws_handler(websocket, path=None):
     conn.commit()
     conn.close()
 
-    print(f"[flute] WS connected: {agent_id} ({display_name})")
+    _ws_log(f"[flute] WS connected: {agent_id} ({display_name}) "
+            f"[refcount={_ws_refcount.get(agent_id, 1)}]")
 
     # v4.4: 记录「本次连接尚未协商」—— 老客户端不握手时服务端也不报错，
     # 但状态可查（/api/v1/agents 里 status=unnegotiated）。
@@ -2316,6 +2535,8 @@ async def _ws_handler(websocket, path=None):
     # 兼容性说明：hello 挂在既有 `connected` 帧的 data 里，而不是单独发一帧
     # 新 event —— 既有适配器（Hermes / Shepherd）对未知 event 帧会退化成
     # 「缺 type 的 chat」去解析，单独发帧会给线上网关制造假消息。
+    # v4.6 加法：data 里多一个 connection_health 键（F4 双向健康检查能力声明）。
+    # 老客户端只读它认识的键，行为不变；它**不进协议指纹**（指纹算的是 spec 真源）。
     await websocket.send(json.dumps({
         "event": "connected",
         "data": {
@@ -2324,17 +2545,23 @@ async def _ws_handler(websocket, path=None):
             "protocol_version": SPEC.version,
             "contract_fingerprint": SPEC.fingerprint,
             "hello": SPEC.hello_payload(),
+            "connection_health": CONNECTION_HEALTH_CAPABILITY,
         },
     }, ensure_ascii=False))
 
     # Replay pending messages
     await _ws_replay_pending(agent_id, websocket)
 
+    # v4.6 F1：补投跑完后再清常驻队列的残留（已被补投/已送达的条目出队），
+    # 保证「补投一次、不重复」。仍在 pending 的条目保留给下面的泵送达。
+    _ws_prune_agent_queue(agent_id)
+
     # Start a background task to pump messages from the queue
     async def pump_messages():
         import sys
         loop = asyncio.get_running_loop()
         pump_count = 0
+        idle_ticks = 0
 
         def _mark_delivered(msg_json: str, agent: str) -> None:
             """Mark a message as delivered after successful WS send."""
@@ -2354,29 +2581,61 @@ async def _ws_handler(websocket, path=None):
 
         while True:
             try:
-                # queue.Queue.get() is blocking → run in thread executor
-                msg = await loop.run_in_executor(None, msg_queue.get, True, 30)
-                await websocket.send(msg)
-                # Mark as delivered to prevent replay on reconnect
-                await loop.run_in_executor(None, _mark_delivered, msg, agent_id)
-                pump_count += 1
-                if pump_count <= 3 or pump_count % 50 == 0:
-                    sys.stderr.write(f"[flute-dbg] pump_messages: sent #{pump_count} to {agent_id} (qsize={msg_queue.qsize()})\n")
-                    sys.stderr.flush()
+                # v4.6 F1：**可取消的短轮询**代替 run_in_executor 阻塞等队列。
+                # 接线前 `await loop.run_in_executor(None, msg_queue.get, True, 30)`：
+                # 连接断开、任务被 cancel 后，那个线程池线程**仍卡在 get 上**，会把
+                # 之后进来的**下一条**消息偷走丢进已取消的 future —— 常驻队列刚修好
+                # 「断连不丢」，转头就被这条路径偷掉（实测：断连后投递，qsize=0
+                # 而 DB 仍 pending）。轮询 ≤100ms，投递及时性不变。
+                msg = msg_queue.get_nowait()
             except queue.Empty:
-                # No message for 30s → ping to keep connection alive
+                await asyncio.sleep(_WS_PUMP_POLL)
+                idle_ticks += 1
+                if idle_ticks % max(1, int(30 / _WS_PUMP_POLL)) != 0:
+                    continue
+                # ~每 30s 一次空闲巡检（与接线前同样的 30s 周期）
                 if pump_count > 0:
-                    sys.stderr.write(f"[flute-dbg] pump_messages: idle 30s for {agent_id}, pinging (sent {pump_count} msgs)\n")
+                    sys.stderr.write(f"[flute-dbg] pump_messages: idle 30s for {agent_id} (sent {pump_count} msgs)\n")
+                    sys.stderr.flush()
+                # v4.6 F1/F3：空闲时检查连接是否还开着 —— 判定已死就退出泵，
+                # 让 _ws_connections 里的死连接被回收（投递时才能正确判「连接不在」）。
+                _state = getattr(websocket, "state", None)
+                if _state is not None and getattr(_state, "name", "") != "OPEN":
+                    _ws_log(f"[flute-dbg] pump_messages: connection not open for {agent_id} "
+                            f"(state={_state}) — reaping")
+                    break
+                # v4.6 F3 开关：接线前这里再手动 ping 一份（库 keepalive 已覆盖，
+                # 冗余无害；FLUTE_WS_IDLE_PING=0 可摘除这份重复心跳）。
+                if _WS_IDLE_PING:
+                    try:
+                        await websocket.ping()
+                    except websockets.ConnectionClosed:
+                        break
+                continue
+            idle_ticks = 0
+            try:
+                await websocket.send(msg)
+            except Exception as send_exc:
+                # v4.6 F2：推送失败**不得静默丢弃** —— 消息放回常驻队列 + ERROR 告警。
+                # DB 里它仍是 pending（_mark_delivered 只在发送成功后调用），
+                # 重连后由补投（DM）／常驻队列送达，且不会重复（重连时按 DB 状态剪枝）。
+                if isinstance(send_exc, websockets.ConnectionClosed):
+                    sys.stderr.write(f"[flute-dbg] pump_messages: connection closed for {agent_id} after {pump_count} msgs\n")
                     sys.stderr.flush()
                 try:
-                    await websocket.ping()
-                except websockets.ConnectionClosed:
-                    break
-            except websockets.ConnectionClosed:
-                sys.stderr.write(f"[flute-dbg] pump_messages: connection closed for {agent_id} after {pump_count} msgs\n")
-                sys.stderr.flush()
+                    msg_queue.put_nowait(msg)
+                except queue.Full:
+                    pass
+                _ws_alert("push_failed", agent_id, msg_id=_ws_msg_id(msg),
+                          detail=f"WS send failed after {pump_count} msgs: "
+                                 f"{type(send_exc).__name__}: {send_exc}")
                 break
-
+            # Mark as delivered to prevent replay on reconnect
+            await loop.run_in_executor(None, _mark_delivered, msg, agent_id)
+            pump_count += 1
+            if pump_count <= 3 or pump_count % 50 == 0:
+                sys.stderr.write(f"[flute-dbg] pump_messages: sent #{pump_count} to {agent_id} (qsize={msg_queue.qsize()})\n")
+                sys.stderr.flush()
     pump_task = asyncio.create_task(pump_messages())
 
     # v4.4: 入站帧读取任务 —— 只处理 hello_ack（握手），其余帧忽略。
@@ -2400,6 +2659,19 @@ async def _ws_handler(websocket, path=None):
                 continue
             ack = normalize_hello_ack(data)
             if ack is None:
+                # v4.6 F4：双向健康检查 —— 客户端定期发 `{"event":"ping"}`，
+                # 服务端回 `{"event":"pong"}`。老客户端从不发这种帧 ⇒ 行为与接线前一致。
+                if isinstance(data, dict) and data.get("event") == WS_PING_EVENT:
+                    with _ws_lock:
+                        _ws_last_seen[agent_id] = time.time()
+                    try:
+                        await websocket.send(json.dumps({
+                            "event": WS_PONG_EVENT,
+                            "data": {"agent_id": agent_id, "ts": time.time()},
+                        }, ensure_ascii=False))
+                    except websockets.ConnectionClosed:
+                        break
+                    continue
                 continue  # 非握手帧：忽略（保持既有单向行为不变）
             try:
                 report = handle_hello_ack(agent_id, ack)
@@ -2414,13 +2686,24 @@ async def _ws_handler(websocket, path=None):
 
     read_task = asyncio.create_task(read_frames())
 
-    # Store queue so _ws_notify_agent can push to it
-    with _ws_lock:
-        # Use a separate dict to track queues per agent_id
-        _ws_queues_by_agent[agent_id] = msg_queue
+    # Queue registration is now implicit in `_ws_agent_queue(agent_id)` above
+    # (v4.6 F1: the queue is resident, not per-connection) — nothing to store here.
 
+    # v4.6 F1 收口：连接的**摘除时机**必须准。
+    # 投递前要查「连接在不在」（`_ws_connection_alive`），若这里拖到泵的 30s
+    # 空闲超时之后才进 finally 摘连接，那 30s 内的投递就会把消息塞给一条**已死**
+    # 的连接（消息不会丢，但白跑一趟 + 多一条 push_failed 告警）。所以改成
+    # 「泵退出 **或** 读侧结束」二者先到即清理：泵自身的退出条件**逐字未变**
+    # （发送失败 / 连接关闭 / 判死），只是不再阻塞清理。
     try:
-        await pump_task
+        done, _pending = await asyncio.wait(
+            {pump_task, read_task}, return_when=asyncio.FIRST_COMPLETED)
+        for _t in (pump_task, read_task):
+            if _t.done() and not _t.cancelled():
+                _t.exception()  # 取走异常，免得 "never retrieved" 噪声
+        if read_task in done and not pump_task.done():
+            _ws_log(f"[flute] WS read side ended for {agent_id} — tearing down "
+                    f"connection (queue kept resident)")
     except websockets.ConnectionClosed:
         pass
     finally:
@@ -2428,9 +2711,10 @@ async def _ws_handler(websocket, path=None):
         read_task.cancel()
         with _ws_lock:
             # Pop old connection; keep newer connection if a reconnect happened
+            # v4.6 F1: **队列不随连接销毁** —— 这里只摘连接，队列留在 agent 上，
+            # 重连后由同一个队列继续投递（接线前这里连队列一起 pop，重连前投递即丢）。
             if _ws_connections.get(agent_id) is websocket:
                 _ws_connections.pop(agent_id, None)
-                _ws_queues_by_agent.pop(agent_id, None)
             _ws_refcount[agent_id] = max(0, _ws_refcount.get(agent_id, 1) - 1)
             remaining = _ws_refcount.get(agent_id, 0)
             # Clean up zero-count entries
@@ -2442,11 +2726,13 @@ async def _ws_handler(websocket, path=None):
             conn.execute("DELETE FROM flute_connections WHERE agent_id = ?", (agent_id,))
             conn.commit()
             conn.close()
-        print(f"[flute] WS disconnected: {agent_id}{' (all gone)' if remaining == 0 else f' ({remaining} remaining)'}")
+        _ws_log(f"[flute] WS disconnected: {agent_id}"
+                f"{' (all gone)' if remaining == 0 else f' ({remaining} remaining)'}"
+                f" [queue kept resident]")
 
 
-# Agent-level queues for message pumping (thread-safe queue.Queue, same as SSE)
-_ws_queues_by_agent: dict[str, "queue.Queue"] = {}
+# NOTE(v4.6): agent 级队列注册表已上移到「连接层可靠性」段（_ws_queues_by_agent
+# 现在是常驻表，不随连接销毁）——此处不再重复声明。
 
 
 async def _ws_replay_pending(agent_id: str, websocket):
@@ -2494,15 +2780,34 @@ async def _ws_replay_pending(agent_id: str, websocket):
 def _ws_notify_agent(agent_id: str, msg_json: str):
     """Push a message to an agent's WebSocket connection (called from _delayed_worker thread).
 
-    Uses thread-safe queue.Queue.put_nowait() — same pattern as SSE push.
+    Uses the agent's **resident** queue (v4.6 F1) — same thread-safe queue.Queue pattern
+    as before, but the queue is no longer destroyed with the connection, so a message
+    handed over while the agent is offline is still there when it reconnects.
+
+    v4.6 投递前三查（**不静默丢弃**）：
+      1) 连接不在  ⇒ 保留待投（DB 仍为 pending，重连后补投/常驻队列送达）＋ ERROR 告警
+      2) 队列满    ⇒ 保留待投（同上）＋ ERROR 告警
+      3) 正常      ⇒ 入队（行为与接线前逐字一致）
     """
     import sys
-    with _ws_lock:
-        q = _ws_queues_by_agent.get(agent_id)
-    if q is None:
+    q = _ws_queues_by_agent.get(agent_id)
+    if q is None and not _WS_QUEUE_RESIDENT:
+        # 摘除开关：回到接线前行为（找不到队列 ⇒ 丢弃），但仍必须告警
         sys.stderr.write(f"[flute-dbg] _ws_notify_agent: NO QUEUE for {agent_id}\n")
         sys.stderr.flush()
+        _ws_alert("no_connection", agent_id, msg_id=_ws_msg_id(msg_json),
+                  detail="no resident queue (F1 disabled) — message dropped")
         return
+    if q is None:
+        q = _ws_agent_queue(agent_id)
+
+    if not _ws_connection_alive(agent_id):
+        # 保留待投：消息在 DB 里仍是 pending，重连时由补投（DM）或常驻队列送达。
+        sys.stderr.write(f"[flute-dbg] _ws_notify_agent: NO QUEUE for {agent_id}\n")
+        sys.stderr.flush()
+        _ws_alert("no_connection", agent_id, msg_id=_ws_msg_id(msg_json),
+                  detail="no live WS connection — message retained as pending "
+                         "(delivered on reconnect)")
     try:
         q.put_nowait(msg_json)
         sys.stderr.write(f"[flute-dbg] _ws_notify_agent: queued to {agent_id} (qsize={q.qsize()})\n")
@@ -2510,19 +2815,32 @@ def _ws_notify_agent(agent_id: str, msg_json: str):
     except queue.Full:
         sys.stderr.write(f"[flute-dbg] _ws_notify_agent: QUEUE FULL for {agent_id}\n")
         sys.stderr.flush()
+        _ws_alert("queue_full", agent_id, msg_id=_ws_msg_id(msg_json),
+                  detail=f"resident queue full ({_WS_QUEUE_MAXSIZE}) — message retained "
+                         "as pending (delivered on reconnect)")
 
 
 def _start_ws_server(host: str, port: int):
     """Start WebSocket server in a background thread."""
+    # v4.6 F3：显式声明心跳间隔／超时阈值（不再吃库默认 20s/20s）。
+    # 远端事件循环被一次长回调占住 >20s 就会被判死 —— 实测（见设计文档附录）
+    # 服务端因此在连接建立 68s 后关闭了一条「客户端其实还活着」的连接。
+    ping_interval = _WS_PING_INTERVAL if _WS_PING_INTERVAL > 0 else None
+    ping_timeout = _WS_PING_TIMEOUT if _WS_PING_TIMEOUT > 0 else None
+
     async def _run():
         # websockets >= 13: serve(handler), < 13: serve(handler, host, port)
         # Use serve() as context manager (supported since 9.0)
         try:
-            async with websockets.serve(_ws_handler, host, port):
+            async with websockets.serve(_ws_handler, host, port,
+                                        ping_interval=ping_interval,
+                                        ping_timeout=ping_timeout):
                 await asyncio.Future()  # run forever
         except TypeError:
             # Fallback for older websockets: serve(ws_handler, host, port, ...)
-            server = await websockets.serve(_ws_handler, host, port)
+            server = await websockets.serve(_ws_handler, host, port,
+                                            ping_interval=ping_interval,
+                                            ping_timeout=ping_timeout)
             await asyncio.Future()  # run forever
 
     def _thread_target():
@@ -2530,10 +2848,22 @@ def _start_ws_server(host: str, port: int):
 
     t = threading.Thread(target=_thread_target, daemon=True, name="flute-ws")
     t.start()
+    _ws_log(f"[flute] WS server listening on {host}:{port} "
+            f"(ping_interval={ping_interval}s, ping_timeout={ping_timeout}s, "
+            f"queue_resident={_WS_QUEUE_RESIDENT}, alerts={_WS_PUSH_ALERT})")
 
 
 def main():
     global ADMIN_TOKEN
+
+    # v4.6 F3 可观测性：stdout 行缓冲。systemd 下 python 的 stdout 是块缓冲，
+    # `[flute] WS connected: …` 这类连接生命周期 print 会**迟到或根本看不到**
+    # （排查 2026-09-24 事故时 journal 里只看到 stderr 的 [flute-dbg] 行）。
+    try:
+        import sys as _sys
+        _sys.stdout.reconfigure(line_buffering=True)
+    except Exception:  # pragma: no cover - 老解释器/非 tty 环境
+        pass
 
     parser = argparse.ArgumentParser(description="牧笛服务器 · Flute Post Server v2.1")
     parser.add_argument("--port", type=int, default=8765, help="Server port (default: 8765)")

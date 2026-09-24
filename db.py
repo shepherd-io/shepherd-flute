@@ -184,6 +184,30 @@ CREATE TABLE IF NOT EXISTS flute_idempotency (
 
 CREATE INDEX IF NOT EXISTS idx_idempotency_sender
     ON flute_idempotency(sender, created_at);
+
+-- v4.6: 连接层可靠性告警（P0 连接可用性 / 设计依据 docs/design/message-reliability.md 附录）
+-- 一行 = 一次「连接层异常」告警，用于把「静默丢弃」变成可对账事件。
+--   level: ERROR（投递受影响）/ WARN
+--   event: no_connection（投递时无活动连接，消息保留待投）
+--        | push_failed（推送中途连接断，消息保留待投）
+--        | queue_full（常驻队列已满，消息保留待投）
+--        | connection_reaped（服务端判定连接已死并回收）
+-- 纪律：不存正文，只存 msg_id 与短摘要。
+CREATE TABLE IF NOT EXISTS flute_connection_alerts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    level       TEXT DEFAULT 'ERROR',
+    event       TEXT NOT NULL,
+    agent_id    TEXT DEFAULT '',
+    msg_id      INTEGER,
+    detail      TEXT DEFAULT '',
+    created_at  TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_connection_alerts_event
+    ON flute_connection_alerts(event, id);
+
+CREATE INDEX IF NOT EXISTS idx_connection_alerts_agent
+    ON flute_connection_alerts(agent_id, id);
 """
 
 DEFAULT_CHANNELS = [
@@ -547,6 +571,60 @@ def record_idempotency(*, idem_key: str, sender: str, msg_id: str,
     if own:
         conn.close()
     return inserted
+
+
+def record_connection_alert(*, event: str, agent_id: str = "", detail: str = "",
+                            msg_id=None, level: str = "ERROR", conn=None) -> int:
+    """v4.6 连接层告警落库（返回自增 id；失败不抛，绝不因告警写库弄死投递线程）。
+
+    设计依据 docs/design/message-reliability.md 附录 F2：
+    推送失败**不得静默丢弃** —— 保留待投（DB 仍为 pending）＋ 告警留痕。
+    """
+    own = conn is None
+    try:
+        conn = conn or get_connection()
+        cur = conn.execute(
+            "INSERT INTO flute_connection_alerts (level, event, agent_id, msg_id, detail)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (level, event, agent_id, (int(msg_id) if msg_id is not None else None),
+             (detail or "")[:500]),
+        )
+        conn.commit()
+        row_id = cur.lastrowid
+        if own:
+            conn.close()
+        return int(row_id or 0)
+    except Exception:  # pragma: no cover - 告警写库失败不得影响主链路
+        if own and conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return 0
+
+
+def list_connection_alerts(limit: int = 50, event: str = "", agent_id: str = "",
+                           conn=None) -> list:
+    """最近的连接层告警（新的在前）。"""
+    own = conn is None
+    conn = conn or get_connection()
+    sql = ("SELECT id, level, event, agent_id, msg_id, detail, created_at"
+           " FROM flute_connection_alerts")
+    where, params = [], []
+    if event:
+        where.append("event = ?")
+        params.append(event)
+    if agent_id:
+        where.append("agent_id = ?")
+        params.append(agent_id)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(max(1, min(int(limit or 50), 500)))
+    rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    if own:
+        conn.close()
+    return rows
 
 
 def mark_conversation_closed(conversation_id: str, closed_type: str, conn=None) -> None:
