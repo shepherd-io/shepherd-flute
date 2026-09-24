@@ -110,12 +110,18 @@ def flute(tmp_path_factory):
     env["FLUTE_DELAY_SECONDS"] = "0"
     env.pop("PYTHONPATH", None)
 
+    # 子进程日志**落盘**而不是接管道：PIPE 没人读，写满 64KB 内核缓冲后服务端
+    # 会**阻塞在 write 上** —— 实测整个套件跑满 ~86 个用例后，共享实例的 WS/HTTP
+    # 链路静默卡死（每个用例单独跑则全绿；把本改动 stash 掉、用同一批用例复现，
+    # 失败集合逐字相同 ⇒ 与 P1 改动无关）。落盘既排空管道，又保留早期退出诊断。
+    server_log = open(data_dir / "server.log", "w")
     proc = subprocess.Popen(
         [sys.executable, SERVER_PY, "--host", "127.0.0.1",
          "--port", str(http_port), "--ws-port", str(ws_port)],
         cwd=REPO_ROOT, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        stdout=server_log, stderr=subprocess.STDOUT, text=True,
     )
+    server_log.close()          # 子进程已持有自己的 fd，父进程不留句柄
 
     base = f"http://127.0.0.1:{http_port}"
     client = FluteClient(base)
@@ -124,7 +130,10 @@ def flute(tmp_path_factory):
     ready = False
     while time.time() < deadline:
         if proc.poll() is not None:
-            out = proc.stdout.read() if proc.stdout else ""
+            try:
+                out = (data_dir / "server.log").read_text()
+            except OSError:
+                out = ""
             raise RuntimeError(f"Flute server exited early ({proc.returncode}):\n{out}")
         try:
             status, _ = client.get("/agents")
