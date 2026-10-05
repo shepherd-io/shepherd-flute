@@ -166,7 +166,7 @@ fields:
   - name: origin
     body_key: origin
     required: false
-    summary: 来源标记（人类-A2A 闭环）
+    summary: 来源标记 —— 会话最初从哪来：feishu:<chat_id> 人类会话 / flute:<agent_id> 另一个智能体 / 缺省 = 未知。回合末响应自动回传（回投）只对前者适用，见 docs/protocol.md 七·六
   - name: channel_id
     body_key: channel_id
     required: false

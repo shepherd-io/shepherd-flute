@@ -92,6 +92,11 @@ Public channels were removed in v2.2 — communication is **point-to-point** by 
 不属于在办任务的一律拒绝 + 审计、不投递不回话；开关 `FLUTE_OWNERSHIP_GATE`）
 见 [docs/ownership.md](docs/ownership.md)。
 
+**回投的适用面**（「回合末响应自动回传」只对**人类角度**的会话适用：`origin = feishu:*`；
+**A2A 角度**（`origin = flute:*`）**无条件不适用** —— 对端是另一个智能体，没有人类在等
+回合末文本，回执只由**显式协议消息**承担；被拦下的那一轮必须留在未闭合可见面上，
+由智能体自己补答）见 [docs/protocol.md](docs/protocol.md) §七·六。
+
 **投递链路可靠性**（断连不丢 / 失败不静默 / 补投时效 / 堆积告警）与**日志约定**
 （前缀规范、级别判据「事件驱动而非流水驱动」、`FLUTE_LOG_DEBUG` 开关）
 见 [docs/delivery-reliability.md](docs/delivery-reliability.md) §六。
