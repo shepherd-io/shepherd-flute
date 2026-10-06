@@ -717,11 +717,19 @@ def conversation_state(conn, conversation_id: str):
     ).fetchone()
 
 
-def conversation_receipt(row, *, msg_type: str = "", conversation_id: str = "") -> dict:
+def conversation_receipt(row, *, msg_type: str = "", conversation_id: str = "",
+                         msg_id: str = "") -> dict:
     """会话回执 —— 让发送方**一次就选对类型**，不必试探。
 
     「被拒 / 改道 / 重发」的浪费，根子是发送方看不到会话状态、只能猜。
     回执把状态机**摊开给发送方看**：当前状态、下一步允许什么、是否已关闭。
+
+    v4.6 投递归属（加法字段，真源 `delivery_ownership.receipt_fields`）：
+
+    * ``msg_id``   —— 发送方幂等键**原样回带**：发送方据此对账（这条回执对应
+      我哪一次投递）并判定「该不该重投」（同一收尾重投必须复用同一个键）
+    * ``awaiting`` —— 会话是否在**等对端 reply**：由真源转移表派生
+      （``feedback`` 之后只允许 ``reply``）—— 提问方据此知道回合该挂起多久
 
     ``row`` = 推进之后的会话行（None 表示这条消息**正在开启**新会话）。
     """
@@ -744,10 +752,14 @@ def conversation_receipt(row, *, msg_type: str = "", conversation_id: str = "") 
         "closed": closed,
         "closed_type": closed_type,
         "feedback_remaining": max(0, MAX_FEEDBACK - feedback_count),
+        # ── v4.6 加法字段（既有键一个不动）─────────────────────────
+        "msg_id": msg_id or "",
+        "awaiting": SPEC.is_awaiting_reply(last_type),
     }
 
 
-def terminal_check(conn, *, msg_type: str, conversation_id: str) -> tuple:
+def terminal_check(conn, *, msg_type: str, conversation_id: str,
+                   msg_id: str = "") -> tuple:
     """终态收敛判定（设计 §L3 ①）。返回 ``(allowed, code, reason, receipt)``。
 
     **关闭之后任何类型都不得再推进这条会话** —— 包括绕行类型 `chat`。
@@ -764,7 +776,7 @@ def terminal_check(conn, *, msg_type: str, conversation_id: str) -> tuple:
     if not closed_type:
         return (True, "", "", None)
     return (False, CONVERGENCE_TERMINAL, SPEC.terminal_rejection(closed_type),
-            conversation_receipt(row))
+            conversation_receipt(row, msg_id=msg_id))
 
 
 def type_alignment_check(msg_type: str) -> tuple:
@@ -1677,8 +1689,18 @@ class FluteHandler(BaseHTTPRequestHandler):
                     conversation_id=prev["conversation_id"] or "",
                     idem_digest=idem_key, content=content, conn=conn,
                 )
+                # v4.6 投递归属（加法）：重复投递也把会话状态摊开 —— 发送方拿到
+                # `conversation.msg_id` 才能确认「这次重投对应我哪一条消息」。
+                # 与成功响应同一道开关：`FLUTE_TERMINAL_GATE=off` 时不加（回落既有形状）。
+                dup_receipt = None
+                if terminal_gate_mode() != "off":
+                    dup_conv = prev["conversation_id"] or ""
+                    dup_receipt = conversation_receipt(
+                        conversation_state(conn, dup_conv),
+                        msg_type=msg_type, conversation_id=dup_conv,
+                        msg_id=msg_id_raw)
                 conn.close()
-                return self._send_json({
+                duplicate = {
                     "message_id": prev["message_id"],
                     "status": "duplicate",
                     "duplicate": True,
@@ -1686,7 +1708,10 @@ class FluteHandler(BaseHTTPRequestHandler):
                     "conversation_id": prev["conversation_id"] or "",
                     "dm": True,
                     "reason": "同一 msg_id 重复投递：只处理一次（返回首投的消息 id）",
-                }, 200)
+                }
+                if dup_receipt is not None:
+                    duplicate["conversation"] = dup_receipt
+                return self._send_json(duplicate, 200)
 
         # ── v4.5 类型对齐（设计 §L3 ③）──────────────────────────
         # 「不静默改道」＝ 服务端**不替发送方猜类型**，也不在拒绝里把话说成
@@ -1786,7 +1811,8 @@ class FluteHandler(BaseHTTPRequestHandler):
         term_closed, term_code, term_why, term_receipt = False, "", "", None
         if term_mode != "off" and requested_conv:
             _tok, term_code, term_why, term_receipt = terminal_check(
-                conn, msg_type=msg_type, conversation_id=requested_conv)
+                conn, msg_type=msg_type, conversation_id=requested_conv,
+                msg_id=msg_id_raw)
             term_closed = not _tok
             if term_closed:
                 audit_id = record_convergence_audit(
@@ -1814,7 +1840,8 @@ class FluteHandler(BaseHTTPRequestHandler):
         if not allowed:
             _row = conversation_state(conn, conversation_id)
             _receipt = conversation_receipt(_row, msg_type=msg_type,
-                                            conversation_id=conversation_id)
+                                            conversation_id=conversation_id,
+                                            msg_id=msg_id_raw)
             # v4.5 会话收敛 · 加法部分：既有 `error` / `reason` / `conversation_id`
             # **逐字不动**（卡片约束），只在上面补 `code` / 合法类型 / 回执 / 审计号。
             _code = convergence_code(closed=term_closed,
@@ -1885,7 +1912,8 @@ class FluteHandler(BaseHTTPRequestHandler):
         # v4.5 会话回执（加法）：`FLUTE_TERMINAL_GATE=off` 时为 None ⇒ 响应回到既有形状
         receipt = (conversation_receipt(conversation_state(conn, conversation_id),
                                         msg_type=msg_type,
-                                        conversation_id=conversation_id)
+                                        conversation_id=conversation_id,
+                                        msg_id=msg_id_raw)
                    if term_mode != "off" else None)
         conn.close()
 
@@ -2021,15 +2049,26 @@ class FluteHandler(BaseHTTPRequestHandler):
                     conversation_id=prev["conversation_id"] or "",
                     idem_digest=idem_key, content=content, conn=_ic,
                 )
+                # v4.6 投递归属（加法）：重复投递也摊开会话状态（与点对点同一规则）
+                dup_receipt = None
+                if terminal_gate_mode() != "off":
+                    dup_conv = prev["conversation_id"] or ""
+                    dup_receipt = conversation_receipt(
+                        conversation_state(_ic, dup_conv),
+                        msg_type=msg_type, conversation_id=dup_conv,
+                        msg_id=msg_id_raw)
                 _ic.close()
-                return self._send_json({
+                duplicate = {
                     "message_id": prev["message_id"],
                     "status": "duplicate",
                     "duplicate": True,
                     "channel_id": channel_id,
                     "conversation_id": prev["conversation_id"] or "",
                     "reason": "同一 msg_id 重复投递：只处理一次（返回首投的消息 id）",
-                }, 200)
+                }
+                if dup_receipt is not None:
+                    duplicate["conversation"] = dup_receipt
+                return self._send_json(duplicate, 200)
             _ic.close()
 
         # ── v4.5 类型对齐（设计 §L3 ③）—— 频道路径与点对点同一套规则 ──
@@ -2087,7 +2126,8 @@ class FluteHandler(BaseHTTPRequestHandler):
         term_closed, term_code, term_why, term_receipt = False, "", "", None
         if term_mode != "off" and requested_conv:
             _tok, term_code, term_why, term_receipt = terminal_check(
-                conn, msg_type=msg_type, conversation_id=requested_conv)
+                conn, msg_type=msg_type, conversation_id=requested_conv,
+                msg_id=msg_id_raw)
             term_closed = not _tok
             if term_closed:
                 audit_id = record_convergence_audit(
@@ -2118,7 +2158,8 @@ class FluteHandler(BaseHTTPRequestHandler):
             if not allowed:
                 _row = conversation_state(conn, conversation_id)
                 _receipt = conversation_receipt(_row, msg_type=msg_type,
-                                                conversation_id=conversation_id)
+                                                conversation_id=conversation_id,
+                                                msg_id=msg_id_raw)
                 # v4.5 会话收敛 · 加法部分：既有 `error` / `reason` / `conversation_id`
                 # **逐字不动**，只补 `code` / 合法类型 / 回执 / 审计号。
                 _code = convergence_code(closed=term_closed,
@@ -2207,7 +2248,8 @@ class FluteHandler(BaseHTTPRequestHandler):
         # v4.5 会话回执（加法）：`FLUTE_TERMINAL_GATE=off` 时为 None ⇒ 响应回到既有形状
         receipt = (conversation_receipt(conversation_state(conn, conversation_id),
                                         msg_type=msg_type,
-                                        conversation_id=conversation_id)
+                                        conversation_id=conversation_id,
+                                        msg_id=msg_id_raw)
                    if term_mode != "off" else None)
         conn.commit()
         conn.close()

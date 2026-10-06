@@ -188,6 +188,15 @@ def cmd_protocol(args):
     aliases = data.get("deprecated_aliases") or []
     if aliases:
         print("  兼容别名: " + "; ".join(f"{a['alias']} → {a['canonical']}" for a in aliases))
+    # v4.6 投递归属（接入方义务）—— 随契约下发，客户端不必各自维护清单。
+    own = data.get("delivery_ownership") or {}
+    if own:
+        print(f"  投递归属: 收尾写者={own.get('closure_writer')}"
+              f" 声明制={own.get('closure_via')} 幂等键={own.get('idempotency_key')}")
+        print(f"    闭合型: {', '.join(own.get('closed_types') or [])}"
+              f" —— 只能声明、不能直发（{own.get('closed_types_scope')}）")
+        fields = ", ".join(f.get("name", "") for f in own.get("receipt_fields") or [])
+        print(f"    等对端回话: {own.get('awaiting_derivation')}；回执加法字段: {fields}")
 
 
 def cmd_diagnose(args):

@@ -1,7 +1,7 @@
 {
   "_generated": "本文件由 spec/protocol.yaml 生成，请勿手改。\nRegenerate: python3 scripts/gen_protocol_artifacts.py\n",
-  "protocol_version": "4.5.0",
-  "contract_fingerprint": "sha256:426ae7b1137fc91c5e65273d91caed38958ae9ffca3a8979e174c5856c999b37",
+  "protocol_version": "4.6.0",
+  "contract_fingerprint": "sha256:3ac33685feba952150558f17d49c8c4d2b817cce6b4a04546abad3cf930f642d",
   "message_types": [
     "chat",
     "task",
@@ -54,5 +54,45 @@
     "L1": "adapter_stale",
     "L2": "breaking",
     "L3": "breaking"
+  },
+  "delivery_ownership": {
+    "closure_writer": "framework",
+    "closure_via": "declaration",
+    "closed_types": [
+      "deliver",
+      "answer",
+      "done"
+    ],
+    "closed_types_scope": "declaration_only",
+    "awaiting_derivation": "last_type==feedback",
+    "idempotency_key": "msg_id",
+    "rules": [
+      {
+        "name": "single_writer",
+        "summary": "一条会话的收尾只由接入方框架在回合边界写一次；模型不写收尾"
+      },
+      {
+        "name": "declaration_only",
+        "summary": "闭合型只能声明、不能直发 —— 接入方必须本地拒绝直发，并给出正确姿势"
+      },
+      {
+        "name": "no_inference",
+        "summary": "无声明即不写；不得从入站类型或最近类型推断收尾类型，无从判断时保持静默"
+      },
+      {
+        "name": "idempotent_key",
+        "summary": "每条出站消息给出稳定 msg_id，重投用同一个键 —— 服务端据此同键只处理一次"
+      }
+    ],
+    "receipt_fields": [
+      {
+        "name": "msg_id",
+        "summary": "发送方幂等键原样回带（发送方对账与重投判定用）"
+      },
+      {
+        "name": "awaiting",
+        "summary": "会话是否在等对端 reply（由 last_type=feedback 派生）"
+      }
+    ]
   }
 }

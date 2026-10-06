@@ -258,10 +258,11 @@ def version_key(version: str) -> tuple:
 def compute_fingerprint(raw: dict) -> str:
     """对接契约指纹 —— 对「影响下游的部分」做规范化哈希。
 
-    只包含四类结构性契约：类型集 / 字段与必填 / 状态机转移 / 端点与传输。
-    **不包含**：版本号、摘要文案、tolerance / breaking 这类本地策略 ——
-    纯文档或策略改动不应造成指纹漂移（L0）。
+    只包含五类结构性契约：类型集 / 字段与必填 / 状态机转移 / 端点与传输 /
+    投递归属（v4.6 接入方义务）。**不包含**：版本号、摘要文案、tolerance /
+    breaking 这类本地策略 —— 纯文档或策略改动不应造成指纹漂移（L0）。
     """
+    ownership = raw.get("delivery_ownership") or {}
     payload = {
         "message_types": sorted(t["name"] for t in raw["message_types"]),
         "deprecated_aliases": sorted(
@@ -295,6 +296,17 @@ def compute_fingerprint(raw: dict) -> str:
             [{"kind": t["kind"], "path": t["path"], "auth": t.get("auth", "")} for t in raw["transport"]],
             key=lambda d: d["kind"],
         ),
+        # 投递归属（v4.6）：只取**结构**（谁写收尾 / 怎么声明 / 幂等键 / 回执字段），
+        # 摘要文案不进指纹（与上面同一条纪律：文案改动不是契约改动）。
+        "delivery_ownership": {
+            "closure_writer": ownership.get("closure_writer", ""),
+            "closure_via": ownership.get("closure_via", ""),
+            "closed_types_scope": ownership.get("closed_types_scope", ""),
+            "awaiting_derivation": ownership.get("awaiting_derivation", ""),
+            "idempotency_key": ownership.get("idempotency_key", ""),
+            "rules": sorted(r["name"] for r in (ownership.get("rules") or [])),
+            "receipt_fields": sorted(f["name"] for f in (ownership.get("receipt_fields") or [])),
+        },
     }
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
@@ -391,6 +403,8 @@ class ProtocolSpec:
         self.fix_templates = dict(raw.get("fix_templates") or {})
         # v4.5 会话收敛：取值域（modes / reason_codes）—— 代码里不写第二份字面量
         self.convergence = dict(raw.get("convergence") or {})
+        # v4.6 投递归属：接入方义务（收尾单一写者 / 声明制 / 幂等键 / 回执加法字段）
+        self.delivery_ownership = dict(raw.get("delivery_ownership") or {})
 
     # ── 类型集 ────────────────────────────────────────────────
     def message_type_names(self) -> list:
@@ -530,9 +544,54 @@ class ProtocolSpec:
         """三道光门的运行模式取值域（真源 `convergence.modes`）。"""
         return [m["name"] for m in (self.convergence.get("modes") or [])]
 
+    # ── v4.6 投递归属：接入方义务（真源派生，代码里不写第二份）──────────
+    def is_awaiting_reply(self, last_type) -> bool:
+        """会话是否**在等对端 `reply`** —— 回执字段 `awaiting` 的取值来源。
+
+        判据取自**转移表**而不是类型字面量：`reply` 只出现在 `feedback`
+        状态的允许集里，状态机一改此处跟随（`deliver` / `answer` 为终态，
+        允许集为空 ⇒ 自然为假）。绕行类型（`chat`）不建立状态 ⇒ 也为假。
+        """
+        if not last_type:
+            return False
+        return "reply" in self.transitions.get(self.canonical_type(str(last_type)), [])
+
+    def receipt_field_names(self) -> list:
+        """会话回执的**加法字段**名（真源 `delivery_ownership.receipt_fields`）。
+
+        服务端响应里的 `conversation` 回执按这份清单补字段；测试守卫「回执里
+        出现的加法键 == 真源声明的清单」，避免协议知识与实现各写一份。
+        """
+        return [f["name"] for f in (self.delivery_ownership.get("receipt_fields") or [])]
+
+    def delivery_ownership_payload(self) -> dict:
+        """投递归属段（随握手 hello 与 `GET /api/v1/protocol` 下发）。
+
+        客户端据此读到「收尾谁写 / 怎么声明 / 哪类不能直发 / 幂等键是谁」，
+        不必各自维护一份接入方义务清单。`closed_types` 由类型表派生。
+        """
+        if not self.delivery_ownership:
+            return {}
+        return {
+            "closure_writer": self.delivery_ownership.get("closure_writer", ""),
+            "closure_via": self.delivery_ownership.get("closure_via", ""),
+            "closed_types": self.terminal_types(),
+            "closed_types_scope": self.delivery_ownership.get("closed_types_scope", ""),
+            "awaiting_derivation": self.delivery_ownership.get("awaiting_derivation", ""),
+            "idempotency_key": self.delivery_ownership.get("idempotency_key", ""),
+            "rules": [
+                {"name": r["name"], "summary": r.get("summary", "")}
+                for r in (self.delivery_ownership.get("rules") or [])
+            ],
+            "receipt_fields": [
+                {"name": f["name"], "summary": f.get("summary", "")}
+                for f in (self.delivery_ownership.get("receipt_fields") or [])
+            ],
+        }
+
     # ── 握手负载 ──────────────────────────────────────────────
     def hello_payload(self) -> dict:
-        """连接首帧要下发的 hello（类型集 / 状态机 / 别名 / 指纹）。"""
+        """连接首帧要下发的 hello（类型集 / 状态机 / 别名 / 投递归属 / 指纹）。"""
         return {
             "protocol_version": self.version,
             "contract_fingerprint": self.fingerprint,
@@ -559,6 +618,9 @@ class ProtocolSpec:
                 {"alias": a["alias"], "canonical": a["canonical"], "since": a.get("since", "")}
                 for a in self.deprecated_aliases
             ],
+            # v4.6 投递归属（加法段）：接入方义务随契约一起下发 ——
+            # 客户端读到同一份，不必各自维护「收尾谁写 / 哪类不能直发」清单。
+            "delivery_ownership": self.delivery_ownership_payload(),
             "required_fields": self.required_body_keys(),
             "handshake": {
                 "ack_event": HELLO_ACK_EVENT,
@@ -1119,6 +1181,8 @@ class ProtocolSpec:
                 "feedback_limit": self.feedback_limit,
                 "status_values": self.status_values(),
                 "change_class_status": self.change_class_status_map(),
+                # v4.6 投递归属（接入方义务）：与握手 / GET /api/v1/protocol 同一份
+                "delivery_ownership": self.delivery_ownership_payload(),
             }, ensure_ascii=False, indent=2) + "\n",
         }
 

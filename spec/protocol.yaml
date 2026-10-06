@@ -23,10 +23,10 @@ protocol:
   name: flute
   display_name: 牧笛
   # version 只是人类可读标签 —— 判定一律看 contract_fingerprint（设计 §三）
-  version: "4.5.0"
+  version: "4.6.0"
   fingerprint:
     algo: sha256
-    # 参与指纹的五项 = 「影响下游的部分」
+    # 参与指纹的六项 = 「影响下游的部分」
     sections:
       - message_types
       - deprecated_aliases
@@ -34,6 +34,7 @@ protocol:
       - state_machine
       - endpoints
       - transport
+      - delivery_ownership
 
 # ── 消息类型集 ───────────────────────────────────────────────────
 # tolerance: strict = 新声明类型，服务端对「接收方未声明支持」严格拒绝（投递预检）
@@ -353,6 +354,17 @@ change_log:
         name: deliver
       - kind: endpoint
         name: /api/v1/convergence/audit
+  - since_version: "4.6.0"
+    summary: 投递归属 —— 收尾单一写者（接入方框架，回合边界写一次）/ 声明制（模型只声明不发送）/ 闭合型只能声明不能直发 / 幂等键必带（msg_id 跨重投稳定）；会话回执增加两个加法字段（msg_id 原样回带、awaiting 由 last_type=feedback 派生）。服务端不新增校验（终态收敛 / 幂等 / 类型对齐均已存在），本版落的是接入方义务与回执行状
+    level: L1
+    breaking: false
+    affected:
+      - kind: delivery_ownership
+        name: closure_writer
+      - kind: delivery_ownership
+        name: receipt_fields
+      - kind: field
+        name: msg_id
 
 # ── 协商结论的取值域（protocol_status / agents[].protocol.status）──────
 # 依据：设计 v1.1 §二（四级分类）+ §四（能报错的降级续跑，不能报错的硬失败）。
@@ -413,6 +425,36 @@ convergence:
       summary: 服务端不认识该消息类型（附合法类型集，不发「指向别的类型」的话）
     - name: duplicate_message
       summary: 同一 msg_id 重复投递 —— 只处理一次
+
+# ── 投递归属（v4.6 · 接入方义务）─────────────────────────────────────
+# 依据：docs/protocol.md §七·六「投递归属 · Delivery Ownership」。
+# ⚠️ 本段是**接入方实现约束**，不是服务端校验 —— 服务端不新增拦截，只把约束
+#    写进契约，让客户端读到同一份（不必各自维护一份清单）。
+# 判据不是内容形态，而是**是否终结本次交互**：
+#   收尾（closure）= 对「开启 / 延续本次交互」的那条答复，即回合的终点
+#   动作（act）   = 非收尾的对外行为（开新会话 / 跨会话通知 / 给第三方投递）
+# 闭合型（closed_type）= `message_types[].closes_conversation` 为真的类型；
+#    清单由模型（终态类型）派生，此处不手写。
+delivery_ownership:
+  closure_writer: framework
+  closure_via: declaration
+  closed_types_scope: declaration_only
+  awaiting_derivation: "last_type==feedback"
+  idempotency_key: msg_id
+  rules:
+    - name: single_writer
+      summary: 一条会话的收尾只由接入方框架在回合边界写一次；模型不写收尾
+    - name: declaration_only
+      summary: 闭合型只能声明、不能直发 —— 接入方必须本地拒绝直发，并给出正确姿势
+    - name: no_inference
+      summary: 无声明即不写；不得从入站类型或最近类型推断收尾类型，无从判断时保持静默
+    - name: idempotent_key
+      summary: 每条出站消息给出稳定 msg_id，重投用同一个键 —— 服务端据此同键只处理一次
+  receipt_fields:
+    - name: msg_id
+      summary: 发送方幂等键原样回带（发送方对账与重投判定用）
+    - name: awaiting
+      summary: 会话是否在等对端 reply（由 last_type=feedback 派生）
 
 fix_templates:   # 修复话术模板（/diagnose 的 fix_options 由这些模板生成）
   upgrade: 升级适配器到 >= {min_version}（推荐）
