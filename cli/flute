@@ -39,20 +39,34 @@ FLUTE_TOKEN = os.environ.get("FLUTE_TOKEN", _cfg.get("flute_token", ""))
 # （一处改，四处同步）。仓库里「类型清单」只允许存在一份 —— 由
 # tests/test_protocol_spec.py::test_no_handwritten_type_list_residue 守卫。
 # 真源读不到时（例如单文件分发）不做本地校验，把类型交给服务端按真源校验。
+#
+# 出站幂等键（v4.6 投递归属）：**每条出站带稳定键，重投用同一个键**。
+# 字段名同样取自真源（`delivery_ownership.idempotency_key`），不手抄；
+# 真源读不到时退回契约当前值 —— 这条兜底腿必须始终能把键带出去。
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
+# 退路：契约在 v4.6 声明的键名（真源可达时一律以真源为准，见下）
+_IDEMPOTENCY_KEY_FALLBACK = "msg_id"
 try:
     from protocol_spec import get_spec as _get_spec  # noqa: E402
     _SPEC = _get_spec()
     TYPE_CHOICES = _SPEC.cli_choices()
     TYPE_HELP = _SPEC.cli_type_help()
-except Exception:  # pragma: no cover - 真源不可达：不复制第二份类型表
+    IDEMPOTENCY_KEY = _SPEC.idempotency_key_name() or _IDEMPOTENCY_KEY_FALLBACK
+except Exception:  # pragma: no cover - 真源不可达：不复制第二份类型表 / 字段名
     _SPEC = None
     # None = argparse 不限制取值；服务端会按真源校验并回报拒绝原因
     TYPE_CHOICES = None
     TYPE_HELP = ("消息类型（本机未读到协议真源 spec/protocol.yaml，"
                  "不做本地校验；服务端会按真源校验并回报原因）")
+    IDEMPOTENCY_KEY = _IDEMPOTENCY_KEY_FALLBACK
+
+# CLI 旗标拼法与说明由字段名派生（msg_id → --msg-id），不另写一份
+IDEMPOTENCY_FLAG = "--" + IDEMPOTENCY_KEY.replace("_", "-")
+IDEMPOTENCY_HELP = (f"出站幂等键（真源字段 {IDEMPOTENCY_KEY}）：重投用同一个键，"
+                    "服务端按 (发送方, 键) 去重 —— 同键只处理一次；"
+                    "不给则出站 body 与既有版本逐字一致")
 
 
 # ── 工具函数 ─────────────────────────────────────────────
@@ -120,6 +134,9 @@ def cmd_send(args):
     }
     if args.story:
         body["story_id"] = args.story
+    # 出站幂等键：**给了才带** —— 不给则 body 与既有版本逐字一致（老调用方零变化）
+    if args.idempotency_key:
+        body[IDEMPOTENCY_KEY] = args.idempotency_key
 
     status, data = _api("POST", "/messages/to", body)
 
@@ -254,6 +271,9 @@ def main():
                         choices=TYPE_CHOICES,
                         help=TYPE_HELP)
     p_send.add_argument("-s", "--story", help="关联 Story ID")
+    # 幂等键（可选）：旗标拼法与 dest 由真源字段名派生，见顶部 IDEMPOTENCY_FLAG
+    p_send.add_argument(IDEMPOTENCY_FLAG, dest="idempotency_key", default=None,
+                        metavar="KEY", help=IDEMPOTENCY_HELP)
     p_send.add_argument("content", help="消息内容")
 
     # protocol（v4.4：看协议真源与指纹）

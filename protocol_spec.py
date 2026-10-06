@@ -564,6 +564,14 @@ class ProtocolSpec:
         """
         return [f["name"] for f in (self.delivery_ownership.get("receipt_fields") or [])]
 
+    def idempotency_key_name(self) -> str:
+        """出站幂等键的**字段名**（真源 `delivery_ownership.idempotency_key`）。
+
+        接入方（含 CLI 兜底腿）据此把键放进出站 body —— 真源改名即跟随，
+        消费方不手抄第二份字段名。真源未声明时返回空串（调用方决定退路）。
+        """
+        return self.delivery_ownership.get("idempotency_key", "")
+
     def delivery_ownership_payload(self) -> dict:
         """投递归属段（随握手 hello 与 `GET /api/v1/protocol` 下发）。
 
