@@ -7,6 +7,13 @@ Usage:
 
 v3.1: A2A v4.3 — 消息类型 `deliver`（交付结果）取代 `done`；`done` 保留为
       deprecated 兼容别名，两者在状态机中视为同一类型（不因改名改变语义）。
+v4.10: 待投归属口径修正（「无痕清账」）—— 堆积归属与补投**同一口径**：一条待投 DM
+      只欠**对端**（收件方），不再把发送方也算成欠方（旧子串命中 ⇒ 发送方重连永远
+      清不掉、`oldest` 随时间等比增长）。补投选取改用 DM 两端精确解算（顺带修掉
+      `svc:a` 误命中 `svc:a2` 的子串陷阱）。**时效归档改由巡检触发**
+      （与 F5 同判据 `FLUTE_WS_REPLAY_TTL_HOURS`），收件人永不重连时 `oldest` 仍**有界**。
+      握手 `connected` 帧新增 `inbound_cursor`（未确认游标，加法、不进协议指纹）；
+      `/connections` 新增 `pending_oldest_age_s` / `pending_oldest_msg_id` 与 `metrics` 全局面。
 v4.9: 日志规范统一 —— 前缀统一为 `[flute]` / `[flute][WARN]` / `[flute][ERROR]`
       / `[flute][debug]`；日志**事件驱动**（出错／状态变化才打），流水驱动
       （每条投递、队列长度、空闲巡检、延迟队列推送）收敛为 debug 级、**默认关**
@@ -1401,9 +1408,9 @@ class FluteHandler(BaseHTTPRequestHandler):
             agents = [dict(r) for r in conn.execute(
                 "SELECT agent_id, display_name FROM flute_agents ORDER BY agent_id"
             ).fetchall()]
-            pending_rows = conn.execute(
-                "SELECT channel_id FROM flute_messages WHERE delivery_status = 'pending'"
-            ).fetchall()
+            # TASK-0001：堆积口径**唯一实现** —— 归属 ≡ 补投（`_ws_pending_owed_to`）。
+            # 逐 agent 行与全局面共用本快照，杜绝两处口径漂移。
+            backlog = _ws_backlog_snapshot(conn)
             alerts = list_connection_alerts(limit=limit, conn=conn)
         finally:
             conn.close()
@@ -1412,10 +1419,11 @@ class FluteHandler(BaseHTTPRequestHandler):
         items = []
         for row in agents:
             aid = row["agent_id"]
-            pending = sum(
-                1 for r in pending_rows
-                if r["channel_id"].startswith("dm:") and aid in r["channel_id"]
-            )
+            # 归属口径 ≡ 补投口径 —— 只算**真欠此 agent** 的待投。
+            # 旧口径（`aid in channel_id` 子串）把发送方也算成欠方，导致发送方
+            # 的 `pending_dm` 永远清不掉、`oldest` 随时间等比增长（幻影 backlog）。
+            slot = backlog.get(aid) or {"count": 0, "oldest_age_s": None,
+                                        "oldest_msg_id": None}
             seen = last_seen.get(aid)
             items.append({
                 "agent_id": aid,
@@ -1423,9 +1431,25 @@ class FluteHandler(BaseHTTPRequestHandler):
                 "connected": bool(connected.get(aid)),
                 "queue_depth": int(queue_depth.get(aid, 0)),
                 "queue_resident": aid in _ws_queues_by_agent,
-                "pending_dm": pending,
+                "pending_dm": slot["count"],
+                # 可观测口径（本卡要求 4）：深度 + oldest（秒 / 条目 id）直接可读，
+                # 便于后续按 `pending_oldest_age_s` 做告警，而不必自己重算。
+                "pending_oldest_age_s": (round(slot["oldest_age_s"], 1)
+                                         if slot["oldest_age_s"] is not None else None),
+                "pending_oldest_msg_id": slot["oldest_msg_id"],
                 "last_seen_age_s": (round(now - seen, 1) if seen else None),
             })
+
+        # 全局面（单点告警口径）：与逐 agent 行同一 `_ws_backlog_snapshot()`，
+        # 监控只需读一个数字即可对「整体滞留」告警。
+        _ages = [s["oldest_age_s"] for s in backlog.values()
+                 if s["oldest_age_s"] is not None]
+        metrics = {
+            "pending_dm_total": sum(s["count"] for s in backlog.values()),
+            "pending_oldest_age_s": (round(max(_ages), 1) if _ages else None),
+            "retention_ttl_hours": _WS_REPLAY_TTL_HOURS,
+            "retention_sweep_enabled": _WS_REPLAY_TTL_HOURS > 0,
+        }
 
         return self._send_json({
             "capabilities": CONNECTION_HEALTH_CAPABILITY,
@@ -1444,6 +1468,7 @@ class FluteHandler(BaseHTTPRequestHandler):
                 "backlog_max_count": _WS_BACKLOG_MAX_COUNT,
                 "backlog_sweep_interval": _WS_BACKLOG_SWEEP_INTERVAL,
             },
+            "metrics": metrics,
             "agents": items,
             "alerts": alerts,
         })
@@ -2576,6 +2601,72 @@ def _ws_age_seconds(created_at) -> float | None:
     return None
 
 
+# ── TASK-0001：待投归属的**唯一口径**（归属 ≡ 补投） ──────────────────────
+def _ws_pending_owed_to(channel_id: str, sender: str) -> list:
+    """一条待投 DM **到底欠谁** —— 只欠**对端**（收件方），**不多算发送方**。
+
+    channel 键由 `_send_message` 构造为 `dm:{min(a,b)}:{max(a,b)}`（两端排序，
+    server.py:1761），故两端 agent_id 可由 `_dm_participants()` **精确解出**。
+
+    旧口径用「`aid in channel_id` 子串命中」，有两个后果：
+      * 把**发送方**也算成欠方 ⇒ 发送方重连**永远清不掉**这些条目（补投按
+        `sender != aid` 排除自发）⇒ 观测面「队列不清空、oldest 随时间等比增长」；
+      * 子串会误命中（`svc:a` 命中 `svc:a2`）。
+
+    不变量（本卡的核心修复）：**归属口径 ≡ 补投口径** —— 本函数的结果与
+    `_ws_replay_pending()` 的选取集**逐条同集**。于是「重连后按未确认
+    （= pending）游标补投」一旦跑完，被归属的待投必然清零；观测到的 backlog
+    就是**真欠此 agent** 的，不再有幻影。
+    """
+    participants = _dm_participants(channel_id)
+    if not participants:
+        return []
+    return [p for p in participants if p != sender]
+
+
+def _ws_inbound_cursor(agent_id: str) -> dict:
+    """重连握手里的**未确认游标**（TASK-0001；加法、**不进协议指纹**）。
+
+    游标 = 本 agent 入站的「已结清水位 ＋ 未确认清单」：
+      * ``confirmed_max_id`` —— 已结清（delivered / replayed / expired）的**本条
+        入站**消息里最大的 id，即游标水位；客户端据此知道水位之前无需再等。
+      * ``unconfirmed_ids`` / ``unconfirmed_count`` —— 仍欠本 agent 的待投
+        （与 ``_ws_replay_pending`` 选取集**同集**）。
+      * ``oldest_unconfirmed_age_s`` —— 未确认清单里最老一条的滞留秒数。
+
+    服务端补投 = 「投递游标之后的未确认」。把游标挂在既有 ``connected`` 帧的
+    data 里（与 ``connection_health`` 同一加法套路，老客户端只读它认识的键，
+    行为不变），使「重连握手携带未确认游标」可被客户端与运维**直接对账**。
+    """
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT id, channel_id, sender, created_at, delivery_status"
+            " FROM flute_messages").fetchall()
+    finally:
+        conn.close()
+    unconfirmed: list = []
+    oldest_age = None
+    water = 0
+    for r in rows:
+        if agent_id not in _ws_pending_owed_to(r["channel_id"], r["sender"]):
+            continue
+        if r["delivery_status"] == "pending":
+            unconfirmed.append(r["id"])
+            age = _ws_age_seconds(r["created_at"])
+            if age is not None and (oldest_age is None or age > oldest_age):
+                oldest_age = age
+        elif r["id"] > water:
+            water = r["id"]
+    return {
+        "confirmed_max_id": water,
+        "unconfirmed_ids": unconfirmed,
+        "unconfirmed_count": len(unconfirmed),
+        "oldest_unconfirmed_age_s": (round(oldest_age, 1)
+                                     if oldest_age is not None else None),
+    }
+
+
 def _ws_split_replay_rows(rows):
     """F5：把待投行按**时效**分成 ``(fresh, expired_ids)``。
 
@@ -2599,35 +2690,32 @@ def _ws_split_replay_rows(rows):
 # ── v4.7 F6：待投堆积告警（周期巡检，把「静默堆积」变成可对账事件） ──
 
 def _ws_backlog_snapshot(conn=None) -> dict:
-    """按 agent 汇总「待投」点对点消息：``{agent_id: {count, oldest_age_s}}``。
+    """按 agent 汇总「待投」点对点消息：``{agent_id: {count, oldest_age_s, oldest_msg_id}}``。
 
-    通道键形态 ``dm:{a}:{b}`` 而两端 agent_id 自身含冒号，故按「子串命中」归属
-    —— 与 ``/connections`` 的 ``pending_dm`` 同一口径。
+    通道键形态 ``dm:{a}:{b}``（两端 agent_id 自身含冒号），故由
+    ``_dm_participants()`` 精确解出两端 —— **归属口径 ≡ 补投口径**
+    （``_ws_pending_owed_to``），只算**真欠此 agent** 的待投；与 ``/connections``
+    的 ``pending_dm`` 同一口径。
     """
     own = conn is None
     conn = conn or get_connection()
     try:
-        agents = [r["agent_id"] for r in conn.execute(
-            "SELECT agent_id FROM flute_agents").fetchall()]
         rows = conn.execute(
-            "SELECT channel_id, created_at FROM flute_messages"
+            "SELECT id, channel_id, sender, created_at FROM flute_messages"
             " WHERE delivery_status = 'pending'").fetchall()
     finally:
         if own:
             conn.close()
     snap: dict = {}
     for row in rows:
-        ch = row["channel_id"] or ""
-        if not ch.startswith("dm:"):
-            continue
         age = _ws_age_seconds(row["created_at"])
-        for aid in agents:
-            if aid not in ch:
-                continue
-            slot = snap.setdefault(aid, {"count": 0, "oldest_age_s": None})
+        for aid in _ws_pending_owed_to(row["channel_id"], row["sender"]):
+            slot = snap.setdefault(aid, {"count": 0, "oldest_age_s": None,
+                                         "oldest_msg_id": None})
             slot["count"] += 1
             if age is not None and (slot["oldest_age_s"] is None or age > slot["oldest_age_s"]):
                 slot["oldest_age_s"] = age
+                slot["oldest_msg_id"] = row["id"]
     return snap
 
 
@@ -2665,9 +2753,56 @@ def _ws_backlog_alert_once(conn=None) -> list:
     return fired
 
 
+def _ws_expire_stale_pending(conn=None) -> list:
+    """时效驱动的归档（TASK-0001）：把**过龄的待投**清出 backlog，使 `oldest` 有界。
+
+    与 F5 同一判据（``_WS_REPLAY_TTL_HOURS``），但**改由巡检触发**，不再只由
+    「收件人重连」触发。理由：F5 原来只在 ``_ws_replay_pending()`` 里跑，于是
+    **收件人永不重连**时，待投既不投也不归档 ⇒ 真·无界滞留，`oldest` 随时间
+    等比增长（实测生产：7 条待投对着一个从未连接的收件方，oldest
+    ≈ 23.4 天且在涨）。F5 的意图是「超过时效不再补投」，归档**时机**只是实现
+    细节 —— 巡检触发同样满足意图，且让 `oldest` 有界。
+
+    ``_WS_REPLAY_TTL_HOURS <= 0`` ⇒ 整层摘除（回到「仅在连接时归档」的旧行为）。
+    """
+    if _WS_REPLAY_TTL_HOURS <= 0:
+        return []
+    own = conn is None
+    conn = conn or get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT id, channel_id, created_at FROM flute_messages"
+            " WHERE delivery_status = 'pending'").fetchall()
+        ttl = _WS_REPLAY_TTL_HOURS * 3600.0
+        expired = []
+        for r in rows:
+            age = _ws_age_seconds(r["created_at"])
+            if age is not None and age > ttl:
+                expired.append(r["id"])
+        if expired:
+            ph = ",".join("?" * len(expired))
+            conn.execute(
+                f"UPDATE flute_messages SET delivery_status = 'expired'"
+                f" WHERE delivery_status = 'pending' AND id IN ({ph})", expired)
+            conn.commit()
+            _ws_log(f"[flute] retention sweep: {len(expired)} stale pending "
+                    f"(>{_WS_REPLAY_TTL_HOURS}h) archived as expired")
+        return expired
+    finally:
+        if own:
+            conn.close()
+
+
 def _ws_backlog_sweeper(stop: "threading.Event") -> None:
-    """F6 后台巡检线程体：周期扫描待投堆积（出错绝不弄死线程）。"""
+    """F6 后台巡检线程体：周期扫描待投堆积（出错绝不弄死线程）。
+
+    TASK-0001 起同一线程先跑**时效归档**（`oldest` 有界），再跑堆积告警。
+    """
     while not stop.wait(max(0.1, _WS_BACKLOG_SWEEP_INTERVAL)):
+        try:
+            _ws_expire_stale_pending()
+        except Exception as exc:  # pragma: no cover - 巡检异常只留痕
+            _ws_log(f"[flute][WARN] retention sweep failed: {exc!r}")
         try:
             _ws_backlog_alert_once()
         except Exception as exc:  # pragma: no cover - 巡检异常只留痕
@@ -2819,6 +2954,9 @@ async def _ws_handler(websocket, path=None):
             "contract_fingerprint": SPEC.fingerprint,
             "hello": SPEC.hello_payload(),
             "connection_health": CONNECTION_HEALTH_CAPABILITY,
+            # TASK-0001：把本 agent 的**未确认游标**随握手一起交给客户端
+            # （加法、不进协议指纹；老客户端只读它认识的键 ⇒ 行为不变）。
+            "inbound_cursor": _ws_inbound_cursor(agent_id),
         },
     }, ensure_ascii=False))
 
@@ -3019,16 +3157,20 @@ async def _ws_replay_pending(agent_id: str, websocket):
     """Replay pending messages for an agent over WebSocket."""
     try:
         conn = get_connection()
-        rows = conn.execute("""
+        candidates = conn.execute("""
             SELECT m.*, a.display_name as sender_name
             FROM flute_messages m
             LEFT JOIN flute_agents a ON a.agent_id = m.sender
             WHERE m.delivery_status = 'pending'
-            AND m.channel_id LIKE 'dm:%'
-            AND m.channel_id LIKE '%' || ? || '%'
-            AND m.sender != ?
             ORDER BY m.id ASC
-        """, (agent_id, agent_id)).fetchall()
+        """).fetchall()
+        # TASK-0001：补投口径与**归属口径**同源（`_ws_pending_owed_to`）——
+        # 只补投「真欠本 agent」的条目。旧谓词的 `channel_id LIKE '%aid%'`
+        # 会把 `svc:a` 误命中 `svc:a2`（子串陷阱）；
+        # 改用 DM 两端精确解算。语义不变：仍只投给**对端**（`sender != aid`），
+        # 仍按 id 升序、仍走下面「既有补投主体」逐字未改的发送/置 replayed 循环。
+        rows = [r for r in candidates
+                if agent_id in _ws_pending_owed_to(r["channel_id"], r["sender"])]
 
         if not rows:
             print(f"[flute] WS replay: 0 pending messages for {agent_id}")
@@ -3155,8 +3297,9 @@ def _start_ws_server(host: str, port: int):
 
     t = threading.Thread(target=_thread_target, daemon=True, name="flute-ws")
     t.start()
-    # v4.7 F6：待投堆积巡检（独立守护线程；纯 DB 扫描，不依赖 WS 连接）
-    if _WS_BACKLOG_MAX_AGE > 0 or _WS_BACKLOG_MAX_COUNT > 0:
+    # v4.7 F6：待投堆积巡检 + TASK-0001 时效归档（独立守护线程；纯 DB 扫描，不依赖 WS 连接）
+    if (_WS_BACKLOG_MAX_AGE > 0 or _WS_BACKLOG_MAX_COUNT > 0
+            or _WS_REPLAY_TTL_HOURS > 0):
         threading.Thread(target=_ws_backlog_sweeper, args=(_ws_backlog_stop,),
                          daemon=True, name="flute-backlog").start()
     _ws_log(f"[flute] WS server listening on {host}:{port} "
@@ -3167,6 +3310,9 @@ def _start_ws_server(host: str, port: int):
     _ws_log(f"[flute] 投递语义（P1 v4.7）：补投时效={_WS_REPLAY_TTL_HOURS}h（F5，<=0 即摘除）；"
             f"堆积判据：滞留{_age_knob} / 条数{_cnt_knob}"
             f"（F6，巡检 {_WS_BACKLOG_SWEEP_INTERVAL}s，冷却 {int(_WS_BACKLOG_ALERT_COOLDOWN)}s）")
+    _rf = "on" if _WS_REPLAY_TTL_HOURS > 0 else "off"
+    _ws_log(f"[flute] 待投归属口径 v4.10：归属≡补投（只欠收件方）；"
+            f"时效归档巡检={_rf}（判据同 F5 TTL）")
 
 
 def main():

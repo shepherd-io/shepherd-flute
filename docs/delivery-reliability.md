@@ -163,3 +163,77 @@
 
 失联期告警（`NO QUEUE` 一类）在日志侧**同一失联期只打第一行**（§三 · F2 收口），
 但**连接层告警表仍逐条落账** —— 首次必可见、后续不刷屏、对账能力不丢。
+
+---
+
+## 七、待投归属与「无痕清账」· Pending Ownership（v4.10）
+
+> 本节回答一个问题：**「`/connections` 报某 agent 还有 N 条待投」到底能不能清掉？**
+> 结论：能，但必须先把「归属口径」和「补投口径」**收成一处**。
+
+### 7.0 故障现场（实测，2026-10-06）
+
+- `/connections` 把**同一个对端**的待投同时报给**两端**：发送方 6 条 / 收件方 7 条。
+- **发送方**重连后**清不掉**，它的 `oldest` 随时间**等比增长**（实测 ≈ 23.4 天）。
+- 其中 6 条其实是从该 sender 发出、地址是某个**从未重连**的收件方。
+
+### 7.1 一条待投 DM 只欠「对端」
+
+- 通道键由 `_send_message` 构造为 `dm:{min(a,b)}:{max(a,b)}`（两端**排序**）
+  ⇒ 两端 agent_id 可由 `_dm_participants()` **精确解出**。
+- 🔴 **旧口径**用「`aid in channel_id` 子串命中」，把**发送方也算成欠方**；
+  而补投只投**对端**（`sender != aid` 排除自发）⇒ 发送方那份**永远清不掉**。
+  子串还会误命中（`svc:a` 命中 `svc:a2`）。
+- ✅ **唯一口径**：`_ws_pending_owed_to(channel_id, sender)` —— 只返回**对端**。
+  **不变量：归属口径 ≡ 补投口径**（本函数的结果与 `_ws_replay_pending()` 的选取集
+  **逐条同集**）。三条读/写路径共用它：
+  `/connections` 的 `pending_dm`（读）、F6 堆积快照（告警）、`_ws_replay_pending()`（投）。
+- 补投**发送/置 `replayed` 的主体循环逐字未改**；改的只是**选取谓词**
+  （子串 → 精确解算两端），语义不变（仍只投对端、仍按 id 升序）。
+
+### 7.2 时效归档由**巡检**触发（`oldest` 有界）
+
+- F5 原本只在 `_ws_replay_pending()` 里跑 ⇒ **收件人永不重连**时，待投既不投也不归档
+  ⇒ 真·无界滞留，`oldest` 随时间线性增长。
+- v4.10：同一判据（`FLUTE_WS_REPLAY_TTL_HOURS`）**改由后台巡检**执行
+  （`_ws_expire_stale_pending()`，与 F6 告警同线程）。归档**时机**只是实现细节，
+  F5 的意图（「超过时效不再补投」）不变，但 `oldest` 从此**有界**。
+- `FLUTE_WS_REPLAY_TTL_HOURS <= 0` ⇒ **整层摘除**（回到「仅在连接时归档」的旧行为）。
+
+### 7.3 可观测口径（告警/监控用）
+
+`GET /api/v1/connections` 直接给出待投**深度 + 最老年龄**，无需调用方自己重算：
+
+- 逐 agent：`pending_dm`（条数）· `pending_oldest_age_s`（最老滞留秒）·
+  `pending_oldest_msg_id`（最老条目 id）
+- 全局面 `metrics`：`pending_dm_total` · `pending_oldest_age_s` ·
+  `retention_ttl_hours` · `retention_sweep_enabled`
+- 现有事件面：F6 的 `pending_backlog` 告警（`滞留 > FLUTE_WS_BACKLOG_MAX_AGE`
+  **或** `条数 > FLUTE_WS_BACKLOG_MAX_COUNT`，带冷却）
+- 建议告警式：`metrics.pending_oldest_age_s` 超过期望上限即报警；它现在是**有界**的，
+  长期单调上涨本身就是「有人从不重连」的信号。
+
+### 7.4 握手携带「未确认游标」
+
+`connected` 帧的 `data.inbound_cursor`（加法、**不进协议指纹**，与 `connection_health`
+同一套路；老客户端只读它认识的键 ⇒ 行为不变）：
+
+- `confirmed_max_id` —— 已结清入站消息的最大 id（**游标水位**）
+- `unconfirmed_ids` / `unconfirmed_count` —— 仍欠本 agent 的待投（与补投选取集同集）
+- `oldest_unconfirmed_age_s` —— 未确认里最老一条的滞留秒
+
+**「补投」= 投递游标之后的未确认**；握手把游标交给客户端 ⇒ 双方可**直接对账**
+「我该收到哪些、还差哪些」。
+
+### 7.5 「无痕」判据（何谓「痕」，如何断言没有留下）
+
+清账分两种，**留痕与否必须区分清楚**：
+
+- **幻影清账（无痕）** —— 归属口径修正只改**读侧**归属重算：`/connections` 报的数字
+  变了，但库里**一个字节都不动**、**不发任何 WS 帧**、**不落任何告警行**。
+  可断言「无痕」= 全部消息行 `(id, delivery_status, created_at)` **逐行不变** ＋
+  连接层告警表**行数不变** ＋ 未发出任何补投帧。（见
+  `tests/test_pending_backlog_ownership.py::test_phantom_clearance_leaves_no_trace`）
+- **真滞留清账（必须留痕）** —— 时效归档是**真实的状态推进**：`pending → expired`
+  ＋ 一条 `retention sweep` 日志。按 §三 · F8「欠账没清掉不能是隐形的」，这条痕
+  **不许省**：账要能对，日志只做去重不做删除。
