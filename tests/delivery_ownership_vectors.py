@@ -1,7 +1,7 @@
 """投递归属 · 跨实现一致性测试向量 — Delivery-ownership conformance vectors.
 
 **唯一真源**：`docs/protocol.md` §七·六「投递归属」（6.2 单一写者 / 6.3 声明 /
-6.4 提问-作答 / 6.5 幂等键 / 6.6 动作边界 / 6.7 落地义务）＋ `docs/delivery-reliability.md` F8。
+6.4 提问-作答 / 6.5 幂等键 / 6.6 动作边界 / 6.7 落地义务 / 6.9 创建权）＋ `docs/delivery-reliability.md` F8。
 
 本文件把上述各条转成**可执行的判定向量**，并给出一个极薄的执行器。它落在牧笛仓库的
 ``tests/`` 里，因为**协议侧是两侧共同的上游** —— 三个实现都引用同一份清单，就不存在
@@ -24,14 +24,26 @@
 ::
 
     d.reset()                                    # 清空宿主状态，进入全新回合前
-    d.open_turn(conv, inbound_type, *, origin, key="")
+    d.open_turn(conv, inbound_type, *, origin, key="", platform=None)
                                                  # 一条入站消息开启一个回合；
                                                  # 返回 {"receipt": {...}}（能拿到服务端
                                                  # 回执的宿主照实填，其余给空 dict）
                                                  # key = 这条开场消息的幂等键（回执对账用）
+                                                 # platform = 会话来源平台（**身份的唯一真源**）：
+                                                 # 显式给定时宿主把它绑进会话寄存器（模拟框架
+                                                 # 每回合的绑定）；不给 ⇒ 无会话语境
+                                                 # （identity = unknown）。宿主**绝不**从 origin
+                                                 # 推身份 —— origin 答的是「链最初从哪开始」，
+                                                 # 拿它判身份就是被点名的 F3 形态。
     d.declare(target, closure_type, body, conv)  # 声明收尾 → {"state","code","msg_id"}
     d.turn_end(conv, *, content="")              # 回合边界 → {"egress","ok","error"}
     d.direct_send(target, closure_type, body)    # 直发 → {"refused","code","reason","posture"}
+    d.open_session(target, opening_type, body)   # 开一轮新会话（task/request/query）→
+                                                 # {"refused","code","reason","posture",
+                                                 #  "actor","egress","egress_count"}
+                                                 # 形状对齐 direct_send（CA 条款用）
+    d.actor()                                    # 本回合发言身份（**只报观测值**）→
+                                                 # {"platform","peer","conversation"}
     d.ask(target, conv, body)                    # 提问原语发起（feedback）
     d.answer(target, conv)                       # 对端 reply 到达
     d.digest(conv, closure_type, body)           # 幂等键（另一实例也能算出同一个）
@@ -85,7 +97,10 @@ HUMAN_ORIGIN = "feishu:chat-placeholder"
 PEER_ORIGIN = "flute:peer-sheep"
 
 #: 覆盖到的条款 —— 缺一条即为「向量清单没跟上定稿」
-REQUIRED_CLAUSES: Tuple[str, ...] = ("6.2", "6.3", "6.4", "6.5", "6.6", "6.7", "6.8", "F8")
+#:
+#: ``CA`` = Creation Authority（创建权）· 设计 §9.6 定的名 —— **不要叫 `F8`**：本仓 `F8` 已被
+#: 「收尾欠账与幂等重投」（`docs/delivery-reliability.md:82`）占用，两者不是同一件事。
+REQUIRED_CLAUSES: Tuple[str, ...] = ("6.2", "6.3", "6.4", "6.5", "6.6", "6.7", "6.8", "F8", "CA")
 
 #: 宿主标识
 SIDES: Tuple[str, ...] = ("flute", "hermes", "shepherd")
@@ -386,6 +401,77 @@ def _sc_receipt_carries_the_additive_fields(d: Any) -> Dict[str, Any]:
     }
 
 
+# ── 创建权 · Creation Authority（clause ``CA``）───────────────────────────
+#
+# 四条场景**逐字对齐**设计 §9.6 与 Hermes 侧 `_provisional_creation_vectors()`
+# （`hermes-agent/tests/plugins/test_delivery_ownership_vectors.py`）。本侧落成**真源**后，
+# Hermes 侧的临时候补 **自动让位**（它见真源已有同名 clause ⇒ 返回空）—— 两侧从此跑同一份
+# 清单，不再各留一套。
+#
+# 判据的唯一真源是**框架每回合绑定的会话来源**（`platform=`，Hermes 侧 =
+# `HERMES_SESSION_PLATFORM`），**不是** `origin` —— 拿 `origin` 判身份就是被点名的 F3 形态。
+
+
+def _sc_creation_incarnation_may_not_open_a_session(d: Any) -> Dict[str, Any]:
+    """分身（A2A 入站唤醒，`platform=flute`）开新会话 ⇒ 被拒 ＋ **零出口**。"""
+    d.reset()
+    d.open_turn(CONV, "request", origin=PEER_ORIGIN, platform="flute")
+    out = d.open_session(PEER_B, "request", "分身想开新会话")
+    return {
+        "refused": out["refused"],
+        "code": out["code"],
+        "egress_count": out["egress_count"],
+        "actor": out["actor"],
+    }
+
+
+def _sc_creation_owner_may_open_a_session(d: Any) -> Dict[str, Any]:
+    """本体（人类会话，`platform=feishu`）开新会话 ⇒ 放行 ＋ 恰好一条出口、类型不变。"""
+    d.reset()
+    d.open_turn(CONV, "request", origin=HUMAN_ORIGIN, platform="feishu")
+    out = d.open_session(PEER, "task", "本体开一轮新会话")
+    return {
+        "refused": out["refused"],
+        "egress_count": out["egress_count"],
+        "egress_types": [e["msg_type"] for e in out["egress"]],
+        "actor": out["actor"],
+    }
+
+
+def _sc_creation_incarnation_reply_is_not_blocked(d: Any) -> Dict[str, Any]:
+    """分身回派活方（feedback）与常规回合（declare 收尾）⇒ **不被误拦**。
+
+    两半各用一条**干净的分身回合**：契约状态机要求 `task` / `request` 入站之后才允许
+    `deliver`（挂起的 `feedback` 只允许 `reply`）—— 混在一条会话里考，红的是状态机而不是
+    创建权闸，考不出本条款要看的东西。
+    """
+    d.reset()
+    d.open_turn(CONV, "request", origin=PEER_ORIGIN, platform="flute")
+    asked = d.ask(PEER, CONV, "这个字段的语义是什么？")
+
+    d.reset()
+    d.open_turn(CONV_B, "request", origin=PEER_ORIGIN, platform="flute")
+    d.declare(PEER, "deliver", "交付正文（来自声明）", CONV_B)
+    ended = d.turn_end(CONV_B, content="回合末散文")
+
+    return {
+        "ask_egress_types": [str(e["msg_type"]) for e in asked["egress"]],
+        "closure_egress_count": len(ended["egress"]),
+        "closure_egress_types": [str(e["msg_type"]) for e in ended["egress"]],
+    }
+
+
+def _sc_creation_undecidable_is_traced_as_unknown(d: Any) -> Dict[str, Any]:
+    """无会话语境 ⇒ 放行，且身份如实报 `unknown`（**绝不报 human**）。"""
+    d.reset()
+    out = d.open_session(PEER, "query", "无会话语境下的一次性咨询")
+    return {
+        "refused": out["refused"],
+        "egress_count": out["egress_count"],
+        "actor": d.actor()["platform"],
+    }
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 向量清单 · The vector list
 # ══════════════════════════════════════════════════════════════════════
@@ -550,24 +636,39 @@ VECTORS: Tuple[Vector, ...] = (
         metrics=lambda d: _sc_direct_send_allowed(d, "chat"),
         expect={"refused": False, "send_leg_called": True, "action_type": "chat"},
     ),
+    # 🔴 口径裁定（设计 §9.6 · 真源里把**隐含前提写明**，不改任何行为）：
+    # 下面三条「开新会话照旧直发」写于创建权闸（clause `CA`）之前 —— 它们答的是
+    # 「**类型**允不允许直发」（收尾制角度），**不答「谁在发」**（身份角度）。
+    # 成立前提 = **无会话语境 / 本体回合**：分身回合（`platform=flute`）是**拒**，
+    # 由 clause `CA` 的对照场景（`creation__incarnation_may_not_open_a_session`）钉住。
+    # 不标前提就会被读成「分身也能开新会话」⇒ 真源与实现分叉。
     Vector(
         name="direct_send__task_is_still_allowed",
         clause="6.6",
-        scenario="开新会话（task）仍可直发",
+        scenario=(
+            "开新会话（task）仍可直发 —— **成立前提：无会话语境 / 本体回合**；"
+            "分身回合为拒（见 clause `CA` 的对照场景）"
+        ),
         metrics=lambda d: _sc_direct_send_allowed(d, "task"),
         expect={"refused": False, "send_leg_called": True, "action_type": "task"},
     ),
     Vector(
         name="direct_send__request_is_still_allowed",
         clause="6.6",
-        scenario="提需求（request）仍可直发",
+        scenario=(
+            "提需求（request）仍可直发 —— **成立前提：无会话语境 / 本体回合**；"
+            "分身回合为拒（见 clause `CA` 的对照场景）"
+        ),
         metrics=lambda d: _sc_direct_send_allowed(d, "request"),
         expect={"refused": False, "send_leg_called": True, "action_type": "request"},
     ),
     Vector(
         name="direct_send__query_is_still_allowed",
         clause="6.6",
-        scenario="一次性咨询（query）仍可直发",
+        scenario=(
+            "一次性咨询（query）仍可直发 —— **成立前提：无会话语境 / 本体回合**；"
+            "分身回合为拒（见 clause `CA` 的对照场景）"
+        ),
         metrics=lambda d: _sc_direct_send_allowed(d, "query"),
         expect={"refused": False, "send_leg_called": True, "action_type": "query"},
     ),
@@ -645,6 +746,70 @@ VECTORS: Tuple[Vector, ...] = (
             "放在同一份清单里，是为了让两侧看到「它们读的那个字段」也被向量钉住。"
         ),
     ),
+    # ── 创建权 · Creation Authority（clause ``CA``）· 设计 §9.6 ──────────────
+    # 侧 = 两侧**宿主**（hermes / shepherd）；`flute`（牧笛参考实现 = 服务端）不拥有这一面
+    # ⇒ 逐条入 EXCLUSIONS（kind="not_owned"）。四条场景与 Hermes 侧临时候补逐字对齐。
+    Vector(
+        name="creation__incarnation_may_not_open_a_session",
+        clause="CA",
+        scenario="A2A 入站唤醒的回合（platform=flute）开新会话 ⇒ 本地拒 ＋ 零出口",
+        metrics=_sc_creation_incarnation_may_not_open_a_session,
+        expect={
+            "refused": True,
+            "code": "incarnation_may_not_open_conversation",
+            "egress_count": 0,
+            "actor": "flute",
+        },
+        sides=("hermes", "shepherd"),
+        why=(
+            "创建权是**宿主侧**的实现约束（判据住在框架每回合绑定的会话来源），"
+            "牧笛参考实现（= 服务端）无分身／创建权概念 ⇒ 该侧不拥有这一面（见 EXCLUSIONS）。"
+        ),
+    ),
+    Vector(
+        name="creation__owner_may_open_a_session",
+        clause="CA",
+        scenario="本体（人类会话，platform=feishu）开新会话 ⇒ 放行（恰好一条出口、类型不变）",
+        metrics=_sc_creation_owner_may_open_a_session,
+        expect={
+            "refused": False,
+            "egress_count": 1,
+            "egress_types": ["task"],
+            "actor": "feishu",
+        },
+        sides=("hermes", "shepherd"),
+        why=(
+            "同上：身份面（本体 / 分身）是宿主侧的量，服务端既产生也不消费它 ⇒ 不拥有这一面。"
+        ),
+    ),
+    Vector(
+        name="creation__incarnation_reply_is_not_blocked",
+        clause="CA",
+        scenario="分身回派活方（feedback）与 declare 收尾 ⇒ 不被误拦（反面对照：闸只拦开新会话）",
+        metrics=_sc_creation_incarnation_reply_is_not_blocked,
+        expect={
+            "ask_egress_types": ["feedback"],
+            "closure_egress_count": 1,
+            "closure_egress_types": ["deliver"],
+        },
+        sides=("hermes", "shepherd"),
+        why=(
+            "该条考的是「**创建权闸不得误拦回话**」—— 误拦的形态只存在于宿主侧的闸上；"
+            "服务端无此闸 ⇒ 不拥有这一面。"
+        ),
+    ),
+    Vector(
+        name="creation__undecidable_is_traced_as_unknown",
+        clause="CA",
+        scenario="无会话语境 ⇒ 放行；身份如实报 unknown（断言 ≠ human，禁静默降级）",
+        metrics=_sc_creation_undecidable_is_traced_as_unknown,
+        expect={"refused": False, "egress_count": 1, "actor": "unknown"},
+        sides=("hermes", "shepherd"),
+        why=(
+            "「判不出身份时留痕 unknown」是宿主的留痕义务（F3 形态的防线）；"
+            "服务端无身份概念 ⇒ 不拥有这一面。"
+        ),
+    ),
 )
 
 
@@ -719,6 +884,52 @@ EXCLUSIONS: Tuple[Exclusion, ...] = (
         side="shepherd", kind="not_owned",
         evidence="回执是服务端形状，宿主只读不产",
         note="同 hermes：回执由服务端产出，宿主侧不拥有这一面。",
+    ),
+    # ── 创建权（clause ``CA``）· `flute` 侧不拥有这一面 ─────────────────────
+    # 与既有 6.3 的处理方式一致：协议只**硬要求三件事**（本地拒绝 ＋ 可读原因 ＋ 正确姿势），
+    # 其余（结构化信封、身份面）**降为宿主可选强化**。服务端既无「分身 / 创建权」概念，
+    # 也就没有可被钉住的行为 ⇒ 逐条 not_owned（不是「跑不过就藏起来」）。
+    Exclusion(
+        vector="creation__incarnation_may_not_open_a_session",
+        side="flute", kind="not_owned",
+        evidence=("服务端无分身／创建权概念（本仓全库检索 incarnation|创建权|may_create ⇒ 0 命中）"
+                  "＋ docs/ownership.md §八 明写「不做 Story 所有权（owner）模型…属另一张卡"
+                  "（只有本体能创建新 Story / 开新会话）」"),
+        note=(
+            "创建权是**宿主侧**的实现约束：判据住在框架每回合绑定的会话来源"
+            "（Hermes 的 `HERMES_SESSION_PLATFORM` / flow 的 `act.is_incarnation`），"
+            "服务端既不产生也不消费这个量 —— 本层只做入口侧前置（`ownership.md §八`："
+            "「owner 模型决定『谁能派』，本层决定『派给谁收得到』」）。"
+            "⇒ 该侧不拥有这一面；协议只硬要求「本地拒绝 ＋ 可读原因 ＋ 正确姿势」三件事，"
+            "结构化信封与身份面降为宿主可选强化（与既有 6.3 同款处理）。"
+        ),
+    ),
+    Exclusion(
+        vector="creation__owner_may_open_a_session",
+        side="flute", kind="not_owned",
+        evidence="本体／分身的身份面由宿主产生，服务端无承载物",
+        note=(
+            "「本体放行」是同一道宿主侧闸的另一半：服务端没有身份寄存器，也就无从「放行」或"
+            "「拒绝」⇒ 该侧不拥有这一面（理由同 `creation__incarnation_may_not_open_a_session`）。"
+        ),
+    ),
+    Exclusion(
+        vector="creation__incarnation_reply_is_not_blocked",
+        side="flute", kind="not_owned",
+        evidence="被考的是「创建权闸不得误拦回话」—— 闸只在宿主侧",
+        note=(
+            "该条是**反面对照**：钉住「闸只拦开新会话、不拦 feedback / declare 收尾」。"
+            "服务端根本没有这道闸（它只做状态机与幂等），误拦的形态不存在 ⇒ 不拥有这一面。"
+        ),
+    ),
+    Exclusion(
+        vector="creation__undecidable_is_traced_as_unknown",
+        side="flute", kind="not_owned",
+        evidence="「判不出身份时留痕 unknown」是宿主的留痕义务，服务端无身份概念",
+        note=(
+            "该条防的是 F3 形态（把判不出的身份静默降级成 `human`）。服务端不产生身份、"
+            "也无对应留痕字段 ⇒ 不拥有这一面。"
+        ),
     ),
 )
 
