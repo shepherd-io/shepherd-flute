@@ -31,6 +31,14 @@
 #   tty 判据用 `[ -t 0 ]`：`curl … | bash` 时 stdin 是脚本本身 ⇒ 判为非交互 ⇒
 #   **不提问、不失败、不挂起**（口径与上游框架、Hermes 官方安装器一致）。
 #
+# HOME 守卫（`$HOME` 与登录 home 不一致）
+#   systemd 用户管理器只搜**登录 home**（按 passwd 取）下的单元目录。若 `$HOME` 被
+#   改写（子进程被换了 HOME / 容器 / CI / `su` 不带 `-l` / `sudo bash`），默认单元
+#   目录会落到 systemd **搜不到**的地方 —— 症状是最后阶段报一个看不懂的 rc=1。
+#   本安装器：默认语义**不变**（仍按 `$HOME`）；未显式 `--unit-dir` 且两者不一致时，
+#   **落盘前**显式告警，并给一条可复制的修正命令（不改用登录 home —— 不擅自改语义）。
+#   判据取 passwd（**不读** `$HOME`）；判不出登录 home 时不猜、不告警。
+#
 # 用法 · Usage
 #   bash scripts/install.sh                          # 装到 $HOME/.shepherd-flute，绑 127.0.0.1:8765
 #   bash scripts/install.sh --host 0.0.0.0           # 显式对外监听
@@ -45,7 +53,8 @@
 #   --port N         HTTP 端口（默认 8765）
 #   --ws-port N      WS 端口（默认 = HTTP 端口 + 1）
 #   --unit-name NAME 用户级单元名（默认 shepherd-flute）
-#   --unit-dir DIR   单元落盘目录（默认 $HOME/.config/systemd/user）
+#   --unit-dir DIR   单元落盘目录（默认 $HOME/.config/systemd/user；`$HOME` 与
+#                    登录 home 不一致时会告警并给修正命令 —— 见「HOME 守卫」）
 #   --repo-url URL   仓库来源（默认 $FLUTE_REPO_URL；都没有则用本脚本所在检出）
 #   --no-enable      只落单元，不 enable --now（不启动、不验收运行态）
 #   --dry-run        只说明会做什么，不落盘
@@ -84,6 +93,7 @@ PORT="8765"
 WS_PORT=""
 UNIT_NAME="shepherd-flute"
 UNIT_DIR=""
+UNIT_DIR_GIVEN=0      # 是否**显式**给了 --unit-dir（决定 HOME 守卫要不要唠叨）
 REPO_URL=""
 ENABLE=1
 DRY_RUN=0
@@ -342,7 +352,7 @@ while [ $# -gt 0 ]; do
     --port)        PORT="${2:-}"; shift 2 ;;
     --ws-port)     WS_PORT="${2:-}"; shift 2 ;;
     --unit-name)   UNIT_NAME="${2:-}"; shift 2 ;;
-    --unit-dir)    UNIT_DIR="${2:-}"; shift 2 ;;
+    --unit-dir)    UNIT_DIR="${2:-}"; UNIT_DIR_GIVEN=1; shift 2 ;;
     --repo-url)    REPO_URL="${2:-}"; shift 2 ;;
     --no-enable)   ENABLE=0; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
@@ -550,6 +560,43 @@ systemctl_available() {
 unit_is_active() {
   systemctl_available || return 1
   systemctl --user is-active --quiet "$UNIT_NAME.service" 2>/dev/null
+}
+
+# ── HOME 守卫（落盘前）─────────────────────────────────────────────────
+# 背景见脚本头「HOME 守卫」。要点：判据按 **passwd** 取登录 home（**不读** `$HOME`），
+# 只在「未显式 --unit-dir」且「默认落点 != 登录 home 下的单元目录」时告警；
+# 退出码语义**不变**（告警不改变 rc，也不擅自把默认落点改成登录 home）。
+login_home() {  # → 登录 home（取不到 ⇒ 空串）
+  local _u="" _h=""
+  _u="$(id -un 2>/dev/null || true)"
+  [ -n "$_u" ] || return 0
+  if command -v getent >/dev/null 2>&1; then
+    _h="$(getent passwd "$_u" 2>/dev/null | cut -d: -f6)"
+  fi
+  if [ -z "$_h" ]; then
+    # `~user` 展开走 passwd（与 $HOME 无关）；取不到就维持空串（调用方不猜）
+    _h="$(cd -- ~"$_u" 2>/dev/null && pwd -P)"
+  fi
+  printf '%s\n' "$_h"
+}
+
+warn_unit_dir_home_mismatch() {
+  [ "$UNIT_DIR_GIVEN" -eq 1 ] && return 0     # 显式给了落点 ⇒ 尊重其选择，不唠叨
+  local _lh="" _expect=""
+  _lh="$(login_home)"
+  [ -n "$_lh" ] || return 0                   # 判不出登录 home ⇒ 不猜、不告警
+  _expect="$_lh/.config/systemd/user"
+  [ "$UNIT_DIR" = "$_expect" ] && return 0    # 一致 ⇒ 无事
+  {
+    printf '⚠️  $HOME 与登录 home 不一致：systemd 用户管理器只搜「登录 home」下的单元目录\n'
+    printf '     $HOME     = %s\n' "$HOME"
+    printf '     登录 home = %s\n' "$_lh"
+    printf '     单元将落到 = %s\n' "$UNIT_FILE"
+    printf '     ⇒ systemd 搜不到该目录 ⇒ systemctl --user enable --now 会在最后阶段失败（rc=1）\n'
+    printf '     修正（默认语义不变，显式指定落点）：\n'
+    printf '       bash %q --unit-dir %q …\n' "$SCRIPT_DIR/install.sh" "$_expect"
+    systemctl_available || printf '     （本机亦无用户级 systemd ⇒ 服务不会常驻，其余可用）\n'
+  } >&2
 }
 
 # ── 单元渲染（单一处；安装与 doctor 同源）──────────────────────────────
@@ -1100,6 +1147,7 @@ stage_verify() {
 # ── 主流程 ────────────────────────────────────────────────────────────
 main() {
   confirm_remote_bind
+  warn_unit_dir_home_mismatch
   printf '🎵 牧笛一键安装 · dir=%s · data=%s · 监听=%s:%s（WS %s）· 单元=%s%s\n' \
     "$APP_DIR" "$DATA_DIR" "$HOST" "$PORT" "$WS_PORT" "$UNIT_NAME" \
     "$([ "$DRY_RUN" -eq 1 ] && printf ' · DRY-RUN')"

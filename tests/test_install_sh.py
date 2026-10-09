@@ -10,6 +10,10 @@
 
 全部用例跑在 tmp 上：不碰 `$FLUTE_HOME`、不占固定端口、不动真实单元目录
 （E2E 除外 —— 它必须落在 systemd 能搜到的目录才叫「真起服务」，且用唯一单元名 + 收尾卸载）。
+
+单元目录按**登录 home**（passwd 取）推导，**不读会话 `$HOME`**：会话 `$HOME` 可能被改写
+（子进程被换了 HOME / 容器 / CI），按 `$HOME` 推导会把单元落到 systemd **搜不到**的目录
+⇒ `systemctl --user enable` 必然 rc=1（安装器的 HOME 守卫会在落盘前显式告警）。
 """
 
 from __future__ import annotations
@@ -123,6 +127,16 @@ def _isolated_unit_args(tmp_path: Path, port: int, unit: str = "flute-pytest-x")
     ]
 
 
+def _args_default_unit_dir(tmp_path: Path, port: int, unit: str) -> list[str]:
+    """`:func:`_isolated_unit_args`` **去掉 `--unit-dir`** —— 专门考察「默认落点」。"""
+    return [
+        "--dir", str(tmp_path / "app"),
+        "--data-dir", str(tmp_path / "data"),
+        "--unit-name", unit,
+        "--port", str(port),
+    ]
+
+
 def _make_stub_repo(root: Path, rc: int) -> Path:
     """本地 stub 仓：`scripts/install.sh` 只回显参数并按给定码退出。
 
@@ -150,6 +164,31 @@ def _have_user_systemd() -> bool:
         ["systemctl", "--user", "show-environment"],
         capture_output=True, check=False,
     ).returncode == 0
+
+
+def _login_home() -> Path:
+    """**登录 home**（按 passwd 取）—— 刻意不看 `$HOME`。
+
+    systemd 用户管理器只搜**登录 home** 下的单元目录。会话的 `$HOME` 可能被改写
+    （子进程被换了 HOME / 容器 / CI / `su` 不带 `-l`），此时按 `$HOME` 推导会把单元
+    落到 systemd 搜不到的地方 ⇒ `systemctl --user enable` 必然 rc=1。
+    passwd 取不到 ⇒ 兜底 `$HOME`（判不出就不猜）。
+    """
+    try:
+        import pwd
+
+        home = pwd.getpwuid(os.getuid()).pw_dir
+        if home:
+            return Path(home)
+    except (ImportError, KeyError, OSError):
+        pass
+    env_home = os.environ.get("HOME")
+    return Path(env_home) if env_home else Path(os.path.expanduser("~"))
+
+
+def _systemd_unit_dir() -> Path:
+    """systemd 用户管理器**会搜**的单元目录（按登录 home 推导，不看 `$HOME`）。"""
+    return _login_home() / ".config" / "systemd" / "user"
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -221,6 +260,43 @@ def test_dry_run_prints_plan_and_writes_nothing(tmp_path):
     assert not (tmp_path / "home" / ".shepherd-flute").exists()
     assert not (tmp_path / "units").exists()
     assert not (tmp_path / "app").exists()
+
+
+# ══════════════════════════════════════════════════════════════════════
+# HOME 守卫：`$HOME` 与登录 home 不一致 ⇒ 落盘前告警，且默认语义不变
+# ══════════════════════════════════════════════════════════════════════
+# 背景：systemd 用户管理器只搜**登录 home** 下的单元目录。会话 `$HOME` 被改写时，
+# 默认单元目录会落到 systemd 搜不到的地方 —— 只在最后 enable 阶段报一个看不懂的 rc=1。
+# 守则：安装器**不擅自**改用登录 home（默认语义不变），只显式告警 + 给修正命令。
+
+MISMATCH_MARKER = "$HOME 与登录 home 不一致"
+
+
+def test_home_mismatch_warns_and_keeps_default_unit_dir_under_home(tmp_path):
+    """`$HOME` 被改写且未显式 `--unit-dir` ⇒ 告警；默认落点**仍按 `$HOME`**。"""
+    port = _free_port()
+    unit = "flute-pytest-homemismatch"
+    proc = _run(tmp_path, "--dry-run", *_args_default_unit_dir(tmp_path, port, unit))
+    out = _out(proc)
+    assert proc.returncode == 0, out                # 告警不改变退出码语义
+    assert MISMATCH_MARKER in out, out
+    assert f"登录 home = {_login_home()}" in out, out
+    # 默认语义不变：落点仍按 `$HOME` 推导（不是偷偷换成登录 home）
+    expected = tmp_path / "home" / ".config" / "systemd" / "user" / f"{unit}.service"
+    assert str(expected) in out, out
+    assert "--unit-dir" in out, out                 # 给出可复制的修正命令
+    # 落盘前：dry-run 里一个字节都没写
+    assert not (tmp_path / "home" / ".config").exists()
+    assert not (tmp_path / "home" / ".shepherd-flute").exists()
+
+
+def test_explicit_unit_dir_suppresses_home_mismatch_warning(tmp_path):
+    """显式 `--unit-dir` ⇒ 尊重调用方的选择，不再唠叨（否则只是日志噪音）。"""
+    args = _isolated_unit_args(tmp_path, _free_port(), "flute-pytest-homeexplicit")
+    proc = _run(tmp_path, "--dry-run", *args)
+    out = _out(proc)
+    assert proc.returncode == 0, out
+    assert MISMATCH_MARKER not in out, out
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -321,9 +397,9 @@ def test_e2e_install_is_idempotent_and_uninstall_reverts(tmp_path):
         pytest.skip("需要 git")
 
     systemd = _have_user_systemd()
-    # 真起服务时单元必须落在 systemd 搜得到的目录（唯一单元名 + 收尾卸载 ⇒ 不污染）
-    unit_dir = (Path(os.environ["HOME"]) / ".config" / "systemd" / "user") if systemd \
-        else (tmp_path / "units")
+    # 真起服务时单元必须落在 systemd 搜得到的目录（唯一单元名 + 收尾卸载 ⇒ 不污染）。
+    # **按登录 home 推导，不用 `$HOME`** —— 会话的 `$HOME` 可能被改写（见 `_login_home`）。
+    unit_dir = _systemd_unit_dir() if systemd else (tmp_path / "units")
     unit = f"flute-e2e-test-{os.getpid()}"
     http_port, ws_port = _free_port_pair()
     app = tmp_path / "app"
@@ -383,3 +459,61 @@ def test_e2e_install_is_idempotent_and_uninstall_reverts(tmp_path):
             capture_output=True, text=True, check=False,
         ).stdout.strip()
         assert state != "active", f"卸载后服务仍在跑: {state}"
+
+
+@e2e_only
+def test_e2e_service_really_starts_when_session_home_is_rewritten(tmp_path, monkeypatch):
+    """会话 `$HOME` 被改写（≠ 登录 home）时，也要**真起服务**（真启分支）。
+
+    回归的是「单元目录按 `$HOME` 推导」这类环境适配缺陷：改写后的 `$HOME` 推出的目录
+    systemd 搜不到 ⇒ enable rc=1。判据落在**真起服务**上；无用户级 systemd ⇒ 明确跳过。
+    """
+    if shutil.which("git") is None:
+        pytest.skip("需要 git")
+    if not _have_user_systemd():
+        pytest.skip("无用户级 systemd ⇒ 「真起服务」分支不可判读，明确跳过")
+
+    login_home = _login_home()
+    rewritten = tmp_path / "rewritten-home"
+    rewritten.mkdir()
+    monkeypatch.setenv("HOME", str(rewritten))          # 造出「会话 HOME 被改写」的现场
+    assert Path(os.environ["HOME"]) != login_home, "本用例前提：会话 $HOME 与登录 home 不同"
+
+    unit_dir = _systemd_unit_dir()                      # 必须按登录 home 推导
+    unit = f"flute-e2e-home-{os.getpid()}"
+    http_port, ws_port = _free_port_pair()
+    app = tmp_path / "app"
+    data = tmp_path / "data"
+    args = [
+        "--dir", str(app), "--data-dir", str(data),
+        "--unit-dir", str(unit_dir), "--unit-name", unit,
+        "--port", str(http_port), "--ws-port", str(ws_port), "--yes",
+    ]
+    unit_file = unit_dir / f"{unit}.service"
+
+    try:
+        proc = _run(tmp_path, *args, timeout=1800)
+        assert proc.returncode == 0, _out(proc)
+        assert unit_file.is_file(), "单元没落在 systemd 搜得到的登录 home 单元目录里"
+        state = subprocess.run(
+            ["systemctl", "--user", "is-active", f"{unit}.service"],
+            capture_output=True, text=True, check=False,
+        ).stdout.strip()
+        assert state == "active", f"服务没真起来: {state}"
+    finally:
+        subprocess.run(
+            ["systemctl", "--user", "disable", "--now", f"{unit}.service"],
+            capture_output=True, check=False,
+        )
+        unit_file.unlink(missing_ok=True)
+
+    # 收尾：卸载回退（唯一单元名 ⇒ 不碰生产单元）
+    unin = _run(
+        tmp_path, "--uninstall", "--yes",
+        "--dir", str(app), "--data-dir", str(data),
+        "--unit-dir", str(unit_dir), "--unit-name", unit,
+        timeout=300,
+    )
+    out = _out(unin)
+    assert unin.returncode == 0, out
+    assert not unit_file.exists(), "卸载后单元文件还在"
