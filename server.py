@@ -1408,7 +1408,7 @@ class FluteHandler(BaseHTTPRequestHandler):
             agents = [dict(r) for r in conn.execute(
                 "SELECT agent_id, display_name FROM flute_agents ORDER BY agent_id"
             ).fetchall()]
-            # TASK-0001：堆积口径**唯一实现** —— 归属 ≡ 补投（`_ws_pending_owed_to`）。
+            # 堆积口径**唯一实现**（docs/delivery-reliability.md §七）：归属 ≡ 补投（`_ws_pending_owed_to`）。
             # 逐 agent 行与全局面共用本快照，杜绝两处口径漂移。
             backlog = _ws_backlog_snapshot(conn)
             alerts = list_connection_alerts(limit=limit, conn=conn)
@@ -2601,7 +2601,7 @@ def _ws_age_seconds(created_at) -> float | None:
     return None
 
 
-# ── TASK-0001：待投归属的**唯一口径**（归属 ≡ 补投） ──────────────────────
+# ── 待投归属的**唯一口径**（归属 ≡ 补投；docs/delivery-reliability.md §7.1） ──────
 def _ws_pending_owed_to(channel_id: str, sender: str) -> list:
     """一条待投 DM **到底欠谁** —— 只欠**对端**（收件方），**不多算发送方**。
 
@@ -2625,7 +2625,7 @@ def _ws_pending_owed_to(channel_id: str, sender: str) -> list:
 
 
 def _ws_inbound_cursor(agent_id: str) -> dict:
-    """重连握手里的**未确认游标**（TASK-0001；加法、**不进协议指纹**）。
+    """重连握手里的**未确认游标**（加法、**不进协议指纹**；docs/delivery-reliability.md §7.4）。
 
     游标 = 本 agent 入站的「已结清水位 ＋ 未确认清单」：
       * ``confirmed_max_id`` —— 已结清（delivered / replayed / expired）的**本条
@@ -2754,7 +2754,7 @@ def _ws_backlog_alert_once(conn=None) -> list:
 
 
 def _ws_expire_stale_pending(conn=None) -> list:
-    """时效驱动的归档（TASK-0001）：把**过龄的待投**清出 backlog，使 `oldest` 有界。
+    """时效驱动的归档（docs/delivery-reliability.md §7.2）：把**过龄的待投**清出 backlog，使 `oldest` 有界。
 
     与 F5 同一判据（``_WS_REPLAY_TTL_HOURS``），但**改由巡检触发**，不再只由
     「收件人重连」触发。理由：F5 原来只在 ``_ws_replay_pending()`` 里跑，于是
@@ -2796,7 +2796,7 @@ def _ws_expire_stale_pending(conn=None) -> list:
 def _ws_backlog_sweeper(stop: "threading.Event") -> None:
     """F6 后台巡检线程体：周期扫描待投堆积（出错绝不弄死线程）。
 
-    TASK-0001 起同一线程先跑**时效归档**（`oldest` 有界），再跑堆积告警。
+    同一线程先跑**时效归档**（`oldest` 有界；docs/delivery-reliability.md §7.2），再跑堆积告警。
     """
     while not stop.wait(max(0.1, _WS_BACKLOG_SWEEP_INTERVAL)):
         try:
@@ -2954,8 +2954,9 @@ async def _ws_handler(websocket, path=None):
             "contract_fingerprint": SPEC.fingerprint,
             "hello": SPEC.hello_payload(),
             "connection_health": CONNECTION_HEALTH_CAPABILITY,
-            # TASK-0001：把本 agent 的**未确认游标**随握手一起交给客户端
-            # （加法、不进协议指纹；老客户端只读它认识的键 ⇒ 行为不变）。
+            # 把本 agent 的**未确认游标**随握手一起交给客户端
+            # （加法、不进协议指纹；docs/delivery-reliability.md §7.4；
+            #   老客户端只读它认识的键 ⇒ 行为不变）。
             "inbound_cursor": _ws_inbound_cursor(agent_id),
         },
     }, ensure_ascii=False))
@@ -3164,7 +3165,7 @@ async def _ws_replay_pending(agent_id: str, websocket):
             WHERE m.delivery_status = 'pending'
             ORDER BY m.id ASC
         """).fetchall()
-        # TASK-0001：补投口径与**归属口径**同源（`_ws_pending_owed_to`）——
+        # 补投口径与**归属口径**同源（`_ws_pending_owed_to`；docs/delivery-reliability.md §7.1）——
         # 只补投「真欠本 agent」的条目。旧谓词的 `channel_id LIKE '%aid%'`
         # 会把 `svc:a` 误命中 `svc:a2`（子串陷阱）；
         # 改用 DM 两端精确解算。语义不变：仍只投给**对端**（`sender != aid`），
@@ -3297,7 +3298,8 @@ def _start_ws_server(host: str, port: int):
 
     t = threading.Thread(target=_thread_target, daemon=True, name="flute-ws")
     t.start()
-    # v4.7 F6：待投堆积巡检 + TASK-0001 时效归档（独立守护线程；纯 DB 扫描，不依赖 WS 连接）
+    # v4.7 F6：待投堆积巡检 + 时效归档（见 docs/delivery-reliability.md §7.2；
+    # 独立守护线程；纯 DB 扫描，不依赖 WS 连接）
     if (_WS_BACKLOG_MAX_AGE > 0 or _WS_BACKLOG_MAX_COUNT > 0
             or _WS_REPLAY_TTL_HOURS > 0):
         threading.Thread(target=_ws_backlog_sweeper, args=(_ws_backlog_stop,),
