@@ -2509,16 +2509,22 @@ def _ws_log(line: str) -> None:
 def _ws_out(line: str) -> None:
     """进程信息日志出口（stdout）：**正文与换行用一次 write 写出** ＋ flush。
 
-    为什么不能用 `print()`（v4.9 增补 · 见 docs/delivery-reliability.md §六）：
-      当 stdout 无缓冲时（`PYTHONUNBUFFERED=1` —— CI 与多数进程监管器的默认设置），
-      CPython 的 `print()` 会把正文与结尾换行拆成**两笔 `write()`**；而本服务
-      stdout 与 stderr 共用同一个打开文件描述（`stderr=STDOUT`），并发的 stderr
-      日志行（`_ws_log`）便能插进这两笔之间 ⇒ journal / server.log 里两行被拼成一行
-      （实测：无缓冲下一个 1.4 万行日志里数十处撕裂）。`reconfigure(line_buffering=True)`
-      救不了 —— 无缓冲的裸流上它不生效。
+    判据（v4.9 增补 · 见 docs/delivery-reliability.md §六）：
+      **不得依赖 `print()` 的行原子性 —— 一行 = 一笔 `write()`，无论 stdout 是否无缓冲。**
+      `print()` 分两笔写（先正文、后结尾换行），两笔之间存在缝隙；而本服务 stdout
+      与 stderr 共用同一个打开文件描述（fixture / systemd 均为 `stderr=STDOUT`），
+      并发的 stderr 日志行（`_ws_log`）插进缝隙 ⇒ journal / server.log 里两行被拼成一行。
+      **两种触发方式都要认**:
+        * **无缓冲 stdout**（`PYTHONUNBUFFERED=1` 或 `-u` —— CI 与多数进程监管器的
+          默认设置）—— 每行**必然**拆成两笔（实测：一个 1.4 万行日志里数十处撕裂）；
+        * **块缓冲 stdout 且未开行缓冲** —— 整行先积在缓冲区里，缓冲满时才批量刷出，
+          **刷点落在行中间**时同一行同样被拆（概率更低：撞上刷点才拆）。
+      故不能拿 `reconfigure(line_buffering=True)`（本进程 main() 里有一处）替代本条：
+      它只把**块缓冲**那一路转成「一行一笔」，对无缓冲的裸流**不生效**（实测无缓冲下
+      仍是每行两笔），且只在 main() 之后生效 —— 判据必须由出口函数自己保证。
       单次 `write()` 对普通文件在同一个打开文件描述上是**原子**的（内核持文件位置锁），
-      故本函数保证「一行 = 一笔 write」，与 `_ws_log` 同一纪律。所有 stdout 日志
-      一律走本函数，不再直接 `print()`。
+      故本函数保证「一行 = 一笔 write」，与 `_ws_log` 同一纪律。server.py 内的 stdout
+      日志一律走本函数，不再直接 `print()`。
     """
     import sys as _sys
     _sys.stdout.write(line.rstrip("\n") + "\n")
