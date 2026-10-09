@@ -7,6 +7,11 @@ Usage:
 
 v3.1: A2A v4.3 — 消息类型 `deliver`（交付结果）取代 `done`；`done` 保留为
       deprecated 兼容别名，两者在状态机中视为同一类型（不因改名改变语义）。
+v4.11: 投递去重收口（P1）—— 泵（pump_messages）在**每次投递前**复核该条的 DB 状态，
+      判据与重连剪枝 `_ws_prune_agent_queue` **同源**（「DB 里已不是 pending ⇒ 已被
+      别的路径处理过，队列里这份是残留」）。关闭「补投已把该条置 `replayed`、而
+      delayed-worker 的实时候选副本在剪枝**之后**才入队，被泵再发一次」的重复投递
+      窗口（同一 msg_id 在 WS 上收两帧）。投递正文与补投主体逐字未改。
 v4.10: 待投归属口径修正（「无痕清账」）—— 堆积归属与补投**同一口径**：一条待投 DM
       只欠**对端**（收件方），不再把发送方也算成欠方（旧子串命中 ⇒ 发送方重连永远
       清不掉、`oldest` 随时间等比增长）。补投选取改用 DM 两端精确解算（顺带修掉
@@ -2583,6 +2588,29 @@ def _ws_msg_id(msg_json: str):
         return None
 
 
+def _ws_msg_status(msg_json: str):
+    """取待投 JSON 里那条消息**此刻**的 DB 投递状态（取不到 ⇒ None，绝不抛）。
+
+    `_ws_prune_agent_queue` 判据的**单条版**：泵在每次投递前用它复核「这条是否
+    仍欠收件方」。属于投递归属/去重的同一口径 —— 「DB 里已不是 pending ⇒ 已被
+    别的路径（补投 / 送达 / 归档）处理过，队列里这份是残留」。
+    """
+    mid = _ws_msg_id(msg_json)
+    if mid is None:
+        return None
+    try:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT delivery_status FROM flute_messages WHERE id = ?", (mid,)
+            ).fetchone()
+        finally:
+            conn.close()
+        return row["delivery_status"] if row else None
+    except Exception:  # pragma: no cover - 查询失败时保守按「未知」处理（不丢消息）
+        return None
+
+
 # ── v4.7 F5：补投的「时效判断」（加法，只在补投前加这一层） ──────────
 
 def _ws_age_seconds(created_at) -> float | None:
@@ -3027,6 +3055,19 @@ async def _ws_handler(websocket, path=None):
                         break
                 continue
             idle_ticks = 0
+            # v4.11 收口（P1 投递语义）：投递前**复核 DB 状态** —— 与重连剪枝
+            # `_ws_prune_agent_queue` 同一判据，但**每次投递都执行**（剪枝只在重连
+            # 时跑一次）。关闭这条重复投递窗口：一条 DM 落库 pending 后进常驻队列，
+            # 收件方重连时补投把它置 `replayed`；若 delayed-worker 的入队恰好落在
+            # 「重连剪枝之后」（生产上 = 单线程 delayed-worker 被调度延迟；测试里把
+            # 投递延迟窗口放大即可稳定复现），剪枝已跑完，泵会把这份残留再发一次
+            # ⇒ 同一 msg_id 在 WS 上收两帧（补投帧 + 实时候选副本）。
+            # 判据与剪枝逐字同源：「DB 里已不是 pending ⇒ 已被别的路径处理过」。
+            _status = _ws_msg_status(msg)
+            if _status is not None and _status != "pending":
+                _flute_debug(f"[flute][debug] pump_messages: skip already-handled "
+                             f"msg_id={_ws_msg_id(msg)} status={_status} for {agent_id}")
+                continue
             try:
                 await websocket.send(msg)
             except Exception as send_exc:

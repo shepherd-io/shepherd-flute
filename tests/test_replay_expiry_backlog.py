@@ -213,6 +213,18 @@ def backlog_count_only(start_server):
                         FLUTE_WS_BACKLOG_ALERT_COOLDOWN="1")
 
 
+@pytest.fixture(scope="module")
+def late_live_copy(start_server):
+    """F5 摘除 + **放大延迟投递窗口**：让 delayed-worker 的入队必然落在重连剪枝之后。
+
+    生产上同一时序来自一个**单线程** ``_delayed_worker`` 的调度延迟（2 vCPU
+    机器上跑满整个套件时被观察到）；把窗口放大只是把「偶发」变「必现」，
+    时序关系与生产同构 —— 用例才能稳定判定，而不是再赌一次概率。
+    """
+    return start_server(FLUTE_WS_REPLAY_TTL_HOURS="0",
+                        FLUTE_DELAY_SECONDS="0.6")
+
+
 # ══════════════════════════════════════════════════════════════════════
 #  验收 1 · 失效不投（默认实例：TTL = 1 小时）
 # ══════════════════════════════════════════════════════════════════════
@@ -323,6 +335,54 @@ def test_replay_ttl_zero_removes_the_layer(ttl_off):
         frames = c.collect(timeout=3)
         assert len(_frames_for(frames, msg_id)) == 1, \
             f"F5 已摘除，旧待投应照常补投：{frames}"
+    finally:
+        c.shutdown()
+
+
+def test_late_live_copy_is_not_delivered_twice(late_live_copy):
+    """离线 DM 在重连后**只投一次** —— 即使「实时候选副本」比重连剪枝更晚入队。
+
+    复刻公开前全量套件里的偶发 ``assert 2 == 1``：同一条消息（同一个 ``id``）在
+    WS 上收到两帧 ——
+
+      * 一帧走**补投**（``replayed: True``，``created_at`` 是拨回后的旧值）；
+      * 一帧是**实时候选副本**（带 ``dm`` / ``to`` / ``type``、``created_at`` 为原值）
+        —— 它由 ``_delayed_worker`` 入队到常驻队列，被泵发出。
+
+    机制：消息落库 pending 后进常驻队列；收件方重连时补投把它置 ``replayed``、
+    剪枝 ``_ws_prune_agent_queue`` 清掉队列残留 —— 但剪枝**只在重连时跑一次**。
+    只要 delayed-worker 的入队落在剪枝**之后**（生产 = 单线程被调度延迟），这份
+    残留就躲过剪枝、被泵再发一次。本用例把投递延迟窗口放大使该时序必现。
+
+    收口后：泵在每次投递前复核 DB 状态（判据与剪枝同源），残留副本一律不发。
+    """
+    inst = late_live_copy
+    sender, recv, display = "p1:dup-sender", "p1:dup-recv", "迟到副本对端"
+    inst.register(sender, "迟到副本发送方")
+    token = inst.register(recv, display)
+    assert token, "隔离实例未返回 token"
+
+    status, data = inst.client.send(sender, display, _content("迟到副本"), "chat")
+    assert status == 201, data
+    msg_id = data["message_id"]
+
+    conn = inst.db()
+    try:
+        assert _wait(lambda: _status(conn, msg_id) == "pending")
+        _backdate(conn, msg_id)      # 两小时前；F5 已摘除 ⇒ 照常补投
+    finally:
+        conn.close()
+
+    # 在延迟窗口内立即重连：补投先跑完，实时候选副本稍后才入队。
+    c = ws.WsLiveClient(inst.ws_url, token)
+    try:
+        c.connect()
+        assert c.next_frame(timeout=8) is not None
+        frames = c.collect(timeout=2.5)      # 覆盖整个投递延迟窗口，收得下「迟到」那份
+        hits = _frames_for(frames, msg_id)
+        assert len(hits) == 1, f"同一 msg_id 应恰好一帧（不得补投 + 实时双发）：{hits}"
+        assert hits[0].get("replayed") is True, f"该条应走补投帧：{hits}"
+        assert _frames_for(c.collect(timeout=2), msg_id) == [], "出现重复投递"
     finally:
         c.shutdown()
 
