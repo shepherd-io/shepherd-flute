@@ -5,6 +5,7 @@ import sqlite3
 import os
 import json
 import hashlib
+import sys
 
 # DB path: 独立服务，不依赖 HOME · Independent service, no HOME dependency
 # 优先级: FLUTE_DATA_DIR 环境变量 > ~/.shepherd-flute/data > 项目内 data/
@@ -14,6 +15,45 @@ if not os.path.exists(_default_dir):
     os.makedirs(_default_dir, exist_ok=True)
 DB_DIR = os.environ.get("FLUTE_DATA_DIR", _default_dir)
 DB_PATH = os.path.join(DB_DIR, "flute.db")
+
+# ── v4.11 写冲突纪律（并发写不再表现为「连接被拔」）─────────────────────
+# 本服务是 **多线程 HTTP**（server.py 的 ThreadingHTTPServer）：每个请求各开
+# 一条 sqlite 连接并发写。WAL 只保证「读不挡写、写不挡读」，**写写之间仍要串行**
+# （同一时刻只有一个写事务）。排队时长必须显式、可配、可观测：
+#   `FLUTE_DB_BUSY_TIMEOUT_MS`（默认 10000）＝ 单个写语句在拿到写锁前**允许排队**
+#   的最长时间。排队也拿不到 ⇒ `sqlite3.OperationalError: database is locked`，
+#   由 server.py 的写路径兜成 **503**（可判读、可重试），不再沿栈上抛。
+# 为什么是 10000，而不是「不设 PRAGMA」时的隐式 5s：写锁的获取**不公平**（所有
+# 等待者同时醒来重抢，没有队列），于是**尾延迟**远大于平均值 —— 实测（2 vCPU、
+# 60 线程 × 100 次 register+send、accept 队列已放宽）：
+#     窗口  5s ⇒ 两轮里各出现 1 / 2 次 `database is locked`（每轮各带连接被拔）
+#     窗口 10s ⇒ 两轮**零**冲突、零连接层异常
+# ⇒ 隐式 5s 在真实并发下会被尾延迟击穿。10s 覆盖实测尾部，并留一个旋钮可调
+#   （置 `FLUTE_DB_BUSY_TIMEOUT_MS=0` = 「不排队、立刻失败」的旧形态）。
+DB_BUSY_TIMEOUT_MS = int(os.environ.get("FLUTE_DB_BUSY_TIMEOUT_MS", "10000"))
+
+
+def _out(line: str) -> None:
+    """stdout 日志出口（与 server.py 的 `_ws_out()` 同一纪律）：**一行 = 一笔 write**。
+
+    本模块只在**启动期单线程**打一行（`init_db()`），不存在并发插入；统一出口
+    是为了让「日志行不撕裂」这条纪律**没有例外** —— 全仓 stdout 写路径口径一致。
+    """
+    sys.stdout.write(line.rstrip("\n") + "\n")
+    sys.stdout.flush()
+
+
+def _connect(path: str = DB_PATH, **kwargs) -> sqlite3.Connection:
+    """唯一连接口：WAL ＋ **显式** busy_timeout。
+
+    所有连接都必须从这里出（`get_connection()` / `ensure_schema()` /
+    `seed_channels()`）—— 写冲突的排队时长只在一处声明。
+    """
+    conn = sqlite3.connect(path, timeout=max(0.0, DB_BUSY_TIMEOUT_MS / 1000.0), **kwargs)
+    # PRAGMA 不接受参数绑定；本值来自 int()，不构成注入面。
+    conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
+    conn.execute("PRAGMA journal_mode=WAL")
+    return conn
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS flute_agents (
@@ -194,6 +234,7 @@ CREATE INDEX IF NOT EXISTS idx_idempotency_sender
 --        | queue_full（常驻队列已满，消息保留待投）
 --        | connection_reaped（服务端判定连接已死并回收）
 --        | pending_backlog（v4.7 F6：待投堆积 —— 滞留 > 30min 或 条数 > 5）
+--        | write_conflict（v4.11：写锁排队超时，本次写**未落库**，已回 503）
 -- 纪律：不存正文，只存 msg_id 与短摘要。
 CREATE TABLE IF NOT EXISTS flute_connection_alerts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -220,8 +261,7 @@ DEFAULT_CHANNELS = [
 def ensure_schema():
     """Initialize database schema if not exists + migrate existing tables."""
     os.makedirs(DB_DIR, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn = _connect()
     conn.executescript(SCHEMA)
     # Migration: add feedback_count / last_type columns to existing tables
     # (CREATE TABLE IF NOT EXISTS won't alter an existing table).
@@ -255,8 +295,7 @@ def _migrate_messages(conn):
 
 def seed_channels():
     """Create default channels if they don't exist."""
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn = _connect()
     for ch in DEFAULT_CHANNELS:
         existing = conn.execute(
             "SELECT id FROM flute_channels WHERE id = ?", (ch["id"],)
@@ -274,13 +313,12 @@ def init_db():
     """Full initialization: schema + seed data."""
     ensure_schema()
     seed_channels()
-    print(f"[flute] Database initialized: {DB_PATH}")
+    _out(f"[flute] Database initialized: {DB_PATH}")
 
 
 def get_connection():
-    """Get a WAL-mode connection."""
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
+    """Get a WAL-mode connection（＋ 显式 busy_timeout，见 `_connect()`）。"""
+    conn = _connect()
     conn.row_factory = sqlite3.Row
     return conn
 

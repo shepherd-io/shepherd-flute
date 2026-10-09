@@ -7,6 +7,17 @@ Usage:
 
 v3.1: A2A v4.3 — 消息类型 `deliver`（交付结果）取代 `done`；`done` 保留为
       deprecated 兼容别名，两者在状态机中视为同一类型（不因改名改变语义）。
+v4.12: 并发写可靠性 —— 写冲突不再表现为「连接被拔」。原先 `INSERT INTO
+       flute_messages` 抛 `sqlite3.OperationalError: database is locked` 时**沿栈
+       上抛**，`socketserver` 直接关连接 ⇒ 发送方拿到 `ConnectionResetError`，
+       **拿不到落库结果**（无从判断消息有没有落库）。三处收口：① 所有连接走
+       `db._connect()`（WAL ＋ 显式 `busy_timeout`，`FLUTE_DB_BUSY_TIMEOUT_MS`）
+       ⇒ 写者**排队**而不是立刻失败；② 请求边界把 `OperationalError` 兜成
+       **503 ＋ `code=db_busy` ＋ `retryable`**（＋ ERROR 日志／尽力而为的审计），
+       落库段**有界**重试，「503 ⇔ 本次未落库」；③ 注册路径不再把写冲突伪报成
+       `409 already exists`（伪 409 会让调用方跳过注册 ⇒ 后续全是 404 的半死态）。
+       另修：连接风暴下 accept 队列溢出（`request_queue_size` 默认 5 ⇒ 128）。
+       约定与实测见 docs/delivery-reliability.md §八。
 v4.11: 投递去重收口（P1）—— 泵（pump_messages）在**每次投递前**复核该条的 DB 状态，
       判据与重连剪枝 `_ws_prune_agent_queue` **同源**（「DB 里已不是 pending ⇒ 已被
       别的路径处理过，队列里这份是残留」）。关闭「补投已把该条置 `replayed`、而
@@ -46,6 +57,7 @@ import os
 import queue
 import re
 import secrets
+import sqlite3
 import threading
 import time
 import asyncio
@@ -64,9 +76,18 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     """HTTPServer with per-request threading (needed for concurrent SSE)."""
     daemon_threads = True
 
+    #: v4.11 连接风暴：**accept 队列长度**（`socketserver.TCPServer` 默认 5）。
+    #: 多客户端**同时**建连时会溢出：内核丢掉握手的最后一步，客户端以为连接已建立
+    #: 并把请求发进一个**服务端并不存在**的套接字 ⇒ 收到 RST。实测（40 线程同时
+    #: 开跑、register-only、2 vCPU）：每轮 7–9 次 `ECONNRESET`，且**服务端从未
+    #: 看到该请求**（无访问日志、无异常、库里无行）；把启动错开 0.05s 或降到 8 线程
+    #: 即**零**失败 ⇒ 归因 = 队列长度，不是应用层。128 = 「已建立但尚未被 accept
+    #: 的连接」排队上限，**不是并发上限**（并发由线程数决定）。
+    request_queue_size = 128
+
 from urllib.parse import urlparse, parse_qs
 from db import (
-    get_connection, init_db, DB_PATH,
+    get_connection, init_db, DB_PATH, DB_BUSY_TIMEOUT_MS,
     get_adapter_state, list_adapter_states, begin_adapter_connection,
     record_adapter_negotiation, record_undeliverable,
     record_ownership_rejection, list_ownership_audit,
@@ -959,6 +980,15 @@ def undeliverable_payload(msg_type: str, recipient_label: str, agent_id: str, st
     }
 
 
+#: v4.12 写语句的**应用层**重试上界。SQLite 自身已按 `busy_timeout` 排队（见
+#: `db._connect()`）；本层只兜「排队窗口内反复撞锁」的极端情形。判据两条：
+#:   · **有界** —— 固定次数，绝不放宽成循环重试；
+#:   · **可观测** —— 每次重试打一行 `[flute][WARN]`，用尽则回 503（不静默）。
+#: 注意：这是**产品侧**的重试。**不允许**用「测试驱动的重试」把写冲突遮掉 ——
+#: 那样只会让并发写冲突在 CI 上隐形（见 tests/test_write_conflict_reliability.py）。
+_DB_WRITE_RETRY_ATTEMPTS = 2
+
+
 class FluteHandler(BaseHTTPRequestHandler):
     """HTTP request handler for Flute Post API."""
 
@@ -995,6 +1025,74 @@ class FluteHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
         return path_parts, qs
 
+    # ── v4.12 请求边界：未预期异常不再表现为「连接被拔」─────────────
+    def _guard(self, handler, *args):
+        """请求边界（do_POST / do_GET / do_DELETE 共用）。
+
+        判据：**调用方拿到的永远是「一个响应」**，而不是被拔掉的连接 ——
+        `socketserver` 一旦看到异常逃出 `do_*`，就直接关连接，调用方只看到
+        `ConnectionResetError`，**无从判断这次写到底落库没有**。
+          · 写冲突（sqlite `OperationalError`）⇒ **503**（可判读、可重试）＋ 留痕
+          · 其它未预期异常 ⇒ **500**（JSON）＋ 一行 ERROR（含栈）—— 至少能判读
+        """
+        try:
+            return handler(*args)
+        except sqlite3.OperationalError as exc:
+            return self._db_write_conflict(exc, op=getattr(handler, "__name__", "?"))
+        except Exception as exc:  # noqa: BLE001 - 边界兜底：这里就是要接住一切
+            return self._unexpected_failure(exc, op=getattr(handler, "__name__", "?"))
+
+    def _db_write_conflict(self, exc, *, op: str, agent_id: str = "") -> None:
+        """写锁排队超时 ⇒ **503 ＋ `code=db_busy` ＋ `retryable`** ＋ 留痕。
+
+        🔴 **判据：503 ⇔ 本次写未落库。** 调用方据此才敢（有界地）重试而不担心
+        重复落库 —— 这是「发送方拿得到落库结果」这条承诺的可判读形态。
+        留痕分两级：
+          · **必然**：一行 `[flute][ERROR] db write conflict: …`（日志出口不依赖 DB）
+          · **尽力而为**：一条 `flute_connection_alerts(event='write_conflict')` ——
+            它本身也是一次写，冲突仍在持续时就写不进去（那时日志是唯一留痕）。
+        审计写在**响应之后**：不让「记账」拖住「结果」的交付。
+        """
+        detail = f"{type(exc).__name__}: {exc}"
+        _ws_log(f"[flute][ERROR] db write conflict: op={op} "
+                f"busy_timeout={DB_BUSY_TIMEOUT_MS}ms {detail}")
+        try:
+            self._send_json({
+                "error": "database busy",
+                "code": "db_busy",
+                "retryable": True,
+                "operation": op,
+                "detail": detail,
+            }, 503)
+        except Exception:  # pragma: no cover - 客户端已断开时不再二次抛
+            return
+        try:
+            record_connection_alert(event="write_conflict", agent_id=agent_id,
+                                    detail=f"{op} | {detail}"[:500], level="ERROR")
+        except Exception:  # pragma: no cover - 告警落库失败不得影响已交付的响应
+            pass
+
+    def _unexpected_failure(self, exc, *, op: str) -> None:
+        """未预期异常 ⇒ **500（JSON）＋ 一行 ERROR（含栈）**。
+
+        与「连接被拔」的差别是**可判读**：调用方拿到状态码与一句原因，栈进日志。
+        这不是放宽判据 —— 这些异常原来同样是失败，只是失败得**没有形状**。
+        """
+        import traceback
+        for line in (f"[flute][ERROR] unhandled error in {op}: "
+                     f"{type(exc).__name__}: {exc}",
+                     *traceback.format_exc().splitlines()):
+            _ws_log(line)
+        try:
+            self._send_json({
+                "error": "internal error",
+                "code": "internal_error",
+                "operation": op,
+                "detail": f"{type(exc).__name__}: {exc}",
+            }, 500)
+        except Exception:  # pragma: no cover - 客户端已断开时不再二次抛
+            pass
+
     # ── CORS preflight ──
     def do_OPTIONS(self):
         self.send_response(204)
@@ -1005,6 +1103,9 @@ class FluteHandler(BaseHTTPRequestHandler):
 
     # ── GET dispatcher ──
     def do_GET(self):
+        return self._guard(self._do_get)
+
+    def _do_get(self):
         path_parts, qs = self._parse_path()
 
         # Root: serve index.html
@@ -1127,6 +1228,9 @@ class FluteHandler(BaseHTTPRequestHandler):
 
     # ── POST dispatcher ──
     def do_POST(self):
+        return self._guard(self._do_post)
+
+    def _do_post(self):
         path_parts, qs = self._parse_path()
 
         if len(path_parts) >= 2 and path_parts[0] == "api" and path_parts[1] == "v1":
@@ -1169,6 +1273,9 @@ class FluteHandler(BaseHTTPRequestHandler):
         self._send_error(404, "Unknown endpoint")
 
     def do_DELETE(self):
+        return self._guard(self._do_delete)
+
+    def _do_delete(self):
         path_parts, qs = self._parse_path()
 
         if len(path_parts) >= 4 and path_parts[0] == "api" and path_parts[1] == "v1":
@@ -1502,10 +1609,16 @@ class FluteHandler(BaseHTTPRequestHandler):
                 (agent_id, display_name, framework, flute_token)
             )
             conn.commit()
-        except Exception as e:
+        except sqlite3.IntegrityError:
+            # 唯一约束命中 = **真的**重名（agent_id / display_name / token 撞了）
+            return self._send_error(409, f"Agent already exists: {agent_id}")
+        except sqlite3.OperationalError as exc:
+            # v4.12 🔴 写锁排队超时**不是**「已存在」：伪 409 会让调用方以为注册成功
+            # （跳过后续注册），随后发给它的每条消息都是 404「对方不存在」
+            # ⇒ 静默半死。写冲突一律回 503（可判读、可重试）。
+            return self._db_write_conflict(exc, op="agents:register")
+        finally:
             conn.close()
-            return self._send_error(409, f"Agent already exists or error: {e}")
-        conn.close()
 
         _ws_out(f"[flute] Agent registered: {agent_id} ({display_name})")
 
@@ -1913,38 +2026,67 @@ class FluteHandler(BaseHTTPRequestHandler):
                 allowed_types=(term_receipt or {}).get("allowed_types", []),
                 receipt=term_receipt,
             ), 409)
-        cursor = conn.execute(
-            "INSERT INTO flute_messages (channel_id, sender, content, msg_type, story_id, delivery_status, to_name, conversation_id, origin) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
-            (msg_channel, sender, content, msg_type, story_id, to_name, conversation_id, origin)
-        )
-        msg_id = cursor.lastrowid
-        row = conn.execute("SELECT * FROM flute_messages WHERE id = ?", (msg_id,)).fetchone()
+        # ── v4.12 落库段：**有界**重试 ＋ 写冲突兜成 503 ────────────────
+        # 判据：`break` 出来 ⇒ 消息**已落库**（下面全建立在这点上）；用尽次数仍是
+        # 写冲突 ⇒ 503 且**未落库**（「503 ⇔ 未落库」是调用方可重试的唯一依据）。
+        # 每轮先 `rollback()`：一次尝试里的 INSERT 不留半条 ⇒ 重试不制造重复行。
+        row = None
+        msg_id = None
+        for _attempt in range(1, _DB_WRITE_RETRY_ATTEMPTS + 1):
+            try:
+                cursor = conn.execute(
+                    "INSERT INTO flute_messages (channel_id, sender, content, msg_type, story_id, delivery_status, to_name, conversation_id, origin) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+                    (msg_channel, sender, content, msg_type, story_id, to_name, conversation_id, origin)
+                )
+                msg_id = cursor.lastrowid
+                row = conn.execute("SELECT * FROM flute_messages WHERE id = ?", (msg_id,)).fetchone()
 
-        # v4.5 幂等账本：首投就记（重复投递查到的就是这一条）
-        if idem_key:
-            record_idempotency(
-                idem_key=idem_key, sender=sender, msg_id=msg_id_raw,
-                message_id=int(msg_id or 0), conversation_id=conversation_id,
-                msg_type=msg_type, conn=conn,
-            )
+                # v4.5 幂等账本：首投就记（重复投递查到的就是这一条）
+                if idem_key:
+                    record_idempotency(
+                        idem_key=idem_key, sender=sender, msg_id=msg_id_raw,
+                        message_id=int(msg_id or 0), conversation_id=conversation_id,
+                        msg_type=msg_type, conn=conn,
+                    )
 
-        # v4.5 终态落痕：本条消息让会话到达终态 ⇒ 记下关闭类型与时刻
-        # （`FLUTE_TERMINAL_GATE=off` 时不落痕 ⇒ 库与拦截面一起回到既有形状）
-        if term_mode != "off" and SPEC.is_terminal_type(msg_type):
-            mark_conversation_closed(conversation_id, msg_type, conn=conn)
+                # v4.5 终态落痕：本条消息让会话到达终态 ⇒ 记下关闭类型与时刻
+                # （`FLUTE_TERMINAL_GATE=off` 时不落痕 ⇒ 库与拦截面一起回到既有形状）
+                if term_mode != "off" and SPEC.is_terminal_type(msg_type):
+                    mark_conversation_closed(conversation_id, msg_type, conn=conn)
 
-        conn.commit()
+                conn.commit()
+                break
+            except sqlite3.OperationalError as exc:
+                conn.rollback()
+                if _attempt < _DB_WRITE_RETRY_ATTEMPTS:
+                    _ws_log(f"[flute][WARN] db write conflict: op=messages/to:insert "
+                            f"attempt={_attempt}/{_DB_WRITE_RETRY_ATTEMPTS} — 整体重试：{exc}")
+                    continue
+                conn.close()
+                return self._db_write_conflict(
+                    exc, op="messages/to:insert", agent_id=target_agent_id)
 
+        # 落库**之后**：副账（宽容投递记账 / 会话回执）失败只降级、不改口。
+        # 判据：消息已 commit ⇒ 结果就是 201；此刻回 503 会诱使调用方重试出重复消息。
         # v4.4 宽容但记账：类型不在接收方声明内（且非 strict）→ 照投，但记一笔，
         # 供该客户端的会话注入报告「有 N 条未处理消息（类型 X，原因：适配器旧）」。
         for _acct_id in precheck["account"]:
-            record_undeliverable(_acct_id, msg_type, conn=conn)
+            try:
+                record_undeliverable(_acct_id, msg_type, conn=conn)
+            except sqlite3.OperationalError as exc:
+                _ws_log(f"[flute][WARN] db write conflict (消息已落库 id={msg_id}，"
+                        f"仅记账失败 account={_acct_id})：{exc}")
         # v4.5 会话回执（加法）：`FLUTE_TERMINAL_GATE=off` 时为 None ⇒ 响应回到既有形状
-        receipt = (conversation_receipt(conversation_state(conn, conversation_id),
-                                        msg_type=msg_type,
-                                        conversation_id=conversation_id,
-                                        msg_id=msg_id_raw)
-                   if term_mode != "off" else None)
+        receipt = None
+        if term_mode != "off":
+            try:
+                receipt = conversation_receipt(conversation_state(conn, conversation_id),
+                                               msg_type=msg_type,
+                                               conversation_id=conversation_id,
+                                               msg_id=msg_id_raw)
+            except sqlite3.OperationalError as exc:
+                _ws_log(f"[flute][WARN] db read conflict (消息已落库 id={msg_id}，"
+                        f"回执降级为省略)：{exc}")
         conn.close()
 
         msg_dict = dict(row)

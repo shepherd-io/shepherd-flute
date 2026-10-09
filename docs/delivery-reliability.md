@@ -253,3 +253,62 @@
 - **真滞留清账（必须留痕）** —— 时效归档是**真实的状态推进**：`pending → expired`
   ＋ 一条 `retention sweep` 日志。按 §三 · F8「欠账没清掉不能是隐形的」，这条痕
   **不许省**：账要能对，日志只做去重不做删除。
+
+---
+
+## 八、并发写与写冲突 · Concurrent Writes（v4.11）
+
+> 本节回答一个问题：**并发写时，发送方拿不拿得到「落库结果」？**
+
+### 8.0 故障现场（实测）
+
+- 并发投递（20–60 线程 register+send）时，`_send_message_to()` 的
+  `INSERT INTO flute_messages` 抛 `sqlite3.OperationalError: database is locked`，
+  **沿栈上抛且无人捕获** ⇒ `socketserver` 直接关连接 ⇒ 发送方收到
+  `ConnectionResetError` / `RemoteDisconnected`：
+  **拿不到落库结果，无从判断这条消息到底有没有落库**。
+- 附带的**静默半死**：`_register_agent()` 把**任何**写异常都报成
+  `409 Agent already exists or error: …` ⇒ 调用方按「已存在」处理（跳过注册），
+  但库里根本没有这个 agent ⇒ 之后发给它的**每一条消息都是 404**。
+  实测同一轮：4 次伪 409 对应 4 次 404。
+
+### 8.1 三条纪律
+
+1. **排队，而不是立刻失败** —— 所有连接走 `db._connect()`：WAL ＋ 显式
+   `PRAGMA busy_timeout`（`FLUTE_DB_BUSY_TIMEOUT_MS`，默认 **10000** ms）。
+   为什么不是「不设 PRAGMA」时的隐式 5s：写锁的获取**不公平**（等待者同时醒来重抢，
+   没有队列）⇒ **尾延迟**远大于平均值。实测（2 vCPU、60 线程 × 100 次
+   register+send）：窗口 5s ⇒ 两轮里 1 / 2 次 `database is locked`；窗口 10s ⇒
+   两轮**零**冲突。
+2. **写冲突必须有形状** —— `OperationalError` 绝不裸抛。请求边界（`FluteHandler._guard()`）
+   把它兜成 **503 ＋ `code=db_busy` ＋ `retryable=true`**，并留痕（必然：一行
+   `[flute][ERROR] db write conflict: …`；尽力而为：一条
+   `flute_connection_alerts(event='write_conflict')`）。
+   🔴 **判据：503 ⇔ 本次写未落库。**
+3. **重试要有界、要可观测** —— 落库段最多整体重试 `_DB_WRITE_RETRY_ATTEMPTS` 次
+   （每轮先 `rollback` ⇒ 不会留下半条记录），每轮打一行 WARN，用尽仍是 503。
+   **不允许**用「测试驱动的重试」把写冲突静默遮掉。
+   **落库之后**的副账（宽容投递记账 / 会话回执）失败只降级、不改口 ——
+   已经 commit 的消息不能让响应改说 503（那会诱发重复投递）。
+
+### 8.2 连接风暴（另一种「连接被拔」）
+
+同时建连数 > accept 队列长度时，内核丢掉握手的最后一步：客户端以为连接已建立、
+把请求发进一个**服务端并不存在**的套接字 ⇒ RST。实测（40 线程同时开跑、2 vCPU）：
+每轮 7–9 次 `ECONNRESET`，且**服务端从未看到该请求**（无访问日志、无异常、库里无行）；
+把启动错开 0.05s 或降到 8 线程即**零**失败 ⇒ 归因 = 队列长度。
+`ThreadingHTTPServer.request_queue_size = 128`（默认 5）修掉这一支。
+它与 §8.1 的写冲突**是两回事**，但对外表现为同一种症状，故一并记在这里。
+
+### 8.3 回归用例（判据不复依赖概率）
+
+`tests/test_write_conflict_reliability.py`：
+
+- **连接风暴**：20 线程 × 40 次并发 register+send ⇒ 连接层异常 0、非 201 响应 0、
+  服务端日志零 traceback；
+- **写冲突有形状**：外部写者占锁 ⇒ 503 ＋ `code=db_busy` ＋ `retryable`，
+  「503 ⇔ 未落库」，锁释放后重发 ⇒ 201 且**只落一行**；
+- **写冲突不伪报成功**：注册占锁 ⇒ 503（不是伪 409），锁释放后真的注册成功，
+  二次注册（库可写）仍是 409。
+
+`tests/test_log_convention.py` 里 `torn` / `errors` 两条判据**强度不变**。
