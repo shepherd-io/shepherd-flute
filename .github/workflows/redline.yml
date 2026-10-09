@@ -1,0 +1,74 @@
+name: Redline Check
+
+# 最小 CI · 第二道: 红线门禁（本地同一命令: bash scripts/prepush-redline-check.sh --all
+#                              与 bash scripts/public-surface-scan.sh）
+#
+# 两道判别（缺一不可）:
+#   ① 词表分层门禁 —— scripts/prepush-redline-check.sh --all
+#      · 除「零命中」外必须校验输出里的「扫描行数 > 0」: `扫描行数: 0` 时脚本自身
+#        已以退出码 2 拒绝（「无待扫内容」= 未检查，不是通过）；这里再独立断言一次，
+#        防止脚本退化/被替换后「空转的绿」被当成通过。
+#   ② 公开面自写扫描 —— scripts/public-surface-scan.sh
+#      · 私有词表外置、不入仓 ⇒ 公开 CI 里只剩通用层；而 ① 只扫「未推送」范围，
+#        看不到存量。存量泄漏（公开前实测的唯一命中就是 9 行卡号形态，全在已推送
+#        提交里）只能靠对整棵树的自写扫描兜住。
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: redline-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  redline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code (full history for baseline)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch baseline (origin/main)
+        run: git fetch --no-tags --prune origin "+refs/heads/main:refs/remotes/origin/main"
+
+      # Gate 0 · 门禁自测: 判据本身先自证（词表分层解析 / 豁免 / 编号型位数下限 /
+      # 零待扫内容三向样本 / 工作区-暂存-未跟踪三态）。判据退化时这里先红，
+      # 不等到「零命中」的假绿。
+      - name: Gate 0 · 门禁自测（--selftest）
+        run: bash scripts/prepush-redline-check.sh --selftest
+
+      # ① 只在 PR 上跑: 门禁范围 =「未推送提交 + 未提交工作区」，
+      #    而 push 到 main 之后该范围为空，必然报「无待扫内容（扫描 0 行）」退出码 2
+      #    —— 那不是红线，是空转。故 ① 以 PR 为闸口。
+      - name: Gate 1 · 词表分层门禁（--all，须扫描行数 > 0）
+        if: github.event_name == 'pull_request'
+        run: |
+          set -uo pipefail
+          out="$(bash scripts/prepush-redline-check.sh --all 2>&1)"; rc=$?
+          printf '%s\n' "$out"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::红线门禁未通过（退出码 $rc）"
+            exit 1
+          fi
+          n="$(printf '%s\n' "$out" | sed -n 's/^扫描行数: \([0-9][0-9]*\)$/\1/p' | tail -1)"
+          if [ -z "$n" ]; then
+            echo "::error::门禁输出缺少机器可读的『扫描行数: N』—— 无法证明「扫过」"
+            exit 1
+          fi
+          if [ "$n" -le 0 ]; then
+            echo "::error::扫描行数为 0（空转的绿）—— 不得当作通过"
+            exit 1
+          fi
+          echo "扫描行数: $n (> 0) ✅"
+
+      # ② 与基线无关 ⇒ push/PR 都跑（合并到 main 之后仍兜一道）
+      - name: Gate 2 · 公开面自写扫描（整棵树，零命中）
+        run: bash scripts/public-surface-scan.sh

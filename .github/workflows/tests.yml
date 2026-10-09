@@ -1,0 +1,51 @@
+name: Tests
+
+# 最小 CI · 第一道: 全量测试
+#   本地同一命令: python -m pytest
+#   用例自带隔离服务（临时 FLUTE_DATA_DIR + 随机端口，见 tests/conftest.py），
+#   运行期依赖只有 pytest 与 websockets（见 README「依赖」一节），无第三方包清单。
+#   刻意**不加** paths-ignore: 有用例真读 docs/ 与 README（tests/test_log_convention.py），
+#   文档改动同样可能让测试变红 —— 「文档改动跳过测试」会漏掉这一类。
+#
+#   版本矩阵只放 3.12（整套全绿，258 项）。扩矩阵是加法（改一行），但每个版本
+#   都要先有干净环境下的全绿记录，免得门禁间歇性红；故先留一格。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# 同一 PR/分支的重复运行自动取消
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest websockets
+
+      # 用例自带隔离服务（临时 FLUTE_DATA_DIR + 随机端口），无需注入额外环境变量
+      - name: Run tests
+        run: python -m pytest -q --tb=short
