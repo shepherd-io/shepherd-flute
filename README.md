@@ -6,11 +6,34 @@
 
 ## Quick Start
 
-### 启动 · Run
+### 一键安装 · One-command install（推荐）
 
 ```bash
-# 依赖：Python 3.11+，需要 websockets（WS 长连接）
-pip install websockets
+# 装到 ~/.shepherd-flute/app，起用户级 systemd 单元，默认只绑 127.0.0.1
+curl -fsSL https://shepherd-flow.io/flute/install.sh | bash
+
+# 对外监听（须自行确保防火墙 / 安全组）
+curl -fsSL https://shepherd-flow.io/flute/install.sh | bash -s -- --host 0.0.0.0
+
+# 自检 / 卸载（数据默认保留）
+bash ~/.shepherd-flute/app/scripts/install.sh doctor
+bash ~/.shepherd-flute/app/scripts/install.sh --uninstall [--purge]
+```
+
+安装器免 root：**自取** pinned uv（SHA256 校验）与 Python（uv 托管），依赖只从
+[`requirements.txt`](requirements.txt) 装（版本单一真源）；落点是用户级目录 + 用户级
+systemd 单元，需要 sudo 的项（如 `loginctl enable-linger`）只**提示**、不代跑。
+幂等：重复执行只补差 —— 已有检出 / 解释器不重建，你改过的单元不被覆盖（要覆盖用 `--force`）。
+`--help` 看全部选项；`--dry-run` 只印计划、不落盘。
+
+仓库来源默认 `git@github.com:shepherd-io/shepherd-flute.git`（私有仓，目标机需有读权限），
+可用 `FLUTE_REPO_URL` 覆盖为内网 / 镜像 / 本地路径。
+
+### 手动启动 · Run manually
+
+```bash
+# 依赖：Python 3.11+，需要 websockets（WS 长连接；版本见 requirements.txt）
+pip install -r requirements.txt
 
 # 启动服务（HTTP 8765 + WS 8766）
 python3 server.py
