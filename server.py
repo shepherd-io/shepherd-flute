@@ -899,7 +899,7 @@ def handle_hello_ack(agent_id: str, ack: dict) -> dict:
     name = ack.get("adapter_name") or "unknown"
     ver = ack.get("adapter_version") or "unknown"
     report["diagnose_url"] = f"/api/v1/diagnose?adapter={name}&version={ver}"
-    print(
+    _ws_out(
         f"[flute] handshake: {agent_id} adapter={name} {ver} "
         f"status={report['status']} class={report['change_class']} "
         f"missing={report['missing_types']} extra={report['extra_types']}"
@@ -965,7 +965,7 @@ class FluteHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         """Quiet logging — only errors."""
         if args[1] != "200":
-            print(f"[flute] {self.client_address[0]} - {format % args}")
+            _ws_out(f"[flute] {self.client_address[0]} - {format % args}")
 
     def _send_json(self, data, status=200):
         """Send JSON response."""
@@ -1507,7 +1507,7 @@ class FluteHandler(BaseHTTPRequestHandler):
             return self._send_error(409, f"Agent already exists or error: {e}")
         conn.close()
 
-        print(f"[flute] Agent registered: {agent_id} ({display_name})")
+        _ws_out(f"[flute] Agent registered: {agent_id} ({display_name})")
 
         return self._send_json({
             "agent_id": agent_id,
@@ -1551,7 +1551,7 @@ class FluteHandler(BaseHTTPRequestHandler):
             return self._send_error(409, f"Token already exists or error: {e}")
         conn.close()
 
-        print(f"[flute] Token generated for: {agent_id} ({display_name})")
+        _ws_out(f"[flute] Token generated for: {agent_id} ({display_name})")
 
         return self._send_json({
             "flute_token": flute_token,
@@ -1693,7 +1693,7 @@ class FluteHandler(BaseHTTPRequestHandler):
                 "INSERT OR IGNORE INTO flute_agents (agent_id, display_name, framework, flute_token) VALUES (?, ?, ?, ?)",
                 (sender, sender_display, sender_framework, sender_token),
             )
-            print(f"[flute] Auto-registered sender: {sender} ({sender_display})")
+            _ws_out(f"[flute] Auto-registered sender: {sender} ({sender_display})")
 
         # 拒绝自发送（回音）
         if sender == target_agent_id:
@@ -1762,8 +1762,8 @@ class FluteHandler(BaseHTTPRequestHandler):
                     msg_type=msg_type, sender=sender, recipient=target_agent_id,
                     content=content, conn=conn,
                 )
-                print(f"[flute] type alignment: code={_acode} mode={align_mode} "
-                      f"{sender} -> {to_name} type={msg_type} audit={align_audit}")
+                _ws_out(f"[flute] type alignment: code={_acode} mode={align_mode} "
+                        f"{sender} -> {to_name} type={msg_type} audit={align_audit}")
 
         # v2.5: Echo dedup at intake — skip if same sender+content within window
         if _check_echo(sender, content):
@@ -1811,8 +1811,8 @@ class FluteHandler(BaseHTTPRequestHandler):
                     parent_task_id=str(body.get("parent_task_id") or ""),
                     content=content, conn=conn,
                 )
-                print(f"[flute] ownership rejected: code={_code} mode={gate_mode} "
-                      f"{sender} -> {to_name} conv={conversation_id or '-'} audit={audit_id}")
+                _ws_out(f"[flute] ownership rejected: code={_code} mode={gate_mode} "
+                        f"{sender} -> {to_name} conv={conversation_id or '-'} audit={audit_id}")
                 if gate_mode == "enforce":
                     conn.close()
                     return self._send_json({
@@ -1853,9 +1853,9 @@ class FluteHandler(BaseHTTPRequestHandler):
                     last_type=(term_receipt or {}).get("last_type", ""),
                     content=content, conn=conn,
                 )
-                print(f"[flute] terminal gate: code={term_code} mode={term_mode} "
-                      f"{sender} -> {to_name} conv={requested_conv} "
-                      f"type={msg_type} audit={audit_id}")
+                _ws_out(f"[flute] terminal gate: code={term_code} mode={term_mode} "
+                        f"{sender} -> {to_name} conv={requested_conv} "
+                        f"type={msg_type} audit={audit_id}")
                 if term_mode == "enforce" and SPEC.is_bypass(msg_type):
                     conn.close()
                     return self._send_json(refusal_envelope(
@@ -2118,8 +2118,8 @@ class FluteHandler(BaseHTTPRequestHandler):
                     recipient=channel_id, content=content, conn=_ac,
                 )
                 _ac.close()
-                print(f"[flute] type alignment: code={_acode} mode={align_mode} "
-                      f"{sender} -> {channel_id} type={msg_type} audit={align_audit}")
+                _ws_out(f"[flute] type alignment: code={_acode} mode={align_mode} "
+                        f"{sender} -> {channel_id} type={msg_type} audit={align_audit}")
 
         # ── v4.4 投递能力预检 ──
         # 私聊（单一接收方）→ 不可投递即拒（回报发送方）；
@@ -2168,9 +2168,9 @@ class FluteHandler(BaseHTTPRequestHandler):
                     last_type=(term_receipt or {}).get("last_type", ""),
                     content=content, conn=conn,
                 )
-                print(f"[flute] terminal gate: code={term_code} mode={term_mode} "
-                      f"{sender} -> {channel_id} conv={requested_conv} "
-                      f"type={msg_type} audit={audit_id}")
+                _ws_out(f"[flute] terminal gate: code={term_code} mode={term_mode} "
+                        f"{sender} -> {channel_id} conv={requested_conv} "
+                        f"type={msg_type} audit={audit_id}")
                 if term_mode == "enforce" and SPEC.is_bypass(msg_type):
                     conn.close()
                     return self._send_json(refusal_envelope(
@@ -2504,6 +2504,25 @@ def _ws_log(line: str) -> None:
     import sys as _sys
     _sys.stderr.write(line.rstrip("\n") + "\n")
     _sys.stderr.flush()
+
+
+def _ws_out(line: str) -> None:
+    """进程信息日志出口（stdout）：**正文与换行用一次 write 写出** ＋ flush。
+
+    为什么不能用 `print()`（v4.9 增补 · 见 docs/delivery-reliability.md §六）：
+      当 stdout 无缓冲时（`PYTHONUNBUFFERED=1` —— CI 与多数进程监管器的默认设置），
+      CPython 的 `print()` 会把正文与结尾换行拆成**两笔 `write()`**；而本服务
+      stdout 与 stderr 共用同一个打开文件描述（`stderr=STDOUT`），并发的 stderr
+      日志行（`_ws_log`）便能插进这两笔之间 ⇒ journal / server.log 里两行被拼成一行
+      （实测：无缓冲下一个 1.4 万行日志里数十处撕裂）。`reconfigure(line_buffering=True)`
+      救不了 —— 无缓冲的裸流上它不生效。
+      单次 `write()` 对普通文件在同一个打开文件描述上是**原子**的（内核持文件位置锁），
+      故本函数保证「一行 = 一笔 write」，与 `_ws_log` 同一纪律。所有 stdout 日志
+      一律走本函数，不再直接 `print()`。
+    """
+    import sys as _sys
+    _sys.stdout.write(line.rstrip("\n") + "\n")
+    _sys.stdout.flush()
 
 
 def _flute_debug(line: str) -> None:
@@ -2935,7 +2954,7 @@ async def _ws_handler(websocket, path=None):
             "INSERT OR IGNORE INTO flute_agents (agent_id, display_name, framework, flute_token) VALUES (?, ?, ?, ?)",
             (agent_id, display_name, framework, token)
         )
-        print(f"[flute] WS dynamic join: {agent_id} ({display_name})")
+        _ws_out(f"[flute] WS dynamic join: {agent_id} ({display_name})")
     conn.execute("DELETE FROM flute_tokens WHERE token = ?", (token,))
     conn.commit()
     conn.close()
@@ -3142,7 +3161,7 @@ async def _ws_handler(websocket, path=None):
             except websockets.ConnectionClosed:
                 break
             except Exception as exc:  # 握手失败不能弄死连接
-                print(f"[flute] handshake error for {agent_id}: {exc!r}")
+                _ws_out(f"[flute] handshake error for {agent_id}: {exc!r}")
 
     read_task = asyncio.create_task(read_frames())
 
@@ -3215,7 +3234,7 @@ async def _ws_replay_pending(agent_id: str, websocket):
                 if agent_id in _ws_pending_owed_to(r["channel_id"], r["sender"])]
 
         if not rows:
-            print(f"[flute] WS replay: 0 pending messages for {agent_id}")
+            _ws_out(f"[flute] WS replay: 0 pending messages for {agent_id}")
             conn.close()
             return
 
@@ -3237,7 +3256,7 @@ async def _ws_replay_pending(agent_id: str, websocket):
             conn.close()
             return
 
-        print(f"[flute] WS replay: found {len(rows)} pending for {agent_id}, sending...")
+        _ws_out(f"[flute] WS replay: found {len(rows)} pending for {agent_id}, sending...")
         replayed_ids = []
         for row in rows:
             msg = dict(row)
@@ -3252,11 +3271,11 @@ async def _ws_replay_pending(agent_id: str, websocket):
                 replayed_ids
             )
             conn.commit()
-            print(f"[flute] WS replayed {len(replayed_ids)} pending messages for {agent_id}")
+            _ws_out(f"[flute] WS replayed {len(replayed_ids)} pending messages for {agent_id}")
 
         conn.close()
     except Exception as e:
-        print(f"[flute] WS replay error for {agent_id}: {e}")
+        _ws_out(f"[flute] WS replay error for {agent_id}: {e}")
 
 
 def _ws_notify_agent(agent_id: str, msg_json: str):
@@ -3390,24 +3409,24 @@ def main():
         os.chmod(admin_file, 0o600)
 
     server = ThreadingHTTPServer((args.host, args.port), FluteHandler)
-    print(f"🎵 牧笛启动 · Flute Post v3.0 running on http://{args.host}:{args.port}")
-    print(f"   Web UI:  http://localhost:{args.port}")
-    print(f"   API:     http://localhost:{args.port}/api/v1")
-    print(f"   DB:      {DB_PATH}")
-    print(f"   Admin:   {ADMIN_TOKEN[:16]}... (saved to .admin_token)")
+    _ws_out(f"🎵 牧笛启动 · Flute Post v3.0 running on http://{args.host}:{args.port}")
+    _ws_out(f"   Web UI:  http://localhost:{args.port}")
+    _ws_out(f"   API:     http://localhost:{args.port}/api/v1")
+    _ws_out(f"   DB:      {DB_PATH}")
+    _ws_out(f"   Admin:   {ADMIN_TOKEN[:16]}... (saved to .admin_token)")
 
     # ── WebSocket server (v3.0) ──────────────────────────
     ws_port = args.ws_port or (args.port + 1)  # default: HTTP port + 1, avoid conflict
     if HAS_WEBSOCKETS:
         _start_ws_server(args.host, ws_port)
-        print(f"   WS:      ws://localhost:{ws_port}/ws")
+        _ws_out(f"   WS:      ws://localhost:{ws_port}/ws")
     else:
-        print(f"   WS:      disabled (pip install websockets)")
+        _ws_out(f"   WS:      disabled (pip install websockets)")
 
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n🛑 牧笛关闭 · Flute Post stopped")
+        _ws_out("\n🛑 牧笛关闭 · Flute Post stopped")
         server.shutdown()
 
 

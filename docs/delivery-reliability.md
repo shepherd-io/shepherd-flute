@@ -120,13 +120,21 @@
 > 本节是「日志怎么打」的唯一约定。**改连接层／投递链路的日志前先读这里**，
 > 避免同一层日志出现两套前缀、两套级别判据。
 
-### 6.1 出口只有一个
+### 6.1 出口只有一个（且**一行 = 一笔 `write()`**）
 
-连接层日志一律走 **`_ws_log()`**，不要再直接 `sys.stderr.write()`：
+连接层日志一律走 **`_ws_log()`**，进程信息日志（启动横幅 / 注册 / 访问日志 /
+握手 / WS 生命周期）一律走 **`_ws_out()`**，不要再直接 `print()` 或 `sys.stderr.write()`：
 
-- 写入 **stderr** 并**立即 flush** —— systemd 下 stdout 是块缓冲，连接生命周期的
-  `print()` 会迟到、甚至根本看不到（见 §二 的排查教训）
+- `_ws_log()` 写 **stderr**、`_ws_out()` 写 **stdout**，都**立即 flush** ——
+  systemd 下 stdout 是块缓冲，连接生命周期的 `print()` 会迟到、甚至根本看不到（见 §二 的排查教训）
 - 单一出口 ⇒ 前缀 / 格式 / 级别只在**一处**可改
+- **一行 = 一笔 `write()`（正文与结尾换行**一起**写出）**：`print()` 在**无缓冲 stdout**
+  下（`PYTHONUNBUFFERED=1` —— CI 与多数进程监管器的默认）会把正文与换行拆成**两笔**
+  `write()`；而本服务 stdout 与 stderr 共用同一个打开文件描述（fixture / systemd 用
+  `stderr=STDOUT`），并发的另一路日志行便能插进这两笔之间 ⇒ 两行被拼成一行。
+  故两条出口都用「正文 ＋ `\n` 一次性 `write`」的写法。`reconfigure(line_buffering=True)`
+  对无缓冲裸流**不生效**，替代不了本条（回归用例见
+  `tests/test_log_convention.py::test_log_lines_never_torn_under_unbuffered_stdout`）。
 
 ### 6.2 前缀规范
 

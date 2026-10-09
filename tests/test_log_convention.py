@@ -27,6 +27,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -245,3 +246,61 @@ def _boot_isolated(extra_env: dict):
             time.sleep(0.2)
     proc.terminate()
     raise RuntimeError("隔离实例 20s 未就绪")
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  4 · 写入侧原子性：无缓冲 stdout 下日志行不得被并发行拼断（回归）
+# ══════════════════════════════════════════════════════════════════════
+
+def test_log_lines_never_torn_under_unbuffered_stdout(admin_token):
+    """回归：**无缓冲 stdout** 下 `print()` 会把一行拆成「正文」「换行」两笔
+    `write()`；stdout 与 stderr 共用同一 fd（fixture 用 `stderr=STDOUT`）⇒
+    并发的 stderr 日志行插进这两笔之间，server.log 里两行被拼成一行。
+
+    触发条件 `PYTHONUNBUFFERED=1` 是 CI（GitHub Actions）与多数进程监管器的默认；
+    未加修复时本用例在高并发下**稳定失败**（实测每轮数十处撕裂），
+    修复（stdout 日志一律走 `_ws_out()` —— 正文＋换行一次 write）后零撕裂。
+    """
+    proc, (client, data_dir) = _boot_isolated({"PYTHONUNBUFFERED": "1"})
+    try:
+        n0 = next(_fresh)
+        _register(client, admin_token, AGENT_A, f"原子性发送方{n0}")
+
+        errors = []
+
+        def churn(tid):
+            try:
+                for i in range(60):
+                    aid, disp = f"torn:{tid}:{i}", f"撕裂对端{tid}-{i}"
+                    st, data = client.register(aid, disp, "test", admin_token)
+                    if st not in (201, 409):
+                        errors.append((st, data))
+                    st, data = client.send(AGENT_A, disp, _content("撕裂"), "chat")
+                    if st != 201:
+                        errors.append((st, data))
+            except Exception as exc:  # pragma: no cover - 驱动异常即用例失败
+                errors.append(repr(exc))
+
+        threads = [threading.Thread(target=churn, args=(t,)) for t in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, f"驱动并发时出错：{errors[:3]}"
+
+        lines = (Path(data_dir) / "server.log").read_text(errors="replace").splitlines()
+        # 1) 防「空跑」：日志确实同时产生了 stdout 行与 stderr 行
+        assert any("POST /api/v1/messages/to" in l for l in lines), \
+            "没产生访问日志行，用例空跑"
+        assert any("NO QUEUE for " in l for l in lines), "没产生失联告警行，用例空跑"
+        # 2) 零撕裂：任一日志行里只允许出现一个行首标记
+        torn = [l for l in lines if l.count("[flute]") >= 2]
+        assert not torn, (
+            "日志行被拼断（并发 stderr 行插进了 stdout 行的正文与换行之间）：\n"
+            + "\n".join(torn[:5]))
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
