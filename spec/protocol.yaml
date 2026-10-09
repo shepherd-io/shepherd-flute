@@ -316,7 +316,7 @@ adapters:
       - "_AGENT_TYPES\\s*=\\s*\\("
 
 # ── 变更日志（定级依据 + 按版本回算缺失类型）─────────────────────
-# 见设计 v1.1 §三：指纹不同时，用「这次改了什么」决定级别
+# 见 docs/protocol-negotiation.md §四「变更分级 L0 / L1 / L2 / L3」：指纹不同时，用「这次改了什么」决定级别
 #   level     = 该条变更的固有级别
 #   breaking  = true 表示该项落进客户端已使用路径时升级为 L2
 #   affected  = 受影响面（kind: message_type / field / state_machine / endpoint / transport）
@@ -380,7 +380,7 @@ change_log:
         name: msg_id
 
 # ── 协商结论的取值域（protocol_status / agents[].protocol.status）──────
-# 依据：设计 v1.1 §二（四级分类）+ §四（能报错的降级续跑，不能报错的硬失败）。
+# 依据：docs/protocol-negotiation.md §四「变更分级 L0 / L1 / L2 / L3」（四级分类；能报错的降级续跑，不能报错的硬失败）。
 #   change_class 回答「这次服务端改了什么」；status 回答「对端该做什么」。
 #   服务端算定级 → 查下表得状态 → 客户端照状态分档：适配器不必自己写比对逻辑
 #   （又是一次「复制知识」）。除本表外，代码里不许再出现第二份枚举或映射。
@@ -415,7 +415,7 @@ negotiation:
     - ok
 
 # ── 会话收敛的取值域（拒绝信封的加法字段 `code` / /api/v1/convergence/audit）──
-# 依据：设计 §L3（终态收敛 / 幂等 / 类型对齐）。**不参与指纹**（本地策略面）。
+# 依据：docs/protocol.md §七·六（终态收敛 / 幂等 / 类型对齐，分别见 6.2 / 6.5 / 6.3②）。**不参与指纹**（本地策略面）。
 # ⚠️ 拒绝信封里既有键（`error` / `reason` / `conversation_id`）一律不动：
 #    新增的原因码只进加法字段 `code` —— 不认识它的老客户端不受影响。
 convergence:
