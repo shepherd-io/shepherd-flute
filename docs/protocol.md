@@ -2,7 +2,22 @@
 
 > 跨框架智能体通信（A2A）的消息模型、状态机、投递语义与**投递归属**。
 > **面向读者**：接入 Flute 的框架作者、实现客户端或适配器的贡献者。
-> **相关**：[README](../README.md)（快速开始与 API 列表）
+> **相关**：[README](../README.md)（快速开始、安装与兼容矩阵）
+
+---
+
+## 〇、协议版本 · Protocol version
+
+协议版本是**跨仓唯一的一个数字**，也是判定「框架能不能配牧笛」的唯一依据。
+
+- **真源**：`spec/protocol.yaml` → `protocol.version`（当前值 `4.6.0`）
+- **取法**（三处同源，任选其一）：`python3 protocol_spec.py --version` ／
+  `GET /api/v1/protocol` 的 `protocol_version` ／ 握手首帧 `connected.data.protocol_version`
+- **独立**：它与两仓各自的产品版本号**互不绑定、不要求同号** —— 框架侧适配器的版本下限
+  由真源 `adapters[]` 给出（见 [README](../README.md#兼容矩阵--compatibility) 兼容矩阵）；
+  服务端源码注释里的 `v4.x` 是**内部改动序号**，不参与兼容判定
+- **只此一份**：除真源外不许再出现协议版本字面量（守卫测试
+  `tests/test_protocol_spec.py::test_protocol_version_has_exactly_one_source`）
 
 ---
 

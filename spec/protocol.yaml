@@ -22,7 +22,20 @@
 protocol:
   name: flute
   display_name: 牧笛
-  # version 只是人类可读标签 —— 判定一律看 contract_fingerprint（设计 §三）
+  # ── 协议版本 · 唯一字段 (the one protocol version field) ────────────────
+  # 这是**跨仓唯一的协议版本号**，也是接入方判定「框架能不能配牧笛」的唯一依据。
+  #
+  # 唯一：真源只有这一行；产品代码一律读它（protocol_spec.py），派生产物随契约一起
+  #       生成。除真源外**不许**再出现协议版本字面量（有守卫测试拦第二份）。
+  # 独立：与两仓各自的产品版本号**互不绑定、不要求同号** ——
+  #         · 框架产品版本 -> shepherd-flow 的 pyproject.toml
+  #         · 适配器版本   -> 本文件 adapters[].min_supported_version（兼容矩阵用它）
+  #         · 服务端代码注释里的 v4.x 是**内部改动序号**，不是协议版本，别拿它判兼容
+  # 取法（三处同源，任选其一）：
+  #         python3 protocol_spec.py --version        本仓一行命令；免 PyYAML、免起服务
+  #         curl -s localhost:8765/api/v1/protocol    -> 字段 protocol_version
+  #         握手首帧 connected.data.protocol_version（及同名 hello.protocol_version）
+  # 改这一行 = 发新版协议；必须同步补一条 change_log（否则定级回算会失准）。
   version: "4.6.0"
   fingerprint:
     algo: sha256

@@ -290,6 +290,42 @@ def test_no_handwritten_type_list_residue(spec):
     )
 
 
+def test_protocol_version_has_exactly_one_source(spec):
+    """协议版本只有一处真源：`spec/protocol.yaml` → `protocol.version`。
+
+    判定：**产品代码里不得再出现协议版本字面量**（当前值）。第二份会在改版时漏改一处，
+    于是「框架适配器版本 / 服务端改动序号 / 协议版本」三把尺子互相打架 —— 公开前要能靠
+    机器拦住它，而不是靠人记得。
+    """
+    literal = spec.version
+    offenders = []
+    for rel in PRODUCT_FILES:
+        for lineno, line in enumerate(_product_source(rel).splitlines(), 1):
+            if literal in line:
+                offenders.append(f"{rel}:{lineno}: {line.strip()}")
+    assert not offenders, (
+        f"协议版本字面量 {literal} 出现在唯一真源（spec/protocol.yaml）之外，"
+        "请改为读真源（protocol_spec.protocol_version()）:\n  " + "\n  ".join(offenders)
+    )
+
+
+def test_version_shortcut_reads_the_single_source(spec):
+    """`python3 protocol_spec.py --version` = 唯一字段的一行命令取法。"""
+    proc = subprocess.run(
+        [sys.executable, "protocol_spec.py", "--version"],
+        cwd=REPO_ROOT, capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == spec.version
+
+    # 无参数自述里也带着同一个值（同一处真源派生）
+    proc2 = subprocess.run(
+        [sys.executable, "protocol_spec.py"], cwd=REPO_ROOT, capture_output=True, text=True,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    assert f"protocol {spec.version}" in proc2.stdout
+
+
 def test_cli_choices_come_from_the_source_not_a_local_copy(spec):
     """CLI 运行时真的从真源取 choices / help，而不是内置副本。"""
     text = _product_source("cli/flute")

@@ -10,6 +10,10 @@
   ③ MCP 工具 schema      `mcp_tool_schema()`（同时落盘 spec/derived/）
   ④ conformance 用例      `conformance_cases()`（同时落盘 spec/derived/）
 
+**协议版本**（跨仓唯一字段）：`spec/protocol.yaml` → `protocol.version`。本模块**只读、不复制**
+—— `get_spec().version` / `protocol_version()`；命令行取法 `python3 protocol_spec.py --version`。
+它与两仓各自的产品版本号相互独立、不要求同号（见真源里「协议版本 · 唯一字段」注释）。
+
 以及三件「协议协商」用的事：
 
   * `fingerprint` —— 对接契约指纹（对影响下游的部分做规范化哈希）
@@ -31,6 +35,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 
 SPEC_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spec", "protocol.yaml")
 DERIVED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spec", "derived")
@@ -1215,7 +1220,22 @@ def reset_spec_cache() -> None:
     _SPEC_CACHE = None
 
 
+def protocol_version(path: str = SPEC_PATH) -> str:
+    """协议版本 —— 跨仓唯一字段 ``spec/protocol.yaml`` → ``protocol.version``。
+
+    本函数只读真源、**不复制字面量**（第二份会在改版时漏改，正是「三把尺子」的成因）。
+    脚本与运维用它；命令行等价取法 ``python3 protocol_spec.py --version`` —— 免 PyYAML
+    （mini 解析器兜底）也免起服务。
+    """
+    return get_spec(path).version
+
+
 if __name__ == "__main__":  # pragma: no cover - 手工速查
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("-V", "--version"):
+        # 唯一字段的「一行命令」取法：只印版本号，便于脚本原样取用
+        print(get_spec().version)
+        sys.exit(0)
     spec = get_spec()
     print(f"protocol {spec.version}  fingerprint {spec.fingerprint}")
     print("types:", ", ".join(spec.message_type_names()))
