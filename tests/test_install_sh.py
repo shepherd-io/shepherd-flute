@@ -65,7 +65,12 @@ def _env(home: Path, extra: dict | None = None) -> dict:
         "FLUTE_HOME": str(home / ".shepherd-flute"),
     }
     # 打桩/权限开关不许从外层环境漏进来（否则用例形态由运行者的 shell 决定）
-    for k in ("FLUTE_REPO_URL", "FLUTE_UV_URL", "FLUTE_UV_SHA256", "FLUTE_UV_MIRROR"):
+    for k in (
+        "FLUTE_REPO_URL", "FLUTE_UV_URL", "FLUTE_UV_SHA256", "FLUTE_UV_MIRROR",
+        # 解释器来源（复用 / 显式指定 / 内置包）—— 外层设了就由运行者决定用例形态
+        "FLUTE_PYTHON", "FLUTE_BUNDLE", "FLUTE_BUNDLE_PIN_FILE", "FLUTE_BUNDLE_PIN_SHA256",
+        "SHEPHERD_HOME", "FLUTE_DEPS_ONLINE", "UV_CACHE_DIR", "UV_OFFLINE",
+    ):
         env.pop(k, None)
     env.update(extra or {})
     return env

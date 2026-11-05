@@ -19,10 +19,15 @@
 #   3) 安全默认：绑定默认 127.0.0.1（对外监听必须显式 --host）。管理令牌
 #      .admin_token 由服务端**首次启动**生成（权限 0600），安装器不代生成、不打印值。
 #
-# 自取工具链（免 sudo；方式照上游框架安装器）
-#   · uv     —— 按本机 <os>-<arch> 取 pinned 官方产物，落地前**一律 SHA256 校验**
-#   · Python —— 交给 uv 托管（uv python install），显式钉 major.minor（PY_PIN）
-#   兜底：python3 -m venv（依赖 ensurepip）。机器**有** python3 只是「可复用」，不是前提。
+# 解释器与工具链（免 sudo；自带优先，下载退到最后）
+#   ① FLUTE_PYTHON 显式指定 → 直接用（仍校验版本，不符即硬报错）
+#   ② 发现牧羊人 → 读 $SHEPHERD_HOME/install.json 的解释器（Python 3.14.7），
+#      用它在**牧笛自己的目录**里建 venv（零下载）
+#   ③ 牧笛自己的内置包（dist/shepherd-flute-bundle-*.tar.zst）→ 装成独立实例
+#   ④ 全未命中 → 才回落「自取 uv + uv python install 3.14.7」（需要网络）
+#   兜底：解释器自带 `-m venv`（依赖 ensurepip）。机器**有** python3 只是「可复用」，不是前提。
+#   复用的只是**解释器**（必要时加 uv）：venv / websockets / data 永远在牧笛自己目录下。
+#   只读牧羊人的 install.json 一个文件；**不读 Hermes 的任何目录**。
 #
 # 非交互（硬要求）
 #   安装全程**不需要任何提问**。仅两处「问一句」，且都带 tty 判据：
@@ -76,6 +81,10 @@
 #   FLUTE_UV_URL            自取 uv 的地址（可给本地路径 / file://，离线与测试用）
 #   FLUTE_UV_SHA256         该下载物的期望 SHA256（默认取 pin 表）
 #   FLUTE_UV_MIRROR         镜像基址：主源不可达时改用 <MIRROR>/<sha256>/<产物名>
+#   FLUTE_PYTHON            指定解释器（必须自报 Python 3.14.7；不符即报错退出）
+#   FLUTE_BUNDLE            指定牧笛内置包路径（默认找安装器旁的 dist/）
+#   SHEPHERD_HOME           牧羊人产地根（默认 $HOME/.shepherd）—— 只读它的 install.json
+#   FLUTE_DEPS_ONLINE=1     显式改走联网装依赖（默认只用本地 uv cache 且 --offline）
 #   FLUTE_INSTALL_VERBOSE=1 不折叠子进程输出（CI / 排障）
 #
 # 退出码: 0 = 成功（doctor：无 FAIL）; 1 = 安装失败 / doctor 有 FAIL;
@@ -104,20 +113,35 @@ FORCE=0
 ASSUME_YES=0
 VERBOSE="${FLUTE_INSTALL_VERBOSE:-0}"
 
-# ══ 自取工具链 · Self-bootstrapped toolchain ═══════════════════════════════
-# 单一真源：uv 的版本 / URL / SHA256 与 Python 的 pin **只在本块出现**；各处引用这些
-# 变量，不另抄一份。
+# ══ 运行时 pin · Runtime pins ══════════════════════════════════════════════
+# 单一真源：uv / Python 的版本与摘要**只在本块出现**；各处引用这些变量，不另抄一份。
 #
-# ⚠️ UV_PIN_SHA256 是**现取真值**（不是占位、不是估计）：
-#    · 与上游框架仓 scripts/install.sh 的 pin 块**同源同值**（两仓自取同一份官方产物，
-#      版本漂移时两处必须一起改）；
-#    · 其中 linux-x86_64 于 2026-10-09 从官方 release 重新下载后用 `sha256sum` 复算，
-#      与本表逐字一致。
-#    换版本时必须连同 URL 一起换（两者来自同一次下载）。
+# ⚠️ 摘要是**现取真值**（不是占位、不是估计）：
+#    · 与牧羊人仓 scripts/install.sh 的 pin 块**同源同值**（两个仓装的是同一份上游产物，
+#      版本漂移时两处必须一起改；牧笛复用牧羊人解释器时，两边的 pin 必须逐字一致）；
+#    · 换版本 = 换 URL + 换 sha256 + 换 entry，一起改。
 UV_PIN_VERSION="0.12.3"
-#: Python 只钉 major.minor（补丁号由 uv 下载侧决定）。3.12 = 本仓 CI 矩阵所在版本，
-#: 也是服务端「3.11+」要求内的稳定选择。
-PY_PIN="3.12"
+#: Python **精确到补丁号**。只写 `3.14` 不等于「统一到一个版本」—— uv 公共索引里 3.14
+#: 只解析到 3.14.5，不同机器会拿到不同补丁号。按 sha256 钉住确定产物，版本号才有意义。
+PY_PIN="3.14.7"
+#: 与 PY_PIN 同值的完整版本号：**所有版本闸门一律用它**（不散落 major.minor 判断）
+PY_PIN_VERSION="3.14.7"
+#: 上游 python-build-standalone release 与产物（install_only_stripped，解压即可用）
+PY_PIN_RELEASE="20260901"
+PY_PIN_TARBALL="cpython-3.14.7+20260901-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+PY_PIN_SHA256="3959f92825141e04adf44982d3a83ee57af0877e893b0796e04c1468749d9b04"
+#: 解压后的 store 目录名（bundle 的 facts.entry 与它一致）
+PY_ENTRY="python-3.14.7-linux-x64"
+UV_ENTRY="uv-0.12.3-linux-x64"
+#: 打包目标（bundle 文件名 / 平台闸门）
+BUNDLE_TARGET="linux-x64"
+BUNDLE_UPSTREAM_TARGET="x86_64-unknown-linux-gnu"
+#: 牧笛自身版本（bundle 文件名用；与**协议版本**是两件事，不混用）
+FLUTE_VERSION="0.1.0"
+#: 牧笛自身内置包的**发布摘要**（`scripts/bundle/bundle.sha256`；空 ⇒ 未发布 ⇒ 只做产物级校验）
+FLUTE_BUNDLE_PIN_SHA256=""
+#: 依赖装不上离线解析时**显式**改走联网（默认关：宁可失败，也不静默联网）
+FLUTE_DEPS_ONLINE="${FLUTE_DEPS_ONLINE:-0}"
 
 # 本机 → pin 表的 target 键（`<os>-<arch>`，Linux 另分 glibc / musl）。
 # 不支持的平台 ⇒ 返回 1（调用方**明说**，不许静默降级成别的产物）。
@@ -232,6 +256,19 @@ uv_sha256() {  # <file> → 摘要（无工具 ⇒ 空）
 UV_CMD=""
 ensure_uv() {
   [ -n "$UV_CMD" ] && return 0
+  # ① pin 产物优先：牧羊人的 uv / 牧笛内置包里的 uv（都是 0.12.3 的上游产物，
+  #    与 Python 的 pin 同源）。只借工具本身 —— 不读它的 venv / 依赖 / 数据。
+  local _hint="" _hv=""
+  for _hint in "${FLUTE_UV_HINT:-}" "$FLUTE_HOME/tools/$UV_ENTRY/uv"; do
+    [ -n "$_hint" ] && [ -x "$_hint" ] || continue
+    UV_CMD="$_hint"
+    if "$UV_CMD" --version >/dev/null 2>&1; then
+      _hv="$("$UV_CMD" --version 2>/dev/null | head -n 1)"
+      printf '   ✅ 复用 pinned uv（%s）→ %s\n' "$_hv" "$UV_CMD"
+      return 0
+    fi
+    UV_CMD=""
+  done
   if command -v uv >/dev/null 2>&1; then
     UV_CMD="$(command -v uv)"
     printf '   ℹ️  复用本机 uv: %s（%s）\n' "$UV_CMD" "$("$UV_CMD" --version 2>/dev/null | head -n 1)"
@@ -340,6 +377,304 @@ bootstrap_python() {
   return 0
 }
 
+# ══ 解释器来源 · Interpreter resolution ════════════════════════════════════
+# 顺序（**自带优先，下载退到最后**；设计见牧羊人仓 docs/design/bundled-runtime.md 第八节）：
+#   ① FLUTE_PYTHON 显式指定 → 直接用（仍校验版本；不符 ⇒ 硬报错，绝不悄悄换成别的）
+#   ② 发现牧羊人 → 读 `$SHEPHERD_HOME/install.json`（SHEPHERD_HOME 环境变量优先，
+#      缺省 `$HOME/.shepherd`），校验解释器自报 3.14.7
+#   ③ 牧笛自己的内置包（`FLUTE_BUNDLE` / 安装器旁的 `dist/shepherd-flute-bundle-*.tar.zst`）
+#   ④ 全未命中 → 才回落「自取 uv + `uv python install`」（现路径，需要网络）
+#
+# 边界：复用的是**解释器**（必要时加 uv 与离线 cache），**不是** venv、不是依赖、不是数据
+# —— 牧笛的 venv 与 websockets 永远由它自己装在自己的目录下。
+# 独立性：只读牧羊人的 `install.json` 这一个文件；**不读 Hermes 的任何目录**。
+
+# `python3 -V` 的自报版本（"Python 3.14.7" → "3.14.7"；取不到 ⇒ 空）
+py_pin_version_of() {
+  [ -n "${1:-}" ] && [ -x "$1" ] || return 0
+  "$1" -V 2>&1 | head -n 1 | sed 's/^[^0-9]*//'
+}
+
+# 版本闸门：自报版本必须**等于** pin 版本
+py_matches_pin() {
+  [ "$(py_pin_version_of "${1:-}")" = "$PY_PIN_VERSION" ]
+}
+
+# `install.json` 是**跨仓契约**（牧羊人写、牧笛读）。字段：
+#   runtime / target / python{version,path,entry} / uv{version,path} / uv_cache / bundle{sha256}
+# 只用 awk 取键 —— 安装器不引入 python 依赖（此刻未必有可用解释器）。
+json_block_field() {  # <file> <block> <key> → 值（缺失 ⇒ 空）
+  local _f="$1" _b="$2" _k="$3"
+  [ -f "$_f" ] || return 0
+  awk -v b="$_b" -v k="$_k" '
+    inb == 0 { if (index($0, "\"" b "\"") > 0 && index($0, "{") > 0) inb = 1; next }
+    inb == 1 {
+      if (index($0, "}") > 0) { inb = 2; next }
+      if (index($0, "\"" k "\"") > 0) {
+        v = $0
+        sub(/^[^:]*:[[:space:]]*"/, "", v)
+        sub(/".*$/, "", v)
+        print v
+        exit
+      }
+    }
+  ' "$_f"
+}
+
+json_top_field() {  # <file> <key> → 顶层字符串值（缺失 ⇒ 空）
+  local _f="$1" _k="$2"
+  [ -f "$_f" ] || return 0
+  awk -v k="$_k" '
+    index($0, "\"" k "\"") > 0 && $0 ~ /:[[:space:]]*"/ {
+      v = $0
+      sub(/^[[:space:]]*"[^"]*"[[:space:]]*:[[:space:]]*"/, "", v)
+      sub(/".*$/, "", v)
+      print v
+      exit
+    }
+  ' "$_f"
+}
+
+# 牧羊人的安装标记能不能复用（只读，不落盘）。成功 ⇒ 0，并设 SHEPHERD_PY / SHEPHERD_UV /
+# SHEPHERD_CACHE；失败 ⇒ 1，把**原因**留在 SHEPHERD_WHY（后续日志如实说明，不静默跳过）。
+SHEPHERD_PY=""; SHEPHERD_UV=""; SHEPHERD_CACHE=""; SHEPHERD_WHY=""
+shepherd_probe() {
+  SHEPHERD_PY=""; SHEPHERD_UV=""; SHEPHERD_CACHE=""; SHEPHERD_WHY=""
+  if [ ! -f "$SHEPHERD_INSTALL_JSON" ]; then
+    SHEPHERD_WHY="$SHEPHERD_INSTALL_JSON 不存在"
+    return 1
+  fi
+  local _rt="" _py="" _uv="" _cache="" _real=""
+  _rt="$(json_top_field "$SHEPHERD_INSTALL_JSON" runtime)"
+  if [ -n "$_rt" ] && [ "$_rt" != "bundled" ]; then
+    SHEPHERD_WHY="install.json 的 runtime=$_rt（不是内置运行时 ⇒ 解释器版本不受 pin 约束）"
+    return 1
+  fi
+  _py="$(json_block_field "$SHEPHERD_INSTALL_JSON" python path)"
+  if [ -z "$_py" ] || [ ! -x "$_py" ]; then
+    SHEPHERD_WHY="install.json 的 python.path 不存在 / 不可执行（${_py:-空}）"
+    return 1
+  fi
+  _real="$(py_pin_version_of "$_py")"
+  if [ "$_real" != "$PY_PIN_VERSION" ]; then
+    SHEPHERD_WHY="牧羊人的解释器自报 ${_real:-（取不到版本）}，本安装器要求 $PY_PIN_VERSION"
+    return 1
+  fi
+  _uv="$(json_block_field "$SHEPHERD_INSTALL_JSON" uv path)"
+  [ -x "$_uv" ] || _uv=""
+  _cache="$(json_top_field "$SHEPHERD_INSTALL_JSON" uv_cache)"
+  [ -d "$_cache" ] || _cache=""
+  SHEPHERD_PY="$_py"; SHEPHERD_UV="$_uv"; SHEPHERD_CACHE="$_cache"
+  return 0
+}
+
+# ── 牧笛自己的内置包（bundle）──────────────────────────────────────────────
+# 与牧羊人 bundle 同构：`dist/` 里是**上游原始压缩包**（sha256 与上游一致），`uv-cache/`
+# 是依赖的离线解析材料。安装时解压成 `tools/` 下的 store（目录名取自 pin 的 entry）。
+FLUTE_BUNDLE_PINNED=""; FLUTE_BUNDLE_SHA=""; FLUTE_BUNDLE_WANTED=""
+
+flute_bundle_pin() {  # → 发布摘要（显式变量 > scripts/bundle/bundle.sha256 > 空）
+  local _p=""
+  if [ -n "${FLUTE_BUNDLE_PIN_SHA256:-}" ]; then printf '%s' "$FLUTE_BUNDLE_PIN_SHA256"; return 0; fi
+  for _p in "${FLUTE_BUNDLE_PIN_FILE:-}" "$SCRIPT_DIR/bundle/bundle.sha256" "$SCRIPT_REPO/scripts/bundle/bundle.sha256"; do
+    [ -n "$_p" ] && [ -f "$_p" ] || continue
+    awk 'NF { print $1; exit }' "$_p"
+    return 0
+  done
+  return 0
+}
+
+flute_bundle_candidate() {  # → 打印内置包路径（显式 > 安装器旁 dist/ > 检出 dist/）
+  local _c="" _d=""
+  if [ -n "${FLUTE_BUNDLE:-}" ]; then
+    if [ -f "$FLUTE_BUNDLE" ]; then
+      printf '%s\n' "$FLUTE_BUNDLE"
+    else
+      printf '⛔ FLUTE_BUNDLE 指向的文件不存在：%s\n' "$FLUTE_BUNDLE" >&2
+    fi
+    return 0
+  fi
+  for _d in "$SCRIPT_DIR/dist" "$SCRIPT_DIR/../dist" "$SCRIPT_REPO/dist"; do
+    [ -n "$_d" ] && [ -d "$_d" ] || continue
+    _c="$(ls -1t "$_d"/shepherd-flute-bundle-*-"$BUNDLE_TARGET".tar.zst 2>/dev/null | head -n 1)"
+    if [ -n "$_c" ]; then printf '%s\n' "$_c"; return 0; fi
+  done
+  return 0
+}
+
+# 解压内置包的组件到 `$FLUTE_HOME/tools`（幂等：已落地的 store 不重建）
+#   <bundle> [python|tools]
+#     python（默认） = Python store + uv + 离线 cache
+#     tools          = 只要 uv + 离线 cache（**复用牧羊人解释器**时用：解释器是借的，
+#                      uv 与离线依赖材料仍取牧笛自己的 —— 否则离线装 websockets 会漂到
+#                      牧羊人那份 cache 的版本上）
+flute_bundle_install() {  # <bundle> [python|tools]
+  local _b="$1" _mode="${2:-python}" _tmp="" _want="" _got="" _pyart="" _uvart="" _u="" _pv=""
+  _want="$(flute_bundle_pin)"
+  _got="$(uv_sha256 "$_b")"
+  if [ -z "$_got" ]; then
+    printf '⛔ 校验失败：本机既无 sha256sum 也无 shasum，无法校验内置包完整性\n' >&2
+    return 1
+  fi
+  if [ -n "$_want" ] && [ "$_got" != "$_want" ]; then
+    printf '⛔ 内置包摘要不符：%s 实得 %s，pin 期望 %s —— 产物被截断或篡改，拒绝解压\n' \
+      "$(basename -- "$_b")" "$_got" "$_want" >&2
+    return 1
+  fi
+  # 幂等：要的东西都已在位 ⇒ 不重新解压
+  if [ -x "$FLUTE_HOME/tools/$UV_ENTRY/uv" ] && [ -d "$FLUTE_HOME/tools/uv-cache" ]; then
+    if [ "$_mode" = "tools" ] || { [ -x "$FLUTE_HOME/tools/$PY_ENTRY/bin/python3" ] \
+        && py_matches_pin "$FLUTE_HOME/tools/$PY_ENTRY/bin/python3"; }; then
+      printf '   ℹ️  内置运行时已在位（不重新解压）: %s\n' "$FLUTE_HOME/tools"
+      return 0
+    fi
+  fi
+  [ -n "$_want" ] || printf '   ⚠️  内置包无发布 pin（bundle.sha256 为空）⇒ 仅做产物级 sha256 校验\n'
+  if ! command -v zstd >/dev/null 2>&1; then
+    printf '⛔ 解压内置包需要 zstd（Ubuntu/Debian: apt-get install zstd；macOS: brew install zstd）\n' >&2
+    return 1
+  fi
+  _tmp="$(mktemp -d 2>/dev/null || printf '%s/flute-bundle.%s' "${TMPDIR:-/tmp}" "$$")"
+  mkdir -p "$_tmp"
+  if ! ( cd "$_tmp" && zstd -dc -- "$_b" | tar -xf - ); then
+    rm -rf "$_tmp"
+    printf '⛔ 解压失败：归档损坏（此时才允许说「包坏了」）—— %s\n' "$(basename -- "$_b")" >&2
+    return 1
+  fi
+  _uvart="$(ls -1 "$_tmp"/dist/uv-*.tar.gz 2>/dev/null | head -n 1)"
+  if [ -z "$_uvart" ]; then
+    rm -rf "$_tmp"
+    printf '⛔ 内置包不完整：dist/ 里缺 uv 的原始产物\n' >&2
+    return 1
+  fi
+  if [ "$_mode" = "python" ]; then
+    _pyart="$(ls -1 "$_tmp"/dist/cpython-*.tar.gz 2>/dev/null | head -n 1)"
+    if [ -z "$_pyart" ]; then
+      rm -rf "$_tmp"
+      printf '⛔ 内置包不完整：dist/ 里缺 Python 的原始产物\n' >&2
+      return 1
+    fi
+    if [ "$(uv_sha256 "$_pyart")" != "$PY_PIN_SHA256" ]; then
+      rm -rf "$_tmp"
+      printf '⛔ 产物摘要不符：Python 压缩包与 pin 不一致（期望 %s）—— 产物与本安装器 pin 不匹配\n' "$PY_PIN_SHA256" >&2
+      return 1
+    fi
+  fi
+  _u=""
+  local _t=""
+  _t="$(uv_bootstrap_target 2>/dev/null || true)"
+  if [ -n "$_t" ]; then uv_pin_for_target "$_t" >/dev/null 2>&1 && _u="$UV_PIN_SHA256"; fi
+  if [ -n "$_u" ] && [ "$(uv_sha256 "$_uvart")" != "$_u" ]; then
+    rm -rf "$_tmp"
+    printf '⛔ 产物摘要不符：uv 压缩包与 pin 不一致（期望 %s）\n' "$_u" >&2
+    return 1
+  fi
+  mkdir -p "$FLUTE_HOME/tools"
+  rm -rf "$FLUTE_HOME/tools/$UV_ENTRY.new"
+  mkdir -p "$FLUTE_HOME/tools/$UV_ENTRY.new"
+  if ! tar -xzf "$_uvart" -C "$FLUTE_HOME/tools/$UV_ENTRY.new" --strip-components=1; then
+    rm -rf "$_tmp" "$FLUTE_HOME/tools/$UV_ENTRY.new"
+    printf '⛔ 解压失败：uv 归档损坏\n' >&2
+    return 1
+  fi
+  rm -rf "$FLUTE_HOME/tools/$UV_ENTRY"
+  mv "$FLUTE_HOME/tools/$UV_ENTRY.new" "$FLUTE_HOME/tools/$UV_ENTRY"
+  # 离线依赖材料原样落地（没有它 `uv pip install --offline` 仍会想联网）
+  if [ -d "$_tmp/uv-cache" ]; then
+    rm -rf "$FLUTE_HOME/tools/uv-cache.new"
+    cp -a "$_tmp/uv-cache" "$FLUTE_HOME/tools/uv-cache.new"
+    rm -rf "$FLUTE_HOME/tools/uv-cache"
+    mv "$FLUTE_HOME/tools/uv-cache.new" "$FLUTE_HOME/tools/uv-cache"
+  fi
+  if [ "$_mode" = "python" ]; then
+    rm -rf "$FLUTE_HOME/tools/$PY_ENTRY.new"
+    mkdir -p "$FLUTE_HOME/tools/$PY_ENTRY.new"
+    if ! tar -xzf "$_pyart" -C "$FLUTE_HOME/tools/$PY_ENTRY.new" --strip-components=1; then
+      rm -rf "$_tmp" "$FLUTE_HOME/tools/$PY_ENTRY.new"
+      printf '⛔ 解压失败：Python 归档损坏\n' >&2
+      return 1
+    fi
+    rm -rf "$FLUTE_HOME/tools/$PY_ENTRY"
+    mv "$FLUTE_HOME/tools/$PY_ENTRY.new" "$FLUTE_HOME/tools/$PY_ENTRY"
+  fi
+  rm -rf "$_tmp"
+  if [ "$_mode" = "python" ]; then
+    _pv="$(py_pin_version_of "$FLUTE_HOME/tools/$PY_ENTRY/bin/python3")"
+    if [ "$_pv" != "$PY_PIN_VERSION" ]; then
+      printf '⛔ 内置解释器自证不符：自报「%s」，pin 要求 Python %s\n' "${_pv:-取不到版本}" "$PY_PIN_VERSION" >&2
+      return 1
+    fi
+    printf '   ✅ 内置运行时已落地：Python %s → %s · uv → %s\n' \
+      "$_pv" "$FLUTE_HOME/tools/$PY_ENTRY" "$FLUTE_HOME/tools/$UV_ENTRY"
+  else
+    printf '   ✅ 内置 uv 与离线 cache 已落地：%s（解释器仍用牧羊人的）\n' "$FLUTE_HOME/tools"
+  fi
+  return 0
+}
+
+# 解析解释器来源（**只读**，不落盘）。成功 ⇒ 0 并设 FLUTE_PY_SOURCE / FLUTE_PY_PATH；
+# 未命中任何来源 ⇒ 1（调用方回落自取路径）；显式指定但不可用 ⇒ 2（错误已打印，必须失败）。
+FLUTE_PY_SOURCE=""; FLUTE_PY_PATH=""; FLUTE_UV_HINT=""; FLUTE_CACHE_HINT=""
+resolve_interpreter() {
+  FLUTE_PY_SOURCE=""; FLUTE_PY_PATH=""; FLUTE_UV_HINT=""; FLUTE_CACHE_HINT=""; FLUTE_BUNDLE_WANTED=""
+  local _v="" _b=""
+  # ① FLUTE_PYTHON：用户说了算，但版本必须对；不对就硬报错（不悄悄换别人）
+  if [ -n "${FLUTE_PYTHON:-}" ]; then
+    if [ ! -x "${FLUTE_PYTHON:-}" ]; then
+      printf '⛔ FLUTE_PYTHON 指向的解释器不存在 / 不可执行：%s\n' "$FLUTE_PYTHON" >&2
+      printf '   显式指定必须可用 —— 改指向 3.14.7 的解释器，或去掉 FLUTE_PYTHON 让安装器自行发现。\n' >&2
+      return 2
+    fi
+    _v="$(py_pin_version_of "$FLUTE_PYTHON")"
+    if [ "$_v" != "$PY_PIN_VERSION" ]; then
+      printf '⛔ FLUTE_PYTHON 版本不符：%s 自报「%s」，本安装器要求 Python %s\n' \
+        "$FLUTE_PYTHON" "${_v:-取不到版本}" "$PY_PIN_VERSION" >&2
+      printf '   版本必须与安装器的 pin 一致（否则装出来的实例与声明不符）；\n' >&2
+      printf '   改指向 3.14.7 的解释器，或去掉 FLUTE_PYTHON 让安装器自行发现（牧羊人 → 内置包 → 自取）。\n' >&2
+      return 2
+    fi
+    FLUTE_PY_SOURCE="env"; FLUTE_PY_PATH="$FLUTE_PYTHON"
+    printf '   ℹ️  解释器来源：FLUTE_PYTHON 显式指定（Python %s）→ %s\n' "$_v" "$FLUTE_PY_PATH"
+    return 0
+  fi
+  # ② 发现牧羊人（只借解释器；它的 venv / 依赖 / 数据一概不碰）
+  if shepherd_probe; then
+    FLUTE_PY_SOURCE="shepherd"; FLUTE_PY_PATH="$SHEPHERD_PY"
+    FLUTE_UV_HINT="$SHEPHERD_UV"; FLUTE_CACHE_HINT="$SHEPHERD_CACHE"
+    printf '   ✅ 复用牧羊人解释器 %s（%s）\n' "$PY_PIN_VERSION" "$FLUTE_PY_PATH"
+    printf '      只借解释器：venv / websockets / data 全部由牧笛自己在 %s 下创建\n' "$FLUTE_HOME"
+    return 0
+  fi
+  printf '   ℹ️  未发现可复用的牧羊人：%s\n' "${SHEPHERD_WHY:-未知原因}"
+  # ③ 自己的内置包（已落地的 tools/ 优先，其次 bundle 文件）
+  if [ -x "$FLUTE_HOME/tools/$PY_ENTRY/bin/python3" ] && py_matches_pin "$FLUTE_HOME/tools/$PY_ENTRY/bin/python3"; then
+    FLUTE_PY_SOURCE="own-tools"; FLUTE_PY_PATH="$FLUTE_HOME/tools/$PY_ENTRY/bin/python3"
+    FLUTE_UV_HINT="$FLUTE_HOME/tools/$UV_ENTRY/uv"; FLUTE_CACHE_HINT="$FLUTE_HOME/tools/uv-cache"
+    printf '   ℹ️  解释器来源：牧笛自有 tools/（%s）\n' "$FLUTE_PY_PATH"
+    return 0
+  fi
+  _b="$(flute_bundle_candidate)"
+  if [ -n "$_b" ]; then
+    FLUTE_PY_SOURCE="bundle"; FLUTE_BUNDLE_WANTED="$_b"
+    FLUTE_PY_PATH="$FLUTE_HOME/tools/$PY_ENTRY/bin/python3"
+    FLUTE_UV_HINT="$FLUTE_HOME/tools/$UV_ENTRY/uv"; FLUTE_CACHE_HINT="$FLUTE_HOME/tools/uv-cache"
+    printf '   ℹ️  解释器来源：牧笛内置包 %s（解压 → %s）\n' "$_b" "$FLUTE_HOME/tools/$PY_ENTRY"
+    return 0
+  fi
+  # ④ 全未命中 ⇒ 回落（需要网络）
+  printf '   ⚠️  无牧羊人、无内置包 ⇒ 回落到「自取 uv + uv python install %s」（需要网络）\n' "$PY_PIN"
+  return 1
+}
+
+# 可复用的 uv cache（牧羊人的优先，其次自己的）—— 顺序即「先借后己」
+uv_cache_candidates() {
+  local _c=""
+  for _c in "${SHEPHERD_CACHE:-}" "${FLUTE_CACHE_HINT:-}" "$FLUTE_HOME/tools/uv-cache"; do
+    [ -n "$_c" ] && [ -d "$_c" ] || continue
+    printf '%s\n' "$_c"
+  done | awk '!seen[$0]++'
+}
+
 # help = 脚本头部那段连续注释（`#` 开头），从第 2 行到第一行非注释为止。
 usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
 
@@ -384,6 +719,10 @@ UNIT_DIR="$(abspath "$UNIT_DIR")"
 UNIT_FILE="$UNIT_DIR/$UNIT_NAME.service"
 LOG="$FLUTE_HOME/logs/install.log"
 export FLUTE_HOME
+
+# 牧羊人的产地根（发现它的**唯一**入口：只读它的 install.json，不读别的）
+SHEPHERD_HOME="${SHEPHERD_HOME:-$HOME/.shepherd}"
+SHEPHERD_INSTALL_JSON="$SHEPHERD_HOME/install.json"
 
 # ── 用法 / 环境错误（**在任何落盘之前** exit 2）────────────────────────
 case "$PORT" in
@@ -664,11 +1003,18 @@ check_checkout() {
 }
 
 check_interpreter() {
-  if [ -x "$VENV_PY" ]; then
-    doctor_ok "解释器" "$VENV_PY"
-  else
+  if [ ! -x "$VENV_PY" ]; then
     doctor_fail "解释器" "不可执行: $VENV_PY" \
       "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'"
+    return 0
+  fi
+  local _v=""
+  _v="$(py_pin_version_of "$VENV_PY")"
+  if [ "$_v" = "$PY_PIN_VERSION" ]; then
+    doctor_ok "解释器" "$VENV_PY（Python $_v）"
+  else
+    doctor_fail "解释器" "自报「${_v:-取不到版本}」≠ pin Python $PY_PIN_VERSION（实例与声明不符）" \
+      "rm -rf '$APP_DIR/.venv' 后重跑 bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'"
   fi
 }
 
@@ -999,27 +1345,81 @@ stage_repository() {
 }
 
 # ── 3 interpreter ─────────────────────────────────────────────────────
+# 来源顺序见「解释器来源」段：FLUTE_PYTHON → 牧羊人 install.json → 自己的内置包 → 自取。
+# 无论来源是谁，**venv 永远建在 $APP_DIR/.venv**，建完必须自证 Python $PY_PIN_VERSION
+#（「解释器存在 ≠ 版本对」—— 装出一个版本不符的实例比装不上更难查）。
 stage_interpreter() {
-  if [ "$DRY_RUN" -eq 1 ]; then
-    dry_skip "在 $APP_DIR/.venv 建解释器（自取 uv + Python $PY_PIN 优先，兜底 python3 -m venv）"
+  if [ -x "$VENV_PY" ]; then
+    local _old=""
+    _old="$(py_pin_version_of "$VENV_PY")"
+    if [ "$_old" != "$PY_PIN_VERSION" ]; then
+      printf '⛔ 既有解释器版本不符：%s 自报「%s」，pin 要求 Python %s\n' \
+        "$VENV_PY" "${_old:-取不到版本}" "$PY_PIN_VERSION" >&2
+      printf '   ➜ 重建：rm -rf %s 后重跑本安装器\n' "$APP_DIR/.venv" >&2
+      return 1
+    fi
+    printf '   ℹ️  复用既有解释器: %s（Python %s）\n' "$VENV_PY" "$_old"
     return 0
   fi
-  if [ -x "$VENV_PY" ]; then
-    printf '   ℹ️  复用既有解释器: %s\n' "$VENV_PY"
+  local _rc=0
+  resolve_interpreter || _rc=$?
+  if [ "$_rc" -eq 2 ]; then return 1; fi     # 显式指定但不可用 ⇒ 已报错，必须失败
+  if [ "$_rc" -eq 1 ]; then                  # ④ 回落：自取 uv + uv python install
+    if [ "$DRY_RUN" -eq 1 ]; then
+      dry_skip "在 $APP_DIR/.venv 建解释器（自取 uv + uv python install $PY_PIN；需网络）"
+      return 0
+    fi
+    mkdir -p "$FLUTE_HOME"
+    ensure_uv_once || return 1
+    bootstrap_python || return 1
+    run_in_dir "$APP_DIR" "uv venv（Python $PY_PIN）" "$UV_CMD" venv --python "$PY_PATH" "$APP_DIR/.venv" || return 1
+    FLUTE_PY_SOURCE="uv-managed"
+    _assert_venv_pin || return 1
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    dry_skip "用 $FLUTE_PY_SOURCE 的解释器建 $APP_DIR/.venv（Python $PY_PIN_VERSION）"
     return 0
   fi
   mkdir -p "$FLUTE_HOME"
-  if ensure_uv_once; then
-    bootstrap_python || return 1
-    run_in_dir "$APP_DIR" "uv venv（Python $PY_PIN）" "$UV_CMD" venv --python "$PY_PATH" "$APP_DIR/.venv" || return 1
-    return 0
+  if [ "$FLUTE_PY_SOURCE" = "bundle" ]; then
+    flute_bundle_install "$FLUTE_BUNDLE_WANTED" python || return 1
+  elif [ "$FLUTE_PY_SOURCE" = "shepherd" ]; then
+    # 解释器是借的，uv 与**离线依赖材料**仍取牧笛自己的（有内置包就走内置包）：
+    #   · 牧羊人的 cache 里可能是别的 websockets 版本，离线解析会漂
+    #   · 没有内置包 ⇒ 只用借来的解释器，依赖交给阶段 4 的 cache / 联网判定
+    local _ownb=""
+    _ownb="$(flute_bundle_candidate)"
+    if [ -n "$_ownb" ]; then
+      flute_bundle_install "$_ownb" tools || return 1
+      FLUTE_UV_HINT="$FLUTE_HOME/tools/$UV_ENTRY/uv"
+      FLUTE_CACHE_HINT="$FLUTE_HOME/tools/uv-cache"
+    fi
   fi
-  # 兜底路径依赖 ensurepip（Debian/Ubuntu 拆在 python3-venv 包里）。Python 的英文报错
-  # 原样保留（要用户自己看懂「哪一条 apt」），但**追加一行**可复制的修复指引。
-  if ! run "python3 -m venv" python3 -m venv "$APP_DIR/.venv"; then
+  if ensure_uv_once; then
+    run_in_dir "$APP_DIR" "uv venv（Python $PY_PIN_VERSION）" \
+      "$UV_CMD" venv --python "$FLUTE_PY_PATH" "$APP_DIR/.venv" || return 1
+  elif ! run "$FLUTE_PY_PATH -m venv" "$FLUTE_PY_PATH" -m venv "$APP_DIR/.venv"; then
+    # 兜底路径依赖 ensurepip（Debian/Ubuntu 拆在 python3-venv 包里）。Python 的英文报错
+    # 原样保留（要用户自己看懂「哪一条 apt」），但**追加一行**可复制的修复指引。
     printf '   ➜ 修复: %s\n' "$(venv_fix_hint)" >&2
     return 1
   fi
+  _assert_venv_pin || return 1
+  return 0
+}
+
+# 建完必须自证：venv 里的解释器版本 == pin
+_assert_venv_pin() {
+  local _v=""
+  _v="$(py_pin_version_of "$VENV_PY")"
+  if [ "$_v" != "$PY_PIN_VERSION" ]; then
+    printf '⛔ venv 解释器自证不符：%s 自报「%s」，pin 要求 Python %s\n' \
+      "$VENV_PY" "${_v:-取不到版本}" "$PY_PIN_VERSION" >&2
+    return 1
+  fi
+  printf '   ✅ 解释器就绪：%s（Python %s · 来源 %s）\n' "$VENV_PY" "$_v" "${FLUTE_PY_SOURCE:-既有}"
+  return 0
 }
 
 venv_fix_hint() {
@@ -1028,16 +1428,51 @@ venv_fix_hint() {
 
 # ── 4 dependencies ────────────────────────────────────────────────────
 # 只装仓库里的 requirements.txt（版本单一真源在本仓，不在脚本里另抄）。
+# 离线优先：手上有 uv cache（牧羊人的 / 自己内置包的）就**只**用 `--offline`；
+# 失败即失败 —— **绝不静默联网**（设计 §11：宁可失败，也不悄悄下载）。要联网必须显式
+# `FLUTE_DEPS_ONLINE=1`。
 stage_dependencies() {
   local req="$APP_DIR/requirements.txt"
-  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "按 $req 装依赖（websockets）"; return 0; fi
+  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "按 $req 装依赖（websockets；有 uv cache 则 --offline）"; return 0; fi
   if [ ! -f "$req" ]; then
     printf '⛔ 检出里缺 requirements.txt: %s\n' "$req" >&2
     return 1
   fi
-  # 安装器选择：uv 优先（本机已有 / 自取到私有 store 都算），venv 自带 pip 兜底。
-  # 这里必须再解析一次 uv：幂等重跑时阶段 3 早退（解释器已存在），$UV_CMD 可能还是空的。
-  if ensure_uv_once; then
+  # 幂等重跑时阶段 3 早退 ⇒ 这里补一次来源探测（只读；否则 uv cache 无从得知）
+  if [ -z "${FLUTE_CACHE_HINT:-}${SHEPHERD_CACHE:-}" ]; then
+    shepherd_probe >/dev/null 2>&1 || true
+    [ -z "${FLUTE_CACHE_HINT:-}" ] && [ -d "$FLUTE_HOME/tools/uv-cache" ] && FLUTE_CACHE_HINT="$FLUTE_HOME/tools/uv-cache"
+  fi
+  local -a caches=()
+  local _n=0 _cache="" _ok=0
+  mapfile -t caches < <(uv_cache_candidates)
+  _n="${#caches[@]}"
+  if [ "$FLUTE_DEPS_ONLINE" = "1" ]; then
+    printf '   ℹ️  FLUTE_DEPS_ONLINE=1 ⇒ 显式改走联网安装（不使用 uv cache）\n'
+    _n=0
+  fi
+  if [ "$_n" -gt 0 ] && ensure_uv_once; then
+    for _cache in "${caches[@]}"; do
+      printf '   ⏳ 离线装依赖（--offline · cache=%s）… ' "$_cache"
+      if UV_CACHE_DIR="$_cache" UV_OFFLINE=1 "$UV_CMD" pip install --quiet --offline \
+          --python "$VENV_PY" -r "$req" >>"$LOG" 2>&1; then
+        printf '✅\n'
+        _ok=1
+        printf '   ℹ️  依赖全部来自本地 uv cache（零网络请求）\n'
+        break
+      fi
+      printf '↷ cache 不满足，换下一个\n'
+    done
+    if [ "$_ok" -ne 1 ]; then
+      printf '⛔ 离线依赖解析失败：%s 在可用的 uv cache 下装不上 —— 这是**刻意**失败（不静默联网）\n' "$req" >&2
+      printf '   ➜ 常见原因：cache 与 requirements.txt 漂移（改了依赖没重建内置包）\n' >&2
+      printf '   ➜ 修复：bash scripts/bundle/build.sh --pin 重建内置包；或显式联网：FLUTE_DEPS_ONLINE=1 重跑\n' >&2
+      printf '   日志: %s\n' "$LOG" >&2
+      return 1
+    fi
+  elif ensure_uv_once; then
+    # 手上没有任何 cache ⇒ 只能联网（**明说**，不是静默）
+    printf '   ℹ️  无可用 uv cache ⇒ 联网装依赖（uv pip install）\n'
     run_in_dir "$APP_DIR" "uv pip install -r requirements.txt" \
       "$UV_CMD" pip install --quiet --python "$VENV_PY" -r "$req" || {
       printf '⛔ 依赖安装失败：uv pip install 未通过（日志: %s）\n' "$LOG" >&2

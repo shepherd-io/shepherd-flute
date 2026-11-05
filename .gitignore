@@ -17,3 +17,9 @@ __pycache__/
 
 # Redline 私有词表（分层设计：通用层随脚本分发，私有层外置不提交）
 scripts/redline-private.patterns
+
+# 内置运行时 bundle 的构建缓存与产物
+#   · 产物几十 MB（Python 36 MB + uv 5 MB + cache）—— 不进 git，随 release 上传；
+#   · 摘要（scripts/bundle/bundle.sha256）**要**提交：安装器的摘要闸门取它。
+.bundle-cache/
+dist/shepherd-flute-bundle-*

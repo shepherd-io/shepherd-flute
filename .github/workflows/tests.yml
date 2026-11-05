@@ -7,8 +7,10 @@ name: Tests
 #   刻意**不加** paths-ignore: 有用例真读 docs/ 与 README（tests/test_log_convention.py），
 #   文档改动同样可能让测试变红 —— 「文档改动跳过测试」会漏掉这一类。
 #
-#   版本矩阵只放 3.12（整套全绿，258 项）。扩矩阵是加法（改一行），但每个版本
-#   都要先有干净环境下的全绿记录，免得门禁间歇性红；故先留一格。
+#   版本矩阵**双跑** 3.12 与 3.14.7（runtime pin，见 scripts/install.sh 的 PY_PIN）：
+#   · 3.14.7 = 解释器 pin（牧笛装出来的实例就是这个版本）；
+#   · 3.12   = 旧版本兼容面，保留到「3.14.7 上整套全绿」的 CI 记录落袋后再删
+#     （删之前先在对应卡片评论里留取证；本地已跑过 296 passed / 4 skipped）。
 
 on:
   push:
@@ -31,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12"]
+        python-version: ["3.12", "3.14.7"]
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
