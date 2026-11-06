@@ -74,6 +74,8 @@
 #   退出码：无 FAIL ⇒ 0；有 FAIL ⇒ 1。
 #   检查项：检出 / 解释器 / 运行期依赖 / 数据目录 / 管理令牌 / 服务单元 /
 #           服务状态 / 端口连通 / API 探活（GET /api/v1/protocol 期望 200）
+#   管理令牌（.admin_token）由服务**初次启动**生成 ⇒ 只有「运行态检查确实执行了且本单元
+#   active」时缺席才算 FAIL；`--no-enable` 下只 skip，「还没起过」只 WARN —— 派生现象不冒充缺陷。
 #
 # 环境变量
 #   FLUTE_HOME              产地根（默认 $HOME/.shepherd-flute）
@@ -978,6 +980,11 @@ EOF
 # 只读：不改任何文件、不落任何值（令牌只报「在不在 / 权限对不对」，**绝不打印内容**）。
 DOCTOR_FAILS=0
 DOCTOR_WARNS=0
+#: 运行态检查是否**实际执行**（1=执行；0=本轮明确不跑）。
+#: 安装期 `--no-enable`（只落单元、不启动）与「无用户级 systemd」都置 0；`doctor` 自检恒 1。
+#: 用途：令牌这种「服务端首启才生成」的**派生现象**，只有运行态检查真跑了、且本单元确实
+#: active 时缺席才算 FAIL —— 否则同一段输出会自相矛盾（[skip] 运行态检查 + [FAIL] 服务在跑却缺令牌）。
+DOCTOR_LIVE=1
 
 doctor_ok()   { printf '[OK]   %s — %s\n' "$1" "$2"; }
 doctor_warn() {
@@ -1059,9 +1066,12 @@ check_data() {
 check_token() {
   local f="$APP_DIR/.admin_token"
   if [ ! -f "$f" ]; then
-    # 令牌由**服务端首次启动**生成 ⇒ 「没起过服务」会让它必然缺席。
-    # 这是派生现象、不是独立缺陷：服务在跑却缺令牌才算 FAIL，否则只 WARN。
-    if unit_is_active; then
+    # 令牌由**服务端首次启动**生成 ⇒ 「没起过服务」会让它必然缺席：这是派生现象、
+    # 不是独立缺陷。判据（缺一不可）：运行态检查**确实执行** 且 本单元 active，
+    # 缺席才算 FAIL；本轮不跑运行态检查 ⇒ skip，「还没起过」⇒ WARN，都不报 FAIL。
+    if [ "$DOCTOR_LIVE" -eq 0 ]; then
+      printf '[skip] 管理令牌 — 缺 %s（本轮未启动服务：--no-enable ⇒ 服务端首启时生成）\n' "$f"
+    elif unit_is_active; then
       doctor_fail "管理令牌" "服务在跑却缺 $f（服务端启动时该生成它）" \
         "journalctl --user -u $UNIT_NAME.service -n 50 --no-pager"
     else
@@ -1567,6 +1577,9 @@ stage_verify() {
   fi
   printf '\n'
   doctor_header
+  # 运行态检查「实际执行了吗」——决定派生现象（令牌等）能否升格为 FAIL。
+  # --no-enable / 无用户级 systemd ⇒ 本轮不跑运行态检查 ⇒ 一律不判 FAIL。
+  if [ "$ENABLE" -eq 1 ]; then DOCTOR_LIVE=1; else DOCTOR_LIVE=0; fi
   doctor_static
   if [ "$ENABLE" -eq 1 ]; then
     doctor_running
