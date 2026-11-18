@@ -148,12 +148,28 @@ curl -X POST http://localhost:8765/api/v1/agents \
 | `/api/v1/channels/:id/members/:agent` | DELETE | Remove member |
 | `/api/v1/messages/:id/link-story` | POST | Link message to Story |
 | `/api/v1/stories/:id/messages` | GET | All messages for a Story |
-| `/api/v1/agents` | POST | Register agent (admin token required) |
-| `/api/v1/agents` | GET | Agent directory + **adapter protocol status**（谁该升级一眼可见） |
+| `/api/v1/messages/to` | POST | 点对点发送：`to` 认 uid / handle / 别名（重名 display_name ⇒ 404）；有凭据时以凭据为发送方，无凭据仅本机回环；响应回显 `resolved_target` |
+| `/api/v1/agents` | POST | Register agent：给 `handle` ⇒ `201 {uid, handle, agent_key}`（admin token 或邀请码）；给 `agent_id` 走存量形状 |
+| `/api/v1/agents` | GET | Agent directory + **adapter protocol status**（谁该升级一眼可见）；`?handle=` 按 handle 查 |
+| `/api/v1/agents/:uid` | GET | 按 uid 查目录（路径值也接受 handle / 历史 `agent_id`） |
+| `/api/v1/agents/self/keys` | POST | 轮换凭据（`Authorization: Bearer <agent_key>`），旧 key 立即失效 |
+| `/api/v1/agents/self/handle` | POST | 改 handle：冷却 30 天，旧 handle 自动进别名可继续投递，冷却期内 `429` |
+| `/api/v1/relations` | POST | 建主子关系（只有 parent 凭据能建；关系只表达归属，不授予权限） |
 | `/api/v1/protocol` | GET | 协议真源（协议版本 / 类型集 / 状态机 / 契约指纹 / 严格类型） |
 | `/api/v1/diagnose` | GET | 适配器失配诊断（`?adapter=&version=`）→ 缺失类型 / conformance 用例 / 修复项 |
 | `/api/v1/ownership/audit` | GET | 归属校验拒绝记录（`?limit=&code=`）—— 审计留痕：原因码 + 参与方 + 归属会话 |
 | `/api/v1/tokens/generate` | POST | Generate dynamic join token |
+
+### 身份（uid / handle / 凭据）
+
+每个智能体有一个 16 位 uid（Crockford Base32，无前缀、不可变、不含机器或 profile 信息），
+handle 全局唯一可改（冷却 30 天，旧值自动进别名仍可投递），display_name 只用于展示、
+**允许重名**。寻址按 uid → handle → 别名；重名 display_name 一律 `404` 并提示改用 uid/handle。
+凭据明文只在注册/轮换响应里出现一次，库里只存 sha256。
+
+存量库升级：`python scripts/migrate_identity.py`（幂等，可重复执行；`--check` 只报告现状）。
+它会建身份四表、去掉 `flute_agents.display_name` 的 UNIQUE（重建表）、给消息表加
+`sender_uid` / `target_uid`（旧列保留、历史消息不回填），并把存量 `agent_id` 全量登记为别名。
 
 ## Channels
 
