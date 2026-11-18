@@ -1091,8 +1091,26 @@ class FluteHandler(BaseHTTPRequestHandler):
         return self.headers.get("Authorization", "").replace("Bearer ", "").strip()
 
     def _is_loopback(self) -> bool:
-        """本机回环？—— 无凭据兼容路径的**唯一**准入判据（真源 §七.2）。"""
-        return self.client_address[0] in ("127.0.0.1", "::1", "localhost")
+        """本机回环？—— 无凭据兼容路径的**唯一**准入判据（真源 §七.2）。
+
+        反向代理会改写 `client_address`：nginx 后面所有请求都长成 127.0.0.1，
+        直接信它就等于把公网当本机（门口没锁）。代理同时会注入
+        `X-Real-IP` / `X-Forwarded-For`（客户端自带的同名字段被 nginx 覆盖），
+        因此：**源地址是回环、且没有任何代理头**，才算「真的在本机直连」。
+
+        直连 `127.0.0.1:8765` 的调用不带这些头 ⇒ 兼容路径照旧；
+        经代理来的请求一定带头 ⇒ 必须带凭据。
+        """
+        if self.client_address[0] not in ("127.0.0.1", "::1", "localhost"):
+            return False
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            return True
+        for name in ("X-Real-IP", "X-Forwarded-For", "Forwarded"):
+            value = headers.get(name)
+            if value and value.strip():
+                return False
+        return True
 
     def _principal(self) -> dict:
         """解析请求方身份。返回：

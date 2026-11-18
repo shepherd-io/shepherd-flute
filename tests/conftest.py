@@ -52,11 +52,13 @@ class FluteClient:
     def __init__(self, base: str):
         self.base = base.rstrip("/")
 
-    def _request(self, method, path, body=None, token=None):
+    def _request(self, method, path, body=None, token=None, headers=None):
         url = f"{self.base}/api/v1{path}"
         data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
         req.add_header("Content-Type", "application/json")
+        for name, value in (headers or {}).items():
+            req.add_header(name, value)
         if token:
             req.add_header("Authorization", f"Bearer {token}")
         try:
@@ -70,8 +72,8 @@ class FluteClient:
             except json.JSONDecodeError:
                 return e.code, {"_raw": raw.decode("utf-8", "replace")}
 
-    def post(self, path, body=None, token=None):
-        return self._request("POST", path, body, token)
+    def post(self, path, body=None, token=None, headers=None):
+        return self._request("POST", path, body, token, headers=headers)
 
     def get(self, path, token=None):
         return self._request("GET", path, None, token)

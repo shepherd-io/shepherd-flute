@@ -264,6 +264,31 @@ def test_unauthenticated_public_request_is_401_but_loopback_still_works(inst):
     assert forged is None, "未知 sender 不得再被自动登记"
 
 
+def test_unauthenticated_request_behind_reverse_proxy_is_401(inst):
+    """经反向代理进来的请求，源地址是回环也不算「本机」—— 否则 nginx 一挂等于门口没锁。"""
+    _, a = _register(inst, "px-a", "代理甲")
+    _, b = _register(inst, "px-b", "代理乙")
+    body = {"from": a["uid"], "to": b["uid"], "content": "经代理无凭据", "type": "chat"}
+
+    status, data = inst.client.post(
+        "/messages/to", body, headers={"X-Real-IP": "203.0.113.7"})
+    assert status == 401, data
+
+    status, data = inst.client.post(
+        "/messages/to", body, headers={"X-Forwarded-For": "203.0.113.7"})
+    assert status == 401, data
+
+    # 带凭据则照常放行（代理头不再影响授权判定）
+    status, data = inst.client.post(
+        "/messages/to", body, headers={"X-Real-IP": "203.0.113.7"},
+        token=a["agent_key"])
+    assert status == 201, data
+
+    # 直连（无代理头）的兼容路径不受影响
+    status, data = inst.client.post("/messages/to", body)
+    assert status == 201, data
+
+
 # ═══════════════════════════════════════════════════════════════
 #  6 · 凭据只落哈希
 # ═══════════════════════════════════════════════════════════════
