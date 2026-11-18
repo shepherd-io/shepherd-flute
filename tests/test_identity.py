@@ -560,3 +560,162 @@ def test_credential_wins_over_body_sender(inst):
     assert row["sender"] == real["uid"]
     assert row["sender_uid"] == real["uid"]
     assert row["target_uid"] == other["uid"]
+
+
+# ═══════════════════════════════════════════════════════════════
+#  10 · 注册「接管」语义：legacy_id 已存在 ⇒ 接管而不新建
+#      （重复注册必须幂等，不许一个智能体两套身份）
+# ═══════════════════════════════════════════════════════════════
+
+def _count_accounts(inst) -> int:
+    conn = inst.db()
+    try:
+        return int(conn.execute("SELECT COUNT(*) AS n FROM agent_accounts").fetchone()["n"])
+    finally:
+        conn.close()
+
+
+def _key_count(inst, uid: str) -> int:
+    conn = inst.db()
+    try:
+        return int(conn.execute("SELECT COUNT(*) AS n FROM agent_keys WHERE uid = ?",
+                                (uid,)).fetchone()["n"])
+    finally:
+        conn.close()
+
+
+def _adopt(inst, legacy_id, handle="", display_name="老羊", token=None):
+    body = {"legacy_id": legacy_id, "display_name": display_name}
+    if handle:
+        body["handle"] = handle
+    return inst.client.post("/agents", body, token=token)
+
+
+def _backfill(inst, agent_id, display_name="老羊"):
+    """复现服务启动时 `backfill_legacy_agents()` 的产物：账号 + 别名，**没有 key**。"""
+    status, reg = _register_legacy(inst, agent_id, display_name)
+    assert status == 201, reg
+    assert _key_count(inst, reg["uid"]) == 0, "回填出来的账号不该自带 agent_key"
+    return reg
+
+
+def test_legacy_id_adoption_does_not_create_second_account(inst_with_invite):
+    """回填账号 + 首次注册 ⇒ 接管：**账号总数不变**、uid 是回填那个、新 key 可用。"""
+    legacy = _backfill(inst_with_invite, "shepherd:laoyang-adopt")
+    before = _count_accounts(inst_with_invite)
+
+    status, adopted = _adopt(inst_with_invite, "shepherd:laoyang-adopt",
+                             handle="laoyang-adopt-a", token="invite-abc-123")
+    assert status == 201, adopted
+    assert adopted.get("adopted") is True, adopted
+    assert adopted["uid"] == legacy["uid"], "接管必须复用既有 uid"
+    assert adopted["handle"] == "shepherd-laoyang-adopt", "接管不改既有 handle"
+    assert adopted["agent_key"].startswith("flute_ak_")
+    assert _count_accounts(inst_with_invite) == before, "接管不得新增账号"
+
+    # 接管后拿新 key 查目录 ⇒ 200
+    status, me = inst_with_invite.client.get(f"/agents/{legacy['uid']}",
+                                             token=adopted["agent_key"])
+    assert status == 200, me
+    assert me["uid"] == legacy["uid"] and me["handle"] == "shepherd-laoyang-adopt"
+
+    # 旧 `shepherd:<profile>` 地址仍可达（别名不受接管影响）
+    _, sender = _register(inst_with_invite, "adopt-peer", "邻居", token="invite-abc-123")
+    status, data = _send(inst_with_invite,
+                         {"to": "shepherd:laoyang-adopt", "content": "老地址",
+                          "type": "chat"},
+                         token=sender["agent_key"])
+    assert status == 201, data
+    assert data["resolved_target"] == legacy["uid"]
+
+
+def test_second_adoption_of_claimed_identity_is_403(inst_with_invite):
+    """同一 legacy_id 再接管一次（已有 key）⇒ 403，且**没有副作用**。"""
+    legacy = _backfill(inst_with_invite, "shepherd:claimed")
+    status, first = _adopt(inst_with_invite, "shepherd:claimed",
+                           handle="claimed-a", token="invite-abc-123")
+    assert status == 201, first
+
+    status, data = _adopt(inst_with_invite, "shepherd:claimed",
+                          handle="claimed-b", token="invite-abc-123")
+    assert status == 403, data
+    assert data["code"] == "identity_already_claimed"
+    blob = json.dumps(data, ensure_ascii=False)
+    assert "管理员" in blob and "凭据" in blob, f"文案要说清「接管需管理员」：{data}"
+
+    # 被拒的接管没动过任何东西：账号数、凭据数不变，首把 key 仍可用
+    assert _count_accounts(inst_with_invite) == 1
+    assert _key_count(inst_with_invite, legacy["uid"]) == 1
+    status, me = inst_with_invite.client.get(f"/agents/{legacy['uid']}",
+                                             token=first["agent_key"])
+    assert status == 200, me
+
+
+def test_adoption_from_public_source_with_invite_only_is_403(inst_with_invite):
+    """公网来源 + 仅邀请码 ⇒ 403（邀请码不能从外网接管别人的身份）。"""
+    legacy = _backfill(inst_with_invite, "shepherd:publichost")
+
+    ip = _non_loopback_ip()
+    if not ip:
+        pytest.skip("本机没有非回环 IPv4，无法模拟公网来源")
+    port = int(inst_with_invite.base.rsplit(":", 1)[1])
+    public = FluteClient(f"http://{ip}:{port}")
+    status, data = public.post(
+        "/agents",
+        {"legacy_id": "shepherd:publichost", "handle": "publichost-a",
+         "display_name": "公网羊"},
+        token="invite-abc-123")
+    assert status == 403, data
+    assert data["code"] == "adoption_requires_admin"
+    assert _key_count(inst_with_invite, legacy["uid"]) == 0, "被拒的接管不得签发凭据"
+
+
+def test_legacy_id_with_foreign_handle_prefix_is_400(inst_with_invite):
+    """拿 `shepherd:muyangren` 却要 `other-agent-a` ⇒ 400（身份混淆守卫）。"""
+    status, data = _adopt(inst_with_invite, "shepherd:muyangren",
+                          handle="other-agent-a", token="invite-abc-123")
+    assert status == 400, data
+    blob = json.dumps(data, ensure_ascii=False)
+    assert "other-agent-a" in blob and "muyangren" in blob, blob
+    assert _count_accounts(inst_with_invite) == 0, "400 不该留下任何账号"
+
+
+def test_legacy_id_without_backfill_account_creates_normally(inst_with_invite):
+    """没有回填账号 ⇒ 走原有新建路径，响应里没有 `adopted`。"""
+    before = _count_accounts(inst_with_invite)
+    status, reg = _adopt(inst_with_invite, "shepherd:brand-new", handle="brand-new-a",
+                         display_name="新羊", token="invite-abc-123")
+    assert status == 201, reg
+    assert "adopted" not in reg, f"新建路径不该带 adopted：{reg}"
+    assert reg["handle"] == "brand-new-a"
+    assert _count_accounts(inst_with_invite) == before + 1
+
+
+def test_admin_can_adopt_claimed_identity_and_old_key_dies(inst_with_invite):
+    """已签过 key 的身份：邀请码 403，管理员接管放行且旧 key 立即失效。"""
+    legacy = _backfill(inst_with_invite, "shepherd:admin-takeover")
+    status, first = _adopt(inst_with_invite, "shepherd:admin-takeover",
+                           handle="admin-takeover-a", token="invite-abc-123")
+    assert status == 201, first
+    old_key = first["agent_key"]
+
+    status, second = _adopt(inst_with_invite, "shepherd:admin-takeover",
+                            display_name="老羊", token=inst_with_invite.admin_token)
+    assert status == 201, second
+    assert second["adopted"] is True and second["uid"] == legacy["uid"]
+    assert second["agent_key"] != old_key
+    assert _key_count(inst_with_invite, legacy["uid"]) == 1, "接管后只留一把 key"
+
+    # 旧 key 立即失效
+    _, peer = _register(inst_with_invite, "takeover-peer", "邻居", token="invite-abc-123")
+    status, data = _send(inst_with_invite,
+                         {"to": peer["uid"], "content": "旧钥匙", "type": "chat"},
+                         token=old_key)
+    assert status == 401, data
+
+    # 新 key 可用
+    status, me = inst_with_invite.client.get(f"/agents/{legacy['uid']}",
+                                             token=second["agent_key"])
+    assert status == 200, me
+    assert _count_accounts(inst_with_invite) == 2, "管理员接管同样不许新建账号"
+

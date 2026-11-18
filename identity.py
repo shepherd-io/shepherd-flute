@@ -112,6 +112,44 @@ def handle_from_legacy_id(agent_id: str) -> str:
     return slug[:32].strip("-") or "agent"
 
 
+def legacy_handle_prefixes(agent_id: str) -> tuple:
+    """存量 `agent_id` 自带的 handle 前缀（**接管**守卫用）。
+
+    `shepherd:muyangren` ⇒ `("muyangren", "shepherd-muyangren")`：
+    第一项是 profile 名（客户端注册的 handle 形如 `muyangren-a`），
+    第二项是 backfill 出来的 handle（`shepherd-muyangren`）。
+
+    只用于「拿 A 的旧身份要 B 的名字」这种混淆守卫 —— 它**不是**鉴权边界，
+    鉴权看凭据（邀请码 / admin token / 该账号是否已有 key）。
+    """
+    raw = (agent_id or "").strip().lower()
+    if not raw:
+        return ()
+    candidates = [raw.rsplit(":", 1)[-1], handle_from_legacy_id(raw)]
+    prefixes = []
+    for item in candidates:
+        slug = re.sub(r"[^a-z0-9]+", "-", item or "").strip("-")
+        if slug and slug not in prefixes:
+            prefixes.append(slug)
+    return tuple(prefixes)
+
+
+def handle_matches_legacy_id(handle: str, agent_id: str) -> bool:
+    """`handle` 是否属于 `agent_id` 这个存量身份。
+
+    判据：等于某个前缀，或以 `<前缀>-` 开头（`muyangren-a` / `shepherd-muyangren`
+    都算 `shepherd:muyangren` 自己的名字；`other-agent-a` 不算）。
+    """
+    try:
+        normalized = normalize_handle(handle)
+    except InvalidHandle:
+        return False
+    for prefix in legacy_handle_prefixes(agent_id):
+        if normalized == prefix or normalized.startswith(prefix + "-"):
+            return True
+    return False
+
+
 # ── agent_key ──────────────────────────────────────────────────────
 #: 明文前缀只为**一眼看出类型**（与 uid「不加前缀」不矛盾：前缀属于凭据，不属于地址）
 AGENT_KEY_PREFIX = "flute_ak_"
@@ -140,6 +178,6 @@ __all__ = [
     "UID_ALPHABET", "UID_LENGTH", "UID_PATTERN", "UID_SPACE",
     "InvalidUID", "new_uid", "normalize_uid", "is_uid", "format_uid",
     "HANDLE_PATTERN", "InvalidHandle", "normalize_handle", "is_handle",
-    "handle_from_legacy_id",
+    "handle_from_legacy_id", "legacy_handle_prefixes", "handle_matches_legacy_id",
     "AGENT_KEY_PREFIX", "new_agent_key", "hash_agent_key", "looks_like_agent_key",
 ]

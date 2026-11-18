@@ -1780,9 +1780,13 @@ class FluteHandler(BaseHTTPRequestHandler):
     def _register_agent(self, body):
         """注册智能体（真源 §六）。
 
-        两条通道，同一入口：
+        三条通道，同一入口：
           · **新路径**（给 `handle`）：`{handle, display_name, framework}`
             → `201 {uid, handle, agent_key}`（明文 key 只在这里出现一次）
+          · **接管路径**（给 `legacy_id`）：`{legacy_id, handle?, display_name}`
+            → 该 `legacy_id` 已有账号 ⇒ **不新建**，轮换凭据并返回
+            `201 {uid, handle, agent_key, adopted: true}`
+            （重复注册由此变成幂等 —— 不会再有「一个智能体两套身份」）
           · **存量路径**（给 `agent_id`，老调用方）：行为与形状不变，额外落一个账号 +
             别名（过渡期双写），响应**追加** `uid` / `handle`（旧键逐字不动）
 
@@ -1800,6 +1804,10 @@ class FluteHandler(BaseHTTPRequestHandler):
                 403, "Admin token or invite code required. Use Authorization: Bearer ***")
 
         handle_raw = str(body.get("handle") or "").strip()
+        legacy_id = str(body.get("legacy_id") or "").strip()
+        if legacy_id:
+            return self._register_with_legacy_id(
+                body, legacy_id, handle_raw, is_admin=is_admin)
         if handle_raw:
             return self._register_account(body, handle_raw)
 
@@ -1860,6 +1868,110 @@ class FluteHandler(BaseHTTPRequestHandler):
         return self._send_json(response, 201)
 
     # ── v5.0: POST /api/v1/agents（handle 路径）─────────────
+    def _register_with_legacy_id(self, body, legacy_id, handle_raw, *, is_admin):
+        """带 `legacy_id` 的注册：**能解析到既有账号就接管，不新建**（幂等注册）。
+
+        为什么需要它：存量 `shepherd:<profile>` 由 `backfill_legacy_agents()` 先建了
+        账号（handle=`shepherd-<profile>`，**没有 key**）。客户端首次注册若直接走新建，
+        同一个智能体会得到第二套身份（别名指旧的、`agent.json` 指新的）。
+        接管把这条路径折成幂等：**解析得到就永远不产生第二个账号**。
+
+        鉴权边界（真源 §六「接管」）：
+
+          · 回环来源 **且** 该账号尚无任何 key ⇒ 邀请码即可接管（装机首启的常态）
+          · 公网来源，或该账号已有 key ⇒ 必须 `admin token`；只有邀请码 ⇒ 403
+          · 已有 key 的账号不再被「顺手」接管（否则任何人都能把在线身份挤下线）
+
+        名字守卫：`handle` 必须是该存量身份自己的名字（等于 `muyangren(-…)` 或
+        `shepherd-muyangren(-…)`）；拿 `shepherd:muyangren` 却要 `other-agent-a`
+        ⇒ 400。它防的是身份混淆，**不是**鉴权 —— 鉴权看凭据。
+        """
+        if handle_raw and not identity.handle_matches_legacy_id(handle_raw, legacy_id):
+            accepted = " / ".join(identity.legacy_handle_prefixes(legacy_id)) or "（无）"
+            return self._send_error(
+                400,
+                f"handle '{handle_raw}' 与 legacy_id '{legacy_id}' 不是同一个身份"
+                f"（该存量身份只接受：{accepted}，或 '<前缀>-…'）",
+            )
+
+        uid = accounts.uid_for_agent_id(legacy_id)
+        account = accounts.get_by_uid(uid) if uid else None
+        if not account:
+            # 解析不到 ⇒ 走原有新建路径（handle 冲突仍然 409）。
+            if not handle_raw:
+                return self._send_error(
+                    400,
+                    f"legacy_id '{legacy_id}' 解析不到既有账号；要新建请同时给 handle",
+                )
+            return self._register_account(body, handle_raw)
+
+        has_key = accounts.count_keys(account["uid"]) > 0
+        if not is_admin:
+            if has_key:
+                return self._send_json({
+                    "error": "该身份已有凭据，接管需管理员",
+                    "code": "identity_already_claimed",
+                    "uid": account["uid"],
+                    "handle": account["handle"],
+                    "hint": "已有 agent.json 的机器直接用既有凭据即可；"
+                            "确实要换客户端，请管理员用 admin token 接管（会轮换凭据）",
+                }, 403)
+            if not self._is_loopback():
+                return self._send_json({
+                    "error": "接管既有身份只允许「本机回环 + 邀请码」或「管理员凭据」",
+                    "code": "adoption_requires_admin",
+                    "uid": account["uid"],
+                    "handle": account["handle"],
+                    "hint": "公网来源请让管理员用 admin token 接管",
+                }, 403)
+
+        # 先补齐传输面（消息/连接仍以 agent_id 为键），**再**轮换凭据：
+        # 传输面失败时账号还没被动过，调用方可以原样重试。
+        try:
+            transport_id = self._ensure_transport_row(account)
+        except sqlite3.OperationalError as exc:
+            return self._db_write_conflict(exc, op="agents:register:adopt")
+
+        try:
+            agent_key = accounts.rotate_agent_key(account["uid"], label="adopt")
+        except sqlite3.OperationalError as exc:
+            return self._db_write_conflict(exc, op="agents:register:adopt")
+
+        _ws_out(f"[flute] Agent adopted: {account['handle']} uid={account['uid']} "
+                f"legacy_id={legacy_id} (key rotated, 未新建账号)")
+        return self._send_json({
+            "uid": account["uid"],
+            "handle": account["handle"],
+            "display_name": account["display_name"],
+            "framework": account.get("framework") or "",
+            "agent_id": transport_id,
+            "agent_key": agent_key,
+            "adopted": True,
+        }, 201)
+
+    def _ensure_transport_row(self, account) -> str:
+        """接管时保证账号有 `flute_agents` 行，返回其传输面 `agent_id`。
+
+        缺行就用 `agent_id = uid` 补一行：占位凭据与注册路径同口径（`agent_key:` 前缀
+        ＋ 随机串，**不可用**且唯一），真凭据只落 `agent_keys` 的哈希。
+        """
+        uid = account["uid"]
+        agent_id = accounts.agent_id_for_uid(uid)
+        if agent_id:
+            return agent_id
+        placeholder = "agent_key:unbound:" + secrets.token_hex(16)
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO flute_agents"
+                " (agent_id, display_name, framework, flute_token) VALUES (?, ?, ?, ?)",
+                (uid, account["display_name"], account.get("framework") or "", placeholder),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return uid
+
     def _register_account(self, body, handle_raw):
         """按 `handle` 注册一个账号，返回一次性明文 `agent_key`。"""
         display_name = str(body.get("display_name") or "").strip()
