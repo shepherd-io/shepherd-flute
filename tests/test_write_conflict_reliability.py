@@ -339,7 +339,10 @@ def test_register_write_conflict_is_not_reported_as_already_exists():
         status, data = client.register(agent_id, display, "test", token)
         assert status == 201, f"锁释放后注册应成功：{status} {data}"
         st, _ = client.send(AGENT_A, display, f"注册后可达-{next(_seq)}", "chat")
-        assert st in (201, 404), st   # 发送方未注册时也允许 404（本例只验注册面）
+        # v5.0：这个隔离实例里 AGENT_A **没注册过**（本用例只验注册面）。
+        # 身份重构后无凭据 + 未知发送方一律 401（自动登记已移除 —— 那是伪造口），
+        # 所以这里允许 201（既有的自动登记）/ 404 / 401。
+        assert st in (201, 404, 401), st
 
         # 二次注册（数据库可写）才是真正的「已存在」⇒ 仍是 409，语义没被冲掉
         status, data = client.register(agent_id, display, "test", token)

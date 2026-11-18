@@ -548,8 +548,16 @@ def test_all_gates_off_restores_the_legacy_envelope(conv_env_server):
     status, opened = client.send(AGENT_A, NAME_B, "开一条", "task")
     assert status == 201, opened
     conv = opened["conversation_id"]
+    # v5.0 身份层是**恒在**的（不是一道可摘除的光门）：
+    # 三道光门 off 时既有六个键逐字不变，另加三个身份键 —— 它们随协议生成，
+    # 不随 FLUTE_*_GATE 开关变化（真源 §六「响应回显 resolved_target」）。
     assert set(opened) == {"message_id", "status", "recipient", "recipient_online",
-                           "conversation_id", "dm"}, opened
+                           "conversation_id", "dm",
+                           "resolved_target", "resolved_target_handle", "sender_uid"}, opened
+    assert set(opened) - {"resolved_target", "resolved_target_handle", "sender_uid"} == {
+        "message_id", "status", "recipient", "recipient_online", "conversation_id", "dm"}, \
+        "光门关闭后既有键必须一个不多一个不少"
+    assert "conversation" not in opened, "光门 off 时不得追加会话回执（既有形状）"
 
     assert client.send(AGENT_B, NAME_A, "交付", "deliver",
                        conversation_id=conv)[0] == 201

@@ -95,10 +95,30 @@ def _capture_endpoint():
 
 
 def _run_cli(endpoint, *argv):
+    """跑 CLI 子进程。
+
+    HOME 指向空目录：CLI 会读 `~/.flute.yaml`，而开发机上的那份通常指向**另一台
+    服务实例**并带着那把实例的 token。带错 token 的请求在 v5.0 会被判 401
+    （「有凭据就只认凭据」——无效凭据不得静默降级成无凭据），本用例要验的是
+    CLI 发出的 body 与端到端幂等，不该被机器上的历史配置左右。
+    """
     env = dict(os.environ, FLUTE_ENDPOINT=endpoint)
     env.pop("FLUTE_TOKEN", None)
+    env["HOME"] = _cli_home()
     return subprocess.run([sys.executable, CLI, "send", *argv],
                           cwd=REPO_ROOT, env=env, capture_output=True, text=True)
+
+
+_CLI_HOME = None
+
+
+def _cli_home() -> str:
+    """一个没有 `.flute.yaml` 的干净 HOME（进程内复用）。"""
+    global _CLI_HOME
+    if _CLI_HOME is None:
+        import tempfile
+        _CLI_HOME = tempfile.mkdtemp(prefix="flute-cli-home-")
+    return _CLI_HOME
 
 
 # ═══════════════════════════════════════════════════════════════

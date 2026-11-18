@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""账号目录 · Agent account directory（身份表**唯一**的 SQL 出口）
+
+真源：shepherd-flow/docs/design/account-identity.md §三 / §五
+
+四张表，各司其职：
+
+    agent_accounts(uid PK, handle UNIQUE, display_name, framework, status)
+          ├── agent_keys(uid, key_hash)                     # 凭据：只存哈希
+          └── agent_relations(parent_uid, child_uid, relation)  # 归属：不是权限
+    agent_aliases(alias PK, uid)                            # 历史 id / 旧 handle
+
+三条纪律（照真源抄，别在这里加「聪明」的东西）：
+  1. **寻址只认 uid 与 handle**（`display_name` 允许重名，重名时拒发并提示改用 uid/handle）
+  2. **关系不参与鉴权** —— `agent_relations` 只表达归属，任何鉴权路径都不许读它
+  3. **凭据只落哈希** —— 明文只在注册/轮换的响应里出现一次
+
+为什么关系表不进鉴权：一旦读它做授权，「归属」和「授权」就重新耦合，
+删一条主子关系会连带改变可达性 —— 那正是这次要拆开的东西。
+"""
+
+import sqlite3
+
+import identity
+
+#: 关系取值目前只用于展示与统计（真源 §五）
+RELATION_KINDS = ("owner", "member", "delegate")
+
+#: handle 改名冷却（真源 §六：30 天）
+HANDLE_COOLDOWN_SECONDS = 30 * 24 * 3600
+
+#: uid 插入冲突重试次数（碰撞概率 ~1/1.2e24，重试只是把「理论不可能」写成可判读的失败）
+UID_INSERT_ATTEMPTS = 3
+
+
+# ══════════════════════════════════════════════════════════════════
+#  建表 / 迁移（幂等：可重复执行）
+# ══════════════════════════════════════════════════════════════════
+
+#: 身份四表 DDL。唯一真源 —— db.py 的 SCHEMA 里**不**再抄一份。
+IDENTITY_SCHEMA = """
+-- 账号：一个智能体一条；uid 不可变，handle 可改（冷却 30 天）
+-- display_name 故意**不设唯一约束**：两台机器都叫「牧羊人」是正常情况。
+-- handle_changed_at 是冷却期的状态位（真源 §六的行为要求它，规范里没列字段）：
+--   空串 = 从未改名；否则为最后一次改名的时刻（localtime，与其余表同口径）。
+CREATE TABLE IF NOT EXISTS agent_accounts (
+    uid               TEXT PRIMARY KEY,
+    handle            TEXT NOT NULL UNIQUE,
+    display_name      TEXT NOT NULL,
+    framework         TEXT,
+    status            TEXT NOT NULL DEFAULT 'active',
+    created_at        TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    handle_changed_at TEXT DEFAULT ''
+);
+
+-- 凭据：只存哈希，明文只在创建响应里出现一次。一行 = 一把可用 key。
+CREATE TABLE IF NOT EXISTS agent_keys (
+    uid        TEXT NOT NULL,
+    key_hash   TEXT NOT NULL,
+    label      TEXT DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_keys_hash ON agent_keys(key_hash);
+CREATE INDEX IF NOT EXISTS idx_agent_keys_uid ON agent_keys(uid);
+
+-- 寄主关系：只表达关联，**不授予任何权限**（鉴权路径不许读它）
+CREATE TABLE IF NOT EXISTS agent_relations (
+    parent_uid TEXT NOT NULL,
+    child_uid  TEXT NOT NULL,
+    relation   TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    PRIMARY KEY (parent_uid, child_uid)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_relations_child ON agent_relations(child_uid);
+
+-- 别名：历史 agent_id / 旧 handle ⇒ uid。收信双向解析都走它。
+CREATE TABLE IF NOT EXISTS agent_aliases (
+    alias TEXT PRIMARY KEY,
+    uid   TEXT NOT NULL,
+    note  TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_agent_aliases_uid ON agent_aliases(uid);
+"""
+
+
+def ensure_identity_schema(conn: sqlite3.Connection) -> dict:
+    """建表（幂等）＋ 存量 backfill（幂等）。返回变更报告，供迁移脚本打印。"""
+    conn.executescript(IDENTITY_SCHEMA)
+    created = backfill_legacy_agents(conn)
+    conn.commit()
+    return {"backfilled_accounts": created}
+
+
+def backfill_legacy_agents(conn: sqlite3.Connection) -> int:
+    """存量 `flute_agents.agent_id` 全量登记为账号 + 别名（历史消息不改写）。
+
+    幂等判据：该 agent 已经能**从自己的 agent_id 解析到**一个 uid（uid==agent_id 或
+    已有别名）⇒ 跳过。连跑两次第二次必然 0。
+    """
+    rows = conn.execute(
+        "SELECT agent_id, display_name, framework FROM flute_agents ORDER BY agent_id"
+    ).fetchall()
+    created = 0
+    for row in rows:
+        agent_id = row["agent_id"]
+        if uid_for_agent_id(agent_id, conn=conn):
+            continue
+        uid = _insert_account_with_retry(
+            conn,
+            handle=_unique_handle(conn, identity.handle_from_legacy_id(agent_id)),
+            display_name=row["display_name"] or agent_id,
+            framework=row["framework"] or "",
+        )
+        add_alias(agent_id, uid, note="legacy agent_id（迁移自动登记）", conn=conn)
+        created += 1
+    if created:
+        conn.commit()
+    return created
+
+
+# ══════════════════════════════════════════════════════════════════
+#  账号：创建 / 查询 / 解析
+# ══════════════════════════════════════════════════════════════════
+
+def _insert_account_with_retry(conn, *, handle, display_name, framework="",
+                               status="active", uid=None) -> str:
+    """插入一行账号。uid 冲突重试 `UID_INSERT_ATTEMPTS` 次后抛错（真源 §四）。"""
+    last_error = None
+    for _ in range(UID_INSERT_ATTEMPTS):
+        candidate = uid or identity.new_uid()
+        try:
+            conn.execute(
+                "INSERT INTO agent_accounts (uid, handle, display_name, framework, status,"
+                " handle_changed_at) VALUES (?, ?, ?, ?, ?, '')",
+                (candidate, handle, display_name, framework, status),
+            )
+            return candidate
+        except sqlite3.IntegrityError as exc:
+            last_error = exc
+            if uid:  # 指定 uid ⇒ 不重试（调用方要的就是这个值）
+                raise
+            if "agent_accounts.uid" not in str(exc):
+                # handle 撞了：不是 uid 冲突，重试同一个 handle 只会再撞一次
+                raise
+    raise RuntimeError(
+        f"uid 连续 {UID_INSERT_ATTEMPTS} 次插入冲突（CSPRNG 异常？）：{last_error}")
+
+
+def create_account(*, handle, display_name, framework="", status="active",
+                   conn=None) -> dict | None:
+    """注册一个账号。handle 全局唯一（冲突抛 `sqlite3.IntegrityError`）。"""
+    handle = identity.normalize_handle(handle)
+    display_name = (display_name or "").strip()
+    if not display_name:
+        raise ValueError("display_name 不能为空")
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        uid = _insert_account_with_retry(
+            conn, handle=handle, display_name=display_name,
+            framework=(framework or "").strip(), status=status)
+        conn.commit()
+        return get_by_uid(uid, conn=conn)
+    finally:
+        if own:
+            conn.close()
+
+
+def add_alias(alias: str, uid: str, note: str = "", conn=None) -> bool:
+    """登记别名。已存在且指向别人 ⇒ False（不静默覆盖）。"""
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        existing = conn.execute(
+            "SELECT uid FROM agent_aliases WHERE alias = ?", (alias,)).fetchone()
+        if existing:
+            return existing["uid"] == uid
+        conn.execute(
+            "INSERT INTO agent_aliases (alias, uid, note) VALUES (?, ?, ?)",
+            (alias, uid, note),
+        )
+        conn.commit()
+        return True
+    finally:
+        if own:
+            conn.close()
+
+
+def get_by_uid(uid: str, conn=None):
+    return _get_one("uid", uid, conn)
+
+
+def get_by_handle(handle: str, conn=None):
+    return _get_one("handle", handle.strip().lower(), conn)
+
+
+def get_by_alias(alias: str, conn=None):
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        row = conn.execute(
+            "SELECT a.uid, a.handle, a.display_name, a.framework, a.status,"
+            " a.created_at, a.handle_changed_at"
+            " FROM agent_aliases l JOIN agent_accounts a ON a.uid = l.uid"
+            " WHERE l.alias = ?", (alias,),
+        ).fetchone()
+        return _account_dict(row, conn=conn, matched_by="alias") if row else None
+    finally:
+        if own:
+            conn.close()
+
+
+def _get_one(column: str, value: str, conn=None):
+    assert column in ("uid", "handle")
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        row = conn.execute(
+            f"SELECT uid, handle, display_name, framework, status, created_at,"
+            f" handle_changed_at FROM agent_accounts WHERE {column} = ?", (value,),
+        ).fetchone()
+        return _account_dict(row, conn=conn, matched_by=column) if row else None
+    finally:
+        if own:
+            conn.close()
+
+
+def _account_dict(row, *, conn, matched_by: str) -> dict:
+    account = dict(row)
+    account["agent_id"] = agent_id_for_uid(account["uid"], conn=conn)
+    account["matched_by"] = matched_by
+    return account
+
+
+def resolve(value: str, conn=None):
+    """寻址解析：uid → handle → 别名 → display_name（**仅当唯一**）。
+
+    返回 `(account, reason)`：
+      · 命中 ⇒ `(account, "")`
+      · 重名 display_name ⇒ `(None, "ambiguous_display_name")`
+      · 查不到 ⇒ `(None, "not_found")`
+
+    为什么还保留 display_name 兜底：存量客户端（Hermes / Shepherd 老适配器）用显示名
+    寻址，本期「不许破坏存量」（卡片 §4）。但**重名一律拒绝** —— 歧义时宁可 404 也
+    不猜，这才是真源要的性质（真源 §六「不查 display_name」的落地形态：
+    唯一时才等价，重名时与「不查」同样拒绝）。
+    """
+    value = (value or "").strip()
+    if not value:
+        return None, "not_found"
+    if identity.is_uid(value):
+        account = get_by_uid(identity.normalize_uid(value), conn=conn)
+        if account:
+            return account, ""
+    if identity.is_handle(value):
+        account = get_by_handle(value, conn=conn)
+        if account:
+            return account, ""
+    account = get_by_alias(value, conn=conn)
+    if account:
+        return account, ""
+    return _resolve_display_name(value, conn=conn)
+
+
+def _resolve_display_name(display_name: str, conn=None):
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        rows = conn.execute(
+            "SELECT uid, handle, display_name, framework, status, created_at,"
+            " handle_changed_at FROM agent_accounts WHERE display_name = ?",
+            (display_name,),
+        ).fetchall()
+        if len(rows) == 1:
+            return _account_dict(rows[0], conn=conn, matched_by="display_name"), ""
+        if len(rows) > 1:
+            return None, "ambiguous_display_name"
+        return None, "not_found"
+    finally:
+        if own:
+            conn.close()
+
+
+def agent_id_for_uid(uid: str, conn=None):
+    """uid ⇒ 消息面的 `agent_id`（新账号就是 uid；存量账号是它的老 agent_id）。
+
+    消息 / 连接 / 队列仍然以 `agent_id` 为键（本期只加身份层，不改传输面）。
+    """
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        row = conn.execute(
+            "SELECT agent_id FROM flute_agents WHERE agent_id = ?", (uid,)).fetchone()
+        if row:
+            return row["agent_id"]
+        row = conn.execute(
+            "SELECT l.alias FROM agent_aliases l JOIN flute_agents f ON f.agent_id = l.alias"
+            " WHERE l.uid = ? AND l.alias <> ? ORDER BY f.created_at, l.alias LIMIT 1",
+            (uid, uid),
+        ).fetchone()
+        return row["alias"] if row else None
+    finally:
+        if own:
+            conn.close()
+
+
+def uid_for_agent_id(agent_id: str, conn=None):
+    """`agent_id` ⇒ uid（先看是否就是某个 uid，再看别名表）。"""
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        if identity.is_uid(agent_id):
+            row = conn.execute(
+                "SELECT uid FROM agent_accounts WHERE uid = ?",
+                (identity.normalize_uid(agent_id),)).fetchone()
+            if row:
+                return row["uid"]
+        row = conn.execute(
+            "SELECT uid FROM agent_aliases WHERE alias = ?", (agent_id,)).fetchone()
+        return row["uid"] if row else None
+    finally:
+        if own:
+            conn.close()
+
+
+def list_accounts(conn=None) -> list:
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        rows = conn.execute(
+            "SELECT uid, handle, display_name, framework, status, created_at,"
+            " handle_changed_at FROM agent_accounts ORDER BY handle").fetchall()
+        return [_account_dict(r, conn=conn, matched_by="uid") for r in rows]
+    finally:
+        if own:
+            conn.close()
+
+
+def ensure_account_for_legacy_agent(agent_id: str, display_name: str,
+                                    framework: str = "", conn=None) -> dict | None:
+    """存量注册路径（带 `agent_id` 的老调用）⇒ 同时落一个账号 + 别名（过渡期双写）。
+
+    幂等：该 `agent_id` 已有 uid 时直接返回既有账号。
+    """
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        existing_uid = uid_for_agent_id(agent_id, conn=conn)
+        if existing_uid:
+            return get_by_uid(existing_uid, conn=conn)
+        uid = _insert_account_with_retry(
+            conn,
+            handle=_unique_handle(conn, identity.handle_from_legacy_id(agent_id)),
+            display_name=(display_name or "").strip() or agent_id,
+            framework=(framework or "").strip(),
+        )
+        add_alias(agent_id, uid, note="legacy agent_id（注册时双写）", conn=conn)
+        conn.commit()
+        return get_by_uid(uid, conn=conn)
+    finally:
+        if own:
+            conn.close()
+
+
+def _unique_handle(conn, base: str) -> str:
+    """在 `base` 上找一个没被占用的 handle（`-2`、`-3`…），并保证形状合法。"""
+    base = (base or "agent")[:28]
+    candidate = base
+    n = 1
+    while _handle_taken(conn, candidate):
+        n += 1
+        candidate = f"{base}-{n}"
+    return candidate
+
+
+def _handle_taken(conn, handle: str) -> bool:
+    if conn.execute(
+            "SELECT 1 FROM agent_accounts WHERE handle = ?", (handle,)).fetchone():
+        return True
+    # 旧 handle 会进别名表 ⇒ 冷却期/改名后它不能再被别人抢（否则旧地址会指错人）
+    return conn.execute(
+        "SELECT 1 FROM agent_aliases WHERE alias = ?", (handle,)).fetchone() is not None
+
+
+# ══════════════════════════════════════════════════════════════════
+#  凭据：签发 / 轮换 / 校验（只落哈希）
+# ══════════════════════════════════════════════════════════════════
+
+def issue_agent_key(uid: str, label: str = "", conn=None) -> str:
+    """签发一把新 key（返回**一次性明文**）。追加式：不动已有 key。"""
+    key = identity.new_agent_key()
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        conn.execute(
+            "INSERT INTO agent_keys (uid, key_hash, label) VALUES (?, ?, ?)",
+            (uid, identity.hash_agent_key(key), label or ""),
+        )
+        conn.commit()
+        return key
+    finally:
+        if own:
+            conn.close()
+
+
+def rotate_agent_key(uid: str, label: str = "", conn=None) -> str:
+    """轮换：删掉该账号全部旧 key 再签一把 ⇒ **旧 key 立即失效**（真源 §六）。"""
+    key = identity.new_agent_key()
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        conn.execute("DELETE FROM agent_keys WHERE uid = ?", (uid,))
+        conn.execute(
+            "INSERT INTO agent_keys (uid, key_hash, label) VALUES (?, ?, ?)",
+            (uid, identity.hash_agent_key(key), label or ""),
+        )
+        conn.commit()
+        return key
+    finally:
+        if own:
+            conn.close()
+
+
+def account_for_key(key: str, conn=None):
+    """凭据 ⇒ 账号（查不到返回 None）。哈希查表，明文永不落库。"""
+    if not key:
+        return None
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        row = conn.execute(
+            "SELECT a.uid, a.handle, a.display_name, a.framework, a.status,"
+            " a.created_at, a.handle_changed_at"
+            " FROM agent_keys k JOIN agent_accounts a ON a.uid = k.uid"
+            " WHERE k.key_hash = ? AND a.status = 'active'",
+            (identity.hash_agent_key(key),),
+        ).fetchone()
+        return _account_dict(row, conn=conn, matched_by="agent_key") if row else None
+    finally:
+        if own:
+            conn.close()
+
+
+def count_keys(uid: str, conn=None) -> int:
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        return int(conn.execute(
+            "SELECT COUNT(*) AS n FROM agent_keys WHERE uid = ?", (uid,)).fetchone()["n"])
+    finally:
+        if own:
+            conn.close()
+
+
+# ══════════════════════════════════════════════════════════════════
+#  改名（冷却 30 天，旧 handle 自动进别名表）
+# ══════════════════════════════════════════════════════════════════
+
+def set_handle(uid: str, new_handle: str, conn=None):
+    """改 handle。返回 `(ok, status_code, message, account|None)`。
+
+    · 冷却期内再次改名 ⇒ 429
+    · 新 handle 被占 ⇒ 409
+    · 成功后旧 handle 进 `agent_aliases`（旧地址继续可投递 —— 真源 §八）
+    """
+    from datetime import datetime, timedelta
+
+    try:
+        new_handle = identity.normalize_handle(new_handle)
+    except identity.InvalidHandle as exc:
+        return False, 400, str(exc), None
+
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        account = get_by_uid(uid, conn=conn)
+        if not account:
+            return False, 404, "账号不存在", None
+        if account["handle"] == new_handle:
+            return False, 400, "新 handle 与当前相同，无需改名", account
+
+        changed_at = (account.get("handle_changed_at") or "").strip()
+        if changed_at:
+            try:
+                last = datetime.strptime(changed_at, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                last = None
+            if last is not None:
+                unlock = last + timedelta(seconds=HANDLE_COOLDOWN_SECONDS)
+                now = datetime.strptime(
+                    conn.execute("SELECT datetime('now','localtime') AS t").fetchone()["t"],
+                    "%Y-%m-%d %H:%M:%S")
+                if now < unlock:
+                    left = unlock - now
+                    return (False, 429,
+                            f"handle 改名冷却中：{changed_at} 已改过一次，"
+                            f"还需 {left.days} 天 {left.seconds // 3600} 小时后可再改",
+                            account)
+
+        if _handle_taken(conn, new_handle):
+            return False, 409, "handle 已被占用，可换一个", account
+
+        conn.execute(
+            "UPDATE agent_accounts SET handle = ?, handle_changed_at ="
+            " datetime('now','localtime') WHERE uid = ?", (new_handle, uid))
+        add_alias(account["handle"], uid, note="旧 handle（改名自动登记）", conn=conn)
+        conn.commit()
+        return True, 200, "已改名", get_by_uid(uid, conn=conn)
+    finally:
+        if own:
+            conn.close()
+
+
+# ══════════════════════════════════════════════════════════════════
+#  关系（只表达归属，不授予任何权限）
+# ══════════════════════════════════════════════════════════════════
+
+def create_relation(parent_uid: str, child_uid: str, relation: str, conn=None):
+    """建一条 parent→child 关系。返回 `(ok, status_code, message)`。
+
+    规则（真源 §六）：
+      · 只有 parent 的凭据能建（鉴权在 server 侧，这里只做关系合法性）
+      · **子账号不能反向建关系**：若 child 已是 parent 的祖先 ⇒ 403（防环）
+      · 一对一 PK ⇒ 重复 409（不静默覆盖）
+    """
+    relation = (relation or "").strip().lower()
+    if relation not in RELATION_KINDS:
+        return False, 400, f"relation 取值非法（合法：{' / '.join(RELATION_KINDS)}）"
+    if parent_uid == child_uid:
+        return False, 400, "不能给账号自己建关系"
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        if not get_by_uid(parent_uid, conn=conn):
+            return False, 404, "parent 账号不存在"
+        if not get_by_uid(child_uid, conn=conn):
+            return False, 404, "child 账号不存在"
+        if conn.execute(
+                "SELECT 1 FROM agent_relations WHERE parent_uid = ? AND child_uid = ?",
+                (parent_uid, child_uid)).fetchone():
+            return False, 409, "关系已存在（不静默覆盖）"
+        # 反向/成环：child 若是 parent 的祖先，这条边会把层级绕成环
+        if _is_ancestor(conn, ancestor=child_uid, node=parent_uid):
+            return False, 403, "子账号不能反向建关系（会造成层级成环）"
+        conn.execute(
+            "INSERT INTO agent_relations (parent_uid, child_uid, relation, status)"
+            " VALUES (?, ?, ?, 'active')", (parent_uid, child_uid, relation))
+        conn.commit()
+        return True, 201, "关系已建立"
+    finally:
+        if own:
+            conn.close()
+
+
+def _is_ancestor(conn, *, ancestor: str, node: str) -> bool:
+    """`ancestor` 是否在 `node` 的祖先链上（含自身）。"""
+    seen = set()
+    frontier = [node]
+    while frontier:
+        current = frontier.pop()
+        if current == ancestor:
+            return True
+        if current in seen:
+            continue
+        seen.add(current)
+        frontier.extend(
+            r["parent_uid"] for r in conn.execute(
+                "SELECT parent_uid FROM agent_relations WHERE child_uid = ?",
+                (current,)).fetchall())
+    return False
+
+
+def list_relations(parent_uid: str = "", conn=None) -> list:
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        sql = ("SELECT parent_uid, child_uid, relation, status, created_at"
+               " FROM agent_relations")
+        params = ()
+        if parent_uid:
+            sql += " WHERE parent_uid = ?"
+            params = (parent_uid,)
+        sql += " ORDER BY parent_uid, child_uid"
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+    finally:
+        if own:
+            conn.close()
+
+
+def _conn():
+    """延迟导入连接口（`db` 在 `ensure_schema()` 里会反过来调本模块，避免循环导入）。"""
+    import db
+    return db.get_connection()
+
+
+__all__ = [
+    "RELATION_KINDS", "HANDLE_COOLDOWN_SECONDS", "IDENTITY_SCHEMA",
+    "ensure_identity_schema", "backfill_legacy_agents",
+    "create_account", "add_alias", "get_by_uid", "get_by_handle", "get_by_alias",
+    "resolve", "agent_id_for_uid", "uid_for_agent_id", "list_accounts",
+    "ensure_account_for_legacy_agent",
+    "issue_agent_key", "rotate_agent_key", "account_for_key", "count_keys",
+    "set_handle", "create_relation", "list_relations",
+]

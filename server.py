@@ -107,6 +107,12 @@ from protocol_spec import (
     normalize_hello_ack,
 )
 
+# ── v5.0 身份（真源 shepherd-flow/docs/design/account-identity.md）─────────
+# identity = 纯原语（uid / handle / key 的形状与哈希）；accounts = 身份四表读写。
+# 传输面（连接 / 队列 / 会话 / 消息）仍以 agent_id 为键，本期只加身份层。
+import accounts
+import identity
+
 try:
     SPEC = protocol_spec.get_spec()
 except Exception as _spec_err:  # pragma: no cover - 缺真源即无法启动
@@ -183,26 +189,80 @@ def _generate_token(prefix: str = "flute_") -> str:
     return prefix + secrets.token_hex(16)
 
 
+def _invite_codes() -> set[str]:
+    """注册邀请码（真源 §六「平台管理员或邀请码」的邀请码通道）。
+
+    两处来源，都读得到就用，都没有 ⇒ 该通道关闭（只认 admin token）：
+      · 环境变量 `FLUTE_INVITE_CODE`（逗号分隔，便于一次性发多个）
+      · 仓库根 `.invite_code`（一行一个，`#` 开头为注释；部署时 0600）
+
+    🔴 邀请码只**允许**注册，不等于管理员：它能建新账号，但不能指定 agent_id
+    （那等于可以冒充任何存量身份）。
+    """
+    codes = {
+        c.strip()
+        for c in (os.environ.get("FLUTE_INVITE_CODE") or "").split(",")
+        if c.strip()
+    }
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".invite_code")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    codes.add(line)
+    except OSError:
+        pass
+    return codes
+
+
 def verify_agent_token(token: str) -> dict | None:
-    """Verify a flute_token and return agent info dict, or None.
-    Checks both flute_agents (direct registration) and flute_tokens (dynamic join)."""
+    """Verify a credential and return agent info dict, or None.
+
+    三类凭据（按身份强度排序，先新后旧）：
+      1. `agent_keys` 里的 **v5.0 agent_key**（只存哈希）⇒ 账号目录拿 uid/handle
+      2. `flute_agents.flute_token` —— 存量直接注册的凭据
+      3. `flute_tokens.token` —— 动态加入令牌
+    返回体统一带 `uid`（新凭据必有；老凭据按别名表反查，查不到留空）。
+    """
+    if not token:
+        return None
+    # 1) 新一代 agent_key：哈希查表，明文不落库
+    account = accounts.account_for_key(token)
+    if account:
+        return {
+            "agent_id": account["agent_id"] or account["uid"],
+            "uid": account["uid"],
+            "handle": account["handle"],
+            "display_name": account["display_name"],
+            "framework": account.get("framework") or "",
+            "credential": "agent_key",
+        }
     conn = get_connection()
-    # First check flute_agents
+    # 2) 存量 flute_agents 凭据
     row = conn.execute(
         "SELECT agent_id, display_name, framework FROM flute_agents WHERE flute_token = ?",
         (token,)
     ).fetchone()
     if row:
         conn.close()
-        return dict(row)
-    # Then check flute_tokens (dynamic join tokens)
+        info = dict(row)
+        info["uid"] = accounts.uid_for_agent_id(info["agent_id"]) or ""
+        info["credential"] = "legacy_flute_token"
+        account = accounts.get_by_uid(info["uid"]) if info["uid"] else None
+        info["handle"] = (account or {}).get("handle", "")
+        return info
+    # 3) 动态加入令牌（token 一次性，用后即焚）
     row = conn.execute(
         "SELECT agent_id, display_name FROM flute_tokens WHERE token = ?",
         (token,)
     ).fetchone()
     conn.close()
     if row:
-        return dict(row)
+        info = dict(row)
+        info["uid"] = accounts.uid_for_agent_id(info["agent_id"]) or ""
+        info["credential"] = "dynamic_token"
+        return info
     return None
 
 
@@ -1025,6 +1085,43 @@ class FluteHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
         return path_parts, qs
 
+    # ── v5.0 身份：请求方是谁（单一出口）──────────────────────────
+    def _bearer_token(self) -> str:
+        """`Authorization: Bearer <token>` ⇒ token（无则空串）。"""
+        return self.headers.get("Authorization", "").replace("Bearer ", "").strip()
+
+    def _is_loopback(self) -> bool:
+        """本机回环？—— 无凭据兼容路径的**唯一**准入判据（真源 §七.2）。"""
+        return self.client_address[0] in ("127.0.0.1", "::1", "localhost")
+
+    def _principal(self) -> dict:
+        """解析请求方身份。返回：
+
+        `{kind: "agent"|"admin"|"none"|"invalid", uid, agent_id, handle, ...}`
+
+        判据顺序（有凭据就只认凭据，**不看 body 里的 sender**）：
+          1. admin token ⇒ `admin`（平台运营身份，不是某个智能体）
+          2. agent_key / 存量 flute_token / 动态令牌 ⇒ `agent`
+          3. 没凭据 ⇒ `none`（调用方再按「是否回环」决定放行还是 401）
+          4. 有凭据但查不到 ⇒ `invalid`
+        """
+        token = self._bearer_token()
+        if not token:
+            return {"kind": "none"}
+        if token == ADMIN_TOKEN:
+            return {"kind": "admin", "via": "admin_token"}
+        agent = verify_agent_token(token)
+        if agent:
+            return {
+                "kind": "agent",
+                "uid": agent.get("uid") or "",
+                "agent_id": agent.get("agent_id") or "",
+                "handle": agent.get("handle") or "",
+                "display_name": agent.get("display_name") or "",
+                "via": agent.get("credential") or "token",
+            }
+        return {"kind": "invalid"}
+
     # ── v4.12 请求边界：未预期异常不再表现为「连接被拔」─────────────
     def _guard(self, handler, *args):
         """请求边界（do_POST / do_GET / do_DELETE 共用）。
@@ -1205,9 +1302,13 @@ class FluteHandler(BaseHTTPRequestHandler):
         if parts[0] == "convergence" and len(parts) >= 2 and parts[1] == "audit":
             return self._convergence_audit(qs)
 
-        # /api/v1/agents  or  /api/v1/agents?name=xxx
+        # /api/v1/agents  or  /api/v1/agents?name=xxx  or  ?handle=xxx
         if parts[0] == "agents":
-            return self._list_agents(qs)
+            if len(parts) == 1:
+                return self._list_agents(qs)
+            # v5.0: /api/v1/agents/{uid}（也接受 handle / 历史 agent_id 作为路径值）
+            if len(parts) == 2:
+                return self._get_agent(parts[1])
 
         # /api/v1/channels
         if parts[0] == "channels":
@@ -1245,9 +1346,21 @@ class FluteHandler(BaseHTTPRequestHandler):
         if parts[0] == "tokens" and len(parts) >= 2 and parts[1] == "generate":
             return self._generate_agent_token(body)
 
+        # /api/v1/agents/self/keys  (v5.0: 轮换凭据，旧 key 立即失效)
+        if parts[0] == "agents" and len(parts) == 3 and parts[1] == "self" and parts[2] == "keys":
+            return self._rotate_self_key()
+
+        # /api/v1/agents/self/handle  (v5.0: 改名，冷却 30 天)
+        if parts[0] == "agents" and len(parts) == 3 and parts[1] == "self" and parts[2] == "handle":
+            return self._rename_self_handle(body)
+
         # /api/v1/agents  (register)
         if parts[0] == "agents" and len(parts) == 1:
             return self._register_agent(body)
+
+        # /api/v1/relations  (v5.0: 建主子关系 —— 只有 parent 凭据能建)
+        if parts[0] == "relations" and len(parts) == 1:
+            return self._create_relation(body)
 
         # /api/v1/messages/to  (point-to-point)
         if parts[0] == "messages" and len(parts) >= 2 and parts[1] == "to":
@@ -1334,30 +1447,83 @@ class FluteHandler(BaseHTTPRequestHandler):
             "updated_at": state.get("updated_at"),
         }
 
+    def _account_payload(self, account, conn=None) -> dict:
+        """账号的对外形状（目录接口用）。不回显任何凭据。"""
+        agent_id = account.get("agent_id") or ""
+        online = False
+        if agent_id:
+            own = conn is None
+            conn = conn or get_connection()
+            try:
+                online = conn.execute(
+                    "SELECT 1 FROM flute_connections WHERE agent_id = ?", (agent_id,)
+                ).fetchone() is not None
+            finally:
+                if own:
+                    conn.close()
+        return {
+            "uid": account["uid"],
+            "handle": account["handle"],
+            "display_name": account["display_name"],
+            "framework": account.get("framework") or "",
+            "status": account.get("status") or "active",
+            "created_at": account.get("created_at"),
+            "agent_id": agent_id,
+            "online": online,
+        }
+
+    def _get_agent(self, value):
+        """GET /api/v1/agents/{uid}（路径值也接受 handle / 历史 agent_id）。
+
+        解析顺序 uid → handle → 别名（与发送一致）；重名 display_name 不在这里解析
+        （路径就是「一个地址」，不是「一个名字」）。
+        """
+        account, reason = accounts.resolve(value)
+        if not account:
+            if reason == "ambiguous_display_name":
+                return self._send_json({
+                    "error": "display_name 重名，无法定位到唯一账号",
+                    "hint": "用 uid 或 handle 寻址（GET /api/v1/agents?handle=xxx）",
+                }, 409)
+            return self._send_error(
+                404, f"Agent '{value}' not found. 用 uid 或 handle 寻址（GET /api/v1/agents）")
+        payload = self._account_payload(account)
+        payload["matched_by"] = account.get("matched_by", "")
+        return self._send_json(payload)
+
     def _list_agents(self, qs):
-        """List registered agents. Optional ?name=xxx filter.
+        """List registered agents. Optional ?name= / ?handle= filter.
 
         v4.4：每条记录附 ``protocol`` —— 适配器版本与协议状态（协商结果 /
         缺失类型 / 未处理记账），运维界面据此看出谁该升级。
+        v5.0：每条追加 `uid` / `handle`（身份层）；`?handle=` 走账号目录精确查。
         """
         adapter_states = list_adapter_states()
         conn = get_connection()
         name_filter = qs.get("name", [None])[0]
+        handle_filter = qs.get("handle", [None])[0]
+        if handle_filter:
+            conn.close()
+            account, reason = accounts.resolve((handle_filter or "").strip())
+            if not account:
+                return self._send_error(404, f"handle '{handle_filter}' not found")
+            return self._send_json(self._account_payload(account))
         if name_filter:
-            row = conn.execute(
+            rows = conn.execute(
                 "SELECT agent_id, display_name, framework, created_at FROM flute_agents WHERE display_name = ?",
                 (name_filter,)
-            ).fetchone()
-            if not row:
+            ).fetchall()
+            if not rows:
                 conn.close()
                 return self._send_error(404, f"Agent '{name_filter}' not found")
-            d = dict(row)
+            d = dict(rows[0])
             online = conn.execute(
                 "SELECT 1 FROM flute_connections WHERE agent_id = ?", (d["agent_id"],)
             ).fetchone()
             conn.close()
             d["online"] = online is not None
             d["protocol"] = self._protocol_state_for(d["agent_id"], adapter_states)
+            self._attach_identity(d, adapter_states)
             return self._send_json(d)
 
         rows = conn.execute(
@@ -1371,7 +1537,33 @@ class FluteHandler(BaseHTTPRequestHandler):
             d["online"] = d["agent_id"] in online
             d["protocol"] = self._protocol_state_for(d["agent_id"], adapter_states)
             result.append(d)
+        self._attach_identity(result, adapter_states, batch=True)
         return self._send_json(result)
+
+    def _attach_identity(self, rows, adapter_states=None, batch: bool = False) -> None:
+        """给目录行补 `uid` / `handle`（v5.0 加法键）。
+
+        批量时一次把「agent_id ⇒ uid」映射读出来，避免 N+1（目录接口是运维面，
+        可能一次几百行）。映射不到 ⇒ uid/handle 为 None（半迁移状态可见，不隐藏）。
+        """
+        account_list = accounts.list_accounts()
+        by_uid = {a["uid"]: a for a in account_list}
+        targets = rows if isinstance(rows, list) else [rows]
+        if batch:
+            uid_map = {}
+            for a in account_list:
+                if a.get("agent_id"):
+                    uid_map.setdefault(a["agent_id"], a["uid"])
+            for d in targets:
+                uid = uid_map.get(d.get("agent_id"))
+                account = by_uid.get(uid) if uid else None
+                d["uid"] = account["uid"] if account else None
+                d["handle"] = account["handle"] if account else None
+            return
+        d = targets[0]
+        account, _reason = accounts.resolve(d.get("agent_id") or "")
+        d["uid"] = account["uid"] if account else None
+        d["handle"] = account["handle"] if account else None
 
     # ── v4.4: GET /api/v1/protocol ─────────────────────────
     def _get_protocol(self):
@@ -1586,12 +1778,36 @@ class FluteHandler(BaseHTTPRequestHandler):
         })
 
     def _register_agent(self, body):
-        """Register a new agent. Requires admin token in header."""
-        # Auth check
-        auth_header = self.headers.get("Authorization", "")
-        token = auth_header.replace("Bearer ", "").strip()
-        if token != ADMIN_TOKEN:
-            return self._send_error(403, "Admin token required. Use Authorization: Bearer <admin_token>")
+        """注册智能体（真源 §六）。
+
+        两条通道，同一入口：
+          · **新路径**（给 `handle`）：`{handle, display_name, framework}`
+            → `201 {uid, handle, agent_key}`（明文 key 只在这里出现一次）
+          · **存量路径**（给 `agent_id`，老调用方）：行为与形状不变，额外落一个账号 +
+            别名（过渡期双写），响应**追加** `uid` / `handle`（旧键逐字不动）
+
+        鉴权：平台管理员（admin token）或**邀请码**（`FLUTE_INVITE_CODE` 环境变量 /
+        仓库根 `.invite_code`，一行一个）。两者都没配 ⇒ 只剩管理员通道。
+        """
+        principal = self._principal()
+        token = self._bearer_token()
+        invite = str(body.get("invite") or "").strip()
+        codes = _invite_codes()
+        invite_ok = bool(codes) and ((token in codes) or (invite in codes))
+        is_admin = principal["kind"] == "admin"
+        if not (is_admin or invite_ok):
+            return self._send_error(
+                403, "Admin token or invite code required. Use Authorization: Bearer ***")
+
+        handle_raw = str(body.get("handle") or "").strip()
+        if handle_raw:
+            return self._register_account(body, handle_raw)
+
+        # ── 存量路径：agent_id 主导（老适配器 / 老脚本）────────────────
+        if not is_admin:
+            # 邀请码只能走新路径：老路径能指定任意 agent_id，等于身份可伪造
+            return self._send_error(
+                403, "存量注册（agent_id）只接受平台管理员凭据；邀请码请改用 handle 注册")
 
         agent_id = body.get("agent_id", "").strip()
         display_name = body.get("display_name", "").strip()
@@ -1610,7 +1826,7 @@ class FluteHandler(BaseHTTPRequestHandler):
             )
             conn.commit()
         except sqlite3.IntegrityError:
-            # 唯一约束命中 = **真的**重名（agent_id / display_name / token 撞了）
+            # 唯一约束命中 = **真的**重名（agent_id / token 撞了；display_name 已不唯一）
             return self._send_error(409, f"Agent already exists: {agent_id}")
         except sqlite3.OperationalError as exc:
             # v4.12 🔴 写锁排队超时**不是**「已存在」：伪 409 会让调用方以为注册成功
@@ -1620,14 +1836,174 @@ class FluteHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+        # v5.0 过渡期双写：账号（uid）+ 别名（agent_id ⇒ uid）。失败只降级不改口。
+        account = None
+        try:
+            account = accounts.ensure_account_for_legacy_agent(
+                agent_id, display_name, framework)
+        except Exception as exc:  # pragma: no cover - 身份层降级不得拖死存量注册
+            _ws_log(f"[flute][WARN] identity backfill on register failed for {agent_id}: "
+                    f"{type(exc).__name__}: {exc}")
+
         _ws_out(f"[flute] Agent registered: {agent_id} ({display_name})")
 
-        return self._send_json({
+        response = {
             "agent_id": agent_id,
             "display_name": display_name,
             "flute_token": flute_token,
             "framework": framework,
             "registered": True,
+        }
+        if account:
+            response["uid"] = account["uid"]
+            response["handle"] = account["handle"]
+        return self._send_json(response, 201)
+
+    # ── v5.0: POST /api/v1/agents（handle 路径）─────────────
+    def _register_account(self, body, handle_raw):
+        """按 `handle` 注册一个账号，返回一次性明文 `agent_key`。"""
+        display_name = str(body.get("display_name") or "").strip()
+        framework = str(body.get("framework") or "").strip()
+        if not display_name:
+            return self._send_error(400, "display_name is required")
+        try:
+            handle = identity.normalize_handle(handle_raw)
+        except identity.InvalidHandle as exc:
+            return self._send_error(400, str(exc))
+
+        try:
+            account = accounts.create_account(
+                handle=handle, display_name=display_name, framework=framework)
+        except sqlite3.IntegrityError:
+            return self._send_error(409, f"handle 已被占用，可换一个（{handle}）")
+        except ValueError as exc:
+            return self._send_error(400, str(exc))
+        except sqlite3.OperationalError as exc:
+            return self._db_write_conflict(exc, op="agents:register:account")
+
+        if not account:  # 理论不可达：create_account 要么返回账号要么抛
+            return self._send_error(500, "注册失败：账号写入未返回结果，请重试")
+        uid = account["uid"]
+        agent_key = accounts.issue_agent_key(uid, label="register")
+        # 传输面仍以 agent_id 为键 ⇒ 新账号让 agent_id = uid（一账号一行，天然唯一）。
+        # flute_token 列是 NOT NULL UNIQUE 的存量凭据位：这里放一个**不可用**的占位
+        # （该账号的凭据在 agent_keys，只存哈希），避免同一把 key 在两个地方各留一份。
+        placeholder_token = "agent_key:" + identity.hash_agent_key(agent_key)
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO flute_agents (agent_id, display_name, framework, flute_token)"
+                " VALUES (?, ?, ?, ?)",
+                (uid, display_name, framework, placeholder_token),
+            )
+            conn.execute(
+                "INSERT INTO agent_aliases (alias, uid, note) VALUES (?, ?, ?)"
+                " ON CONFLICT(alias) DO NOTHING",
+                (handle, uid, "handle（注册时登记，便于按 handle 反查 agent_id）"),
+            )
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            conn.close()
+            try:  # 补偿：不留一个「有账号、无目录行」的半死记录
+                c = get_connection()
+                c.execute("DELETE FROM agent_keys WHERE uid = ?", (uid,))
+                c.execute("DELETE FROM agent_aliases WHERE uid = ?", (uid,))
+                c.execute("DELETE FROM agent_accounts WHERE uid = ?", (uid,))
+                c.commit()
+                c.close()
+            except Exception:  # pragma: no cover
+                pass
+            _ws_log(f"[flute][ERROR] register account {uid} directory row failed: {exc!r}")
+            return self._send_error(500, "注册失败：目录写入异常，请重试")
+        conn.close()
+
+        _ws_out(f"[flute] Agent registered: {handle} uid={uid} "
+                f"({display_name})")
+        return self._send_json({
+            "uid": uid,
+            "handle": handle,
+            "display_name": display_name,
+            "framework": framework,
+            "agent_id": uid,      # 兼容：老客户端把 agent_id 当传输面的键
+            "agent_key": agent_key,
+        }, 201)
+
+    # ── v5.0: POST /api/v1/agents/self/keys ────────────────
+    def _rotate_self_key(self):
+        """轮换自己的凭据：旧 key **立即失效**，返回新明文一次（真源 §六）。"""
+        principal = self._principal()
+        if principal["kind"] != "agent" or not principal.get("uid"):
+            return self._send_error(
+                401, "需要智能体凭据（Authorization: Bearer <agent_key>）")
+        uid = principal["uid"]
+        try:
+            new_key = accounts.rotate_agent_key(uid, label="rotate")
+        except sqlite3.OperationalError as exc:
+            return self._db_write_conflict(exc, op="agents:self:keys")
+        _ws_out(f"[flute] Agent key rotated: uid={uid} handle={principal.get('handle')}")
+        return self._send_json({"uid": uid, "agent_key": new_key}, 201)
+
+    # ── v5.0: POST /api/v1/agents/self/handle ──────────────
+    def _rename_self_handle(self, body):
+        """改 handle：冷却 30 天，旧 handle 自动进别名表（真源 §六）。"""
+        principal = self._principal()
+        if principal["kind"] != "agent" or not principal.get("uid"):
+            return self._send_error(
+                401, "需要智能体凭据（Authorization: Bearer <agent_key>）")
+        new_handle = str(body.get("handle") or "").strip()
+        if not new_handle:
+            return self._send_error(400, "handle is required")
+        ok, status, message, account = accounts.set_handle(principal["uid"], new_handle)
+        if not ok:
+            payload = {"error": message, "uid": principal["uid"]}
+            if status == 429:
+                payload["retry_after_days"] = 30
+            return self._send_json(payload, status)
+        _ws_out(f"[flute] Agent renamed: uid={account['uid']} "
+                f"{principal.get('handle')} -> {account['handle']}")
+        return self._send_json({
+            "uid": account["uid"],
+            "handle": account["handle"],
+            "display_name": account["display_name"],
+            "renamed": True,
+        }, 200)
+
+    # ── v5.0: POST /api/v1/relations ───────────────────────
+    def _create_relation(self, body):
+        """建一条 parent→child 关系。
+
+        🔴 只有 **parent 的凭据**能建（不信任 body 里的 parent_uid）；
+        子账号拿自己的凭据来建「反向」关系 ⇒ 403（真源 §六）。
+        关系**不授予任何权限** —— 建完不会让任何鉴权路径变宽。
+        """
+        principal = self._principal()
+        if principal["kind"] != "agent" or not principal.get("uid"):
+            return self._send_error(
+                401, "需要智能体凭据（Authorization: Bearer <agent_key>）")
+        parent_uid = principal["uid"]
+        raw_child = str(body.get("child_uid") or body.get("child") or "").strip()
+        if not raw_child:
+            return self._send_error(400, "child_uid is required")
+        child, reason = accounts.resolve(raw_child)
+        if not child:
+            if reason == "ambiguous_display_name":
+                return self._send_json({
+                    "error": "child 用 display_name 指定且重名，无法唯一解析",
+                    "hint": "用 uid 或 handle 指定 child",
+                }, 409)
+            return self._send_error(404, f"child '{raw_child}' not found（用 uid 或 handle）")
+        ok, status, message = accounts.create_relation(
+            parent_uid, child["uid"], body.get("relation") or "member")
+        if not ok:
+            return self._send_json({"error": message, "parent_uid": parent_uid,
+                                    "child_uid": child["uid"]}, status)
+        return self._send_json({
+            "parent_uid": parent_uid,
+            "child_uid": child["uid"],
+            "relation": (body.get("relation") or "member"),
+            "status": "active",
+            "note": "关系只表达归属，不授予任何权限",
         }, 201)
 
     # ── v2.1: POST /api/v1/tokens/generate ─────────────────
@@ -1760,16 +2136,21 @@ class FluteHandler(BaseHTTPRequestHandler):
 
     # ── /api/v1/messages/to ───────────────────────────────
     def _send_message_to(self, body):
-        """Point-to-point message by display_name. v2.4: token-auth, server resolves sender."""
-        # Parse sender identity from Authorization header (v2.4)
-        auth_header = self.headers.get("Authorization", "")
-        token = auth_header.replace("Bearer ", "").strip()
-        if token:
-            agent_info = verify_agent_token(token)
-            sender = agent_info["agent_id"] if agent_info else "unknown"
-        else:
-            # Fallback: allow body-specified sender for backward compat
-            sender = body.get("from", body.get("sender", "unknown"))
+        """Point-to-point message. v5.0: 凭据决定发送方；`to` 认 uid / handle / 别名。
+
+        发送方判据（真源 §七.2）：
+          · **有凭据 ⇒ 以凭据为发送方**（body 里的 `from` / `sender` 一律忽略）
+          · 无凭据 ⇒ 只有**本机回环**允许走兼容路径（body 里的 sender 按目录解析），
+            其余一律 401 —— 公网无凭据发送等于身份可伪造
+          · 发送方解析不到账号 ⇒ 401。**未知发送方的自动登记已移除**（那正是伪造口）：
+            以前随便填 `from` 就能凭空造出一个身份并让别人回信给它。
+        """
+        principal = self._principal()
+        if principal["kind"] == "invalid":
+            return self._send_error(401, "凭据无效（Authorization: Bearer <agent_key>）")
+        if principal["kind"] == "admin":
+            return self._send_error(
+                403, "发送必须用智能体凭据（admin token 只能管理目录）")
 
         to_name = body.get("to", "").strip()
         content = body.get("content", "").strip()
@@ -1782,34 +2163,51 @@ class FluteHandler(BaseHTTPRequestHandler):
         if not to_name or not content:
             return self._send_error(400, "to and content are required")
 
-        # Look up recipient: try agent_id first, then display_name
+        # ── 发送方：凭据优先，回环兜底 ──────────────────────────
+        if principal["kind"] == "agent":
+            sender = principal["agent_id"] or principal["uid"]
+            sender_uid = principal["uid"]
+        else:
+            if not self._is_loopback():
+                return self._send_error(
+                    401,
+                    "无凭据的点对点发送只允许本机回环；公网请带 "
+                    "Authorization: Bearer <agent_key>")
+            raw_sender = str(body.get("from") or body.get("sender") or "").strip()
+            if not raw_sender:
+                return self._send_error(
+                    401, "无凭据发送必须给 from（或 sender），且该发送方必须已在目录中")
+            account, reason = accounts.resolve(raw_sender)
+            if not account:
+                return self._send_json({
+                    "error": f"未知发送方 '{raw_sender}'：不在目录中，"
+                             "自动登记已移除（这是身份伪造口）",
+                    "code": "unknown_sender",
+                    "hint": "先注册（POST /api/v1/agents）并带 agent_key 发送",
+                }, 401)
+            sender = account["agent_id"] or account["uid"]
+            sender_uid = account["uid"]
+
+        # ── 收件方：uid → handle → 别名 → display_name（仅唯一时）────
+        target, reason = accounts.resolve(to_name)
+        if not target:
+            if reason == "ambiguous_display_name":
+                return self._send_json({
+                    "error": f"'{to_name}' 是重名 display_name，无法唯一确定收件方",
+                    "code": "ambiguous_display_name",
+                    "hint": "用 uid 或 handle 寻址（GET /api/v1/agents?handle=...）",
+                }, 404)
+            return self._send_json({
+                "error": f"Agent '{to_name}' not found.",
+                "hint": "用 uid 或 handle 寻址（GET /api/v1/agents 可列目录）",
+            }, 404)
+
         conn = get_connection()
-        row = conn.execute(
-            "SELECT agent_id, display_name FROM flute_agents WHERE agent_id = ? OR display_name = ?",
-            (to_name, to_name)
-        ).fetchone()
-        if not row:
-            conn.close()
-            return self._send_error(404, f"Agent '{to_name}' not found. Use GET /api/v1/agents to see available agents.")
+        target_agent_id = target["agent_id"] or target["uid"]
+        target_uid = target["uid"]
 
-        target_agent_id = row["agent_id"]
-
-        # Auto-register sender if not in directory
-        existing_sender = conn.execute(
-            "SELECT agent_id FROM flute_agents WHERE agent_id = ?", (sender,)
-        ).fetchone()
-        if not existing_sender:
-            sender_token = _generate_token()
-            sender_display = sender.split(":", 1)[-1] if ":" in sender else sender
-            sender_framework = sender.split(":")[0] if ":" in sender else "unknown"
-            conn.execute(
-                "INSERT OR IGNORE INTO flute_agents (agent_id, display_name, framework, flute_token) VALUES (?, ?, ?, ?)",
-                (sender, sender_display, sender_framework, sender_token),
-            )
-            _ws_out(f"[flute] Auto-registered sender: {sender} ({sender_display})")
-
-        # 拒绝自发送（回音）
-        if sender == target_agent_id:
+        # 拒绝自发送（回音）—— agent_id 与 uid 任一相同都算自己
+        if sender == target_agent_id or (sender_uid and sender_uid == target_uid):
             conn.close()
             return self._send_error(400, "不能给自己发消息 · Cannot send to self")
 
@@ -1848,6 +2246,7 @@ class FluteHandler(BaseHTTPRequestHandler):
                     "status": "duplicate",
                     "duplicate": True,
                     "recipient": to_name,
+                    "resolved_target": target_uid,
                     "conversation_id": prev["conversation_id"] or "",
                     "dm": True,
                     "reason": "同一 msg_id 重复投递：只处理一次（返回首投的消息 id）",
@@ -2035,8 +2434,9 @@ class FluteHandler(BaseHTTPRequestHandler):
         for _attempt in range(1, _DB_WRITE_RETRY_ATTEMPTS + 1):
             try:
                 cursor = conn.execute(
-                    "INSERT INTO flute_messages (channel_id, sender, content, msg_type, story_id, delivery_status, to_name, conversation_id, origin) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
-                    (msg_channel, sender, content, msg_type, story_id, to_name, conversation_id, origin)
+                    "INSERT INTO flute_messages (channel_id, sender, content, msg_type, story_id, delivery_status, to_name, conversation_id, origin, sender_uid, target_uid) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+                    (msg_channel, sender, content, msg_type, story_id, to_name, conversation_id,
+                     origin, sender_uid, target_uid)
                 )
                 msg_id = cursor.lastrowid
                 row = conn.execute("SELECT * FROM flute_messages WHERE id = ?", (msg_id,)).fetchone()
@@ -2101,6 +2501,11 @@ class FluteHandler(BaseHTTPRequestHandler):
             "message_id": msg_id,
             "status": msg_dict["delivery_status"],
             "recipient": to_name,
+            # v5.0 身份：回显本次解析到的 uid（发送方据此确认「我发给了谁」，
+            # 而不是确认「我写下的那个名字」——重名时代这两个不是一回事）
+            "resolved_target": target_uid,
+            "resolved_target_handle": target["handle"],
+            "sender_uid": sender_uid,
             "recipient_online": recipient_online,
             "conversation_id": conversation_id,
             "dm": True,
@@ -2370,9 +2775,13 @@ class FluteHandler(BaseHTTPRequestHandler):
                 allowed_types=(term_receipt or {}).get("allowed_types", []),
                 receipt=term_receipt,
             ), 409)
+        # v5.0 身份双写：`sender` 可能还是老 agent_id ⇒ 解析到账号再落 `sender_uid`
+        # （渠道消息没有单一收件方 ⇒ `target_uid` 留空；旧列保留不删）
+        _sender_account, _ = accounts.resolve(sender or "")
+        _sender_uid = _sender_account["uid"] if _sender_account else ""
         cursor = conn.execute(
-            "INSERT INTO flute_messages (channel_id, sender, content, msg_type, story_id, conversation_id, origin) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (channel_id, sender, content, msg_type, story_id, conversation_id, origin)
+            "INSERT INTO flute_messages (channel_id, sender, content, msg_type, story_id, conversation_id, origin, sender_uid) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (channel_id, sender, content, msg_type, story_id, conversation_id, origin, _sender_uid)
         )
         msg_id = cursor.lastrowid
 
@@ -3106,6 +3515,14 @@ async def _ws_handler(websocket, path=None):
     conn.execute("DELETE FROM flute_tokens WHERE token = ?", (token,))
     conn.commit()
     conn.close()
+
+    # v5.0：目录行必须有账号（uid + 别名）。动态加入是「目录里凭空多一行」的唯一入口，
+    # 不在这里补账号，按老 agent_id / 显示名寻址就会解析不到 —— 那是半迁移状态。
+    try:
+        accounts.ensure_account_for_legacy_agent(agent_id, display_name, framework)
+    except Exception as exc:  # pragma: no cover - 身份层降级不得拖死连接
+        _ws_log(f"[flute][WARN] identity backfill on WS join failed for {agent_id}: "
+                f"{type(exc).__name__}: {exc}")
 
     # Register connection + take the agent's **常驻** message queue (v4.6 F1).
     # 接线前：每次连接新建一个队列、断开即销毁 ⇒ 重连前投递找不到队列被丢弃。

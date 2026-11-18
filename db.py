@@ -43,22 +43,27 @@ def _out(line: str) -> None:
     sys.stdout.flush()
 
 
-def _connect(path: str = DB_PATH, **kwargs) -> sqlite3.Connection:
+def _connect(path: "str | None" = None, **kwargs) -> sqlite3.Connection:
     """唯一连接口：WAL ＋ **显式** busy_timeout。
 
     所有连接都必须从这里出（`get_connection()` / `ensure_schema()` /
     `seed_channels()`）—— 写冲突的排队时长只在一处声明。
     """
-    conn = sqlite3.connect(path, timeout=max(0.0, DB_BUSY_TIMEOUT_MS / 1000.0), **kwargs)
+    # 默认路径在**运行时**取 `DB_PATH`：迁移脚本会把它指到 `--db` 指定的库
+    conn = sqlite3.connect(path or DB_PATH, timeout=max(0.0, DB_BUSY_TIMEOUT_MS / 1000.0), **kwargs)
     # PRAGMA 不接受参数绑定；本值来自 int()，不构成注入面。
     conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 SCHEMA = """
+-- 存量目录（legacy）：`agent_id` 仍是消息/连接/队列的键。
+-- v5.0 身份重构后它退化成「传输面目录」—— 账号与 uid 在 agent_accounts（见 accounts.py）。
+-- 🔴 display_name 不再 UNIQUE：两台机器都叫「牧羊人」是正常情况（真源 §五）；
+--    老库去掉这条约束要走 `_migrate_agents_table()` 重建表（SQLite 不能 DROP CONSTRAINT）。
 CREATE TABLE IF NOT EXISTS flute_agents (
     agent_id     TEXT PRIMARY KEY,
-    display_name TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
     framework    TEXT,
     flute_token  TEXT NOT NULL UNIQUE,
     created_at   TEXT DEFAULT (datetime('now','localtime'))
@@ -104,6 +109,10 @@ CREATE TABLE IF NOT EXISTS flute_messages (
     to_name         TEXT DEFAULT '',
     conversation_id TEXT DEFAULT '',
     origin          TEXT DEFAULT '',
+    -- v5.0 身份：发送方/收件方的 uid（不可变地址）。
+    -- 🔴 旧列 sender / to_name **保留不删**，过渡期双写；历史消息不回填（真源 §八）。
+    sender_uid      TEXT DEFAULT '',
+    target_uid      TEXT DEFAULT '',
     created_at      TEXT DEFAULT (datetime('now','localtime'))
 );
 
@@ -268,6 +277,10 @@ def ensure_schema():
     _migrate_conversations(conn)
     # Migration: add origin column to flute_messages (human-A2A closed loop).
     _migrate_messages(conn)
+    # v5.0 身份重构：a) 老库去掉 display_name UNIQUE（重建表）
+    #                  b) 建身份四表 + 存量 agent_id 全量登记别名（幂等）
+    _migrate_agents_table(conn)
+    _ensure_identity_tables(conn)
     conn.commit()
     conn.close()
 
@@ -291,6 +304,68 @@ def _migrate_messages(conn):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(flute_messages)").fetchall()}
     if "origin" not in cols:
         conn.execute("ALTER TABLE flute_messages ADD COLUMN origin TEXT DEFAULT ''")
+    # v5.0 身份：uid 双写列（旧列保留不删；历史消息不回填）
+    if "sender_uid" not in cols:
+        conn.execute("ALTER TABLE flute_messages ADD COLUMN sender_uid TEXT DEFAULT ''")
+    if "target_uid" not in cols:
+        conn.execute("ALTER TABLE flute_messages ADD COLUMN target_uid TEXT DEFAULT ''")
+    # 索引必须在列存在之后建：老库先 ALTER 才有 target_uid
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_flute_messages_target_uid"
+                 " ON flute_messages(target_uid)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_flute_messages_sender_uid"
+                 " ON flute_messages(sender_uid)")
+
+
+def _unique_index_columns(conn, table: str) -> list[tuple[str, ...]]:
+    """列出某表上所有 UNIQUE 索引覆盖的列组合（含 SQLite 的自动索引）。"""
+    combos = []
+    for idx in conn.execute(f"PRAGMA index_list('{table}')").fetchall():
+        # index_list: seq, name, unique, origin, partial
+        if not idx[2]:
+            continue
+        cols = [r[2] for r in conn.execute(f"PRAGMA index_info('{idx[1]}')").fetchall()]
+        combos.append(tuple(cols))
+    return combos
+
+
+def _migrate_agents_table(conn):
+    """去掉 `flute_agents.display_name` 的 UNIQUE（真源 §五：允许重名）。
+
+    SQLite 不支持 `ALTER TABLE ... DROP CONSTRAINT` ⇒ 只能**重建表**：
+    `CREATE TABLE new → INSERT SELECT → DROP → RENAME`。幂等判据是「UNIQUE 索引是否
+    还覆盖 display_name」—— 已经是新形状就直接返回，连跑两次结果一致。
+    """
+    if ("display_name",) not in _unique_index_columns(conn, "flute_agents"):
+        return
+    conn.executescript("""
+        BEGIN;
+        CREATE TABLE flute_agents_new (
+            agent_id     TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            framework    TEXT,
+            flute_token  TEXT NOT NULL UNIQUE,
+            created_at   TEXT DEFAULT (datetime('now','localtime'))
+        );
+        INSERT INTO flute_agents_new (agent_id, display_name, framework, flute_token, created_at)
+            SELECT agent_id, display_name, framework, flute_token, created_at FROM flute_agents;
+        DROP TABLE flute_agents;
+        ALTER TABLE flute_agents_new RENAME TO flute_agents;
+        COMMIT;
+    """)
+    _out("[flute] migrate: flute_agents 已重建（display_name UNIQUE 已移除 — 允许重名）")
+
+
+def _ensure_identity_tables(conn):
+    """身份四表 + 存量 backfill（实现只在 accounts.py 一处，这里只调用）。
+
+    延迟导入：`accounts` 的运行时读写要 `db.get_connection()`，模块级互导会成环。
+    """
+    import accounts
+    conn.row_factory = sqlite3.Row          # accounts 侧按列名取值
+    report = accounts.ensure_identity_schema(conn)
+    if report.get("backfilled_accounts"):
+        _out(f"[flute] migrate: {report['backfilled_accounts']} 个存量 agent_id 已登记"
+             " uid + 别名")
 
 
 def seed_channels():
