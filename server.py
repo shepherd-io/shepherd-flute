@@ -4290,7 +4290,7 @@ async def _ws_handler(websocket, path=None):
             try:
                 conn = get_connection()
                 try:
-                    cursor = unified_delivery.device_cursor(conn, device_id, conv_id)
+                    cursor = unified_delivery.device_cursor(conn, device_id, conv_id, uid=uid)
                 finally:
                     conn.close()
                 return int(seq) <= int(cursor)
@@ -4603,7 +4603,7 @@ async def _ws_replay_pending(agent_id: str, websocket, uid: str = "",
             if conv_id and seq is not None:
                 cur = cursors.get(conv_id)
                 if cur is None:
-                    cur = unified_delivery.device_cursor(conn, device_id, conv_id)
+                    cur = unified_delivery.device_cursor(conn, device_id, conv_id, uid=uid)
                     cursors[conv_id] = cur
                 if int(seq) <= cur:
                     unified_delivery.drop(
@@ -4752,7 +4752,7 @@ async def _ws_replay_pending_deliveries(uid: str, device_id: str, websocket,
             if conv_id:
                 if conv_id not in cursors:
                     cursors[conv_id] = unified_delivery.device_cursor(
-                        conn, device_id, conv_id)
+                        conn, device_id, conv_id, uid=uid)
                 cur = cursors[conv_id]
             # 超补投时效已被巡检归档 ⇒ 出队，不再投
             if (msg.get("delivery_status") or "") == "expired":

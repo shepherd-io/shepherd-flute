@@ -215,7 +215,7 @@ def test_migration_is_idempotent_second_run_zero_changes(isolated_db):
     conn.commit()
     assert second == {"accounts_migrated": 0, "credentials_migrated": 0,
                       "conversations_created": 0, "messages_sequenced": 0,
-                      "last_seq_repaired": 0}, second
+                      "last_seq_repaired": 0, "device_cursors_upgraded": 0}, second
 
     # 迁移脚本本身也要幂等（快照差值逐项为 0）
     runs = []
@@ -345,18 +345,72 @@ def test_device_cursor_is_monotonic_and_cascades(isolated_db):
         "INSERT INTO conversations (conversation_id, participant_lo, participant_hi, created_by)"
         " VALUES ('cv_C', 'u1', 'u2', 'u1')")
     conn.commit()
-    got = um.upsert_device_cursor(conn, "dev-1", "cv_C", last_seq=5, last_read_seq=3)
+    got = um.upsert_device_cursor(conn, "dev-1", "cv_C", last_seq=5, last_read_seq=3,
+                                  uid="u1")
     conn.commit()
-    assert got == {"device_id": "dev-1", "conversation_id": "cv_C",
+    assert got == {"uid": "u1", "device_id": "dev-1", "conversation_id": "cv_C",
                    "last_seq": 5, "last_read_seq": 3}
     # 游标只升不降
-    got = um.upsert_device_cursor(conn, "dev-1", "cv_C", last_seq=2, last_read_seq=1)
+    got = um.upsert_device_cursor(conn, "dev-1", "cv_C", last_seq=2, last_read_seq=1,
+                                  uid="u1")
     conn.commit()
     assert (got["last_seq"], got["last_read_seq"]) == (5, 3)
     # 会话删除 ⇒ 游标级联删除（FK 生效才有这个性质）
     conn.execute("DELETE FROM conversations WHERE conversation_id = 'cv_C'")
     conn.commit()
     assert conn.execute("SELECT COUNT(*) FROM device_cursors").fetchone()[0] == 0
+
+
+def test_same_device_id_across_accounts_does_not_share_cursor(isolated_db):
+    """device_id 是客户端自命名 —— 两个账号撞名时，游标必须各归各的。"""
+    _path, conn = isolated_db
+    conn.execute(
+        "INSERT INTO conversations (conversation_id, participant_lo, participant_hi, created_by)"
+        " VALUES ('cv_D', 'u1', 'u2', 'u1')")
+    conn.commit()
+    um.upsert_device_cursor(conn, "web-1", "cv_D", last_seq=9, uid="u1")
+    um.upsert_device_cursor(conn, "web-1", "cv_D", last_seq=2, uid="u2")
+    conn.commit()
+    assert um.upsert_device_cursor(conn, "web-1", "cv_D", uid="u1")["last_seq"] == 9
+    assert um.upsert_device_cursor(conn, "web-1", "cv_D", uid="u2")["last_seq"] == 2
+    assert conn.execute(
+        "SELECT COUNT(*) FROM device_cursors WHERE device_id = 'web-1'"
+    ).fetchone()[0] == 2
+
+
+def test_old_device_cursors_table_is_upgraded_and_attributed(isolated_db):
+    """老库升级：加 uid 列、重建主键，存量行按 `legacy-<agent_id>` 反查归属。"""
+    _path, conn = isolated_db
+    conn.executescript(
+        """
+        DROP TABLE device_cursors;
+        CREATE TABLE device_cursors (
+            device_id TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            last_seq INTEGER NOT NULL DEFAULT 0,
+            last_read_seq INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            PRIMARY KEY (device_id, conversation_id)
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO conversations (conversation_id, participant_lo, participant_hi, created_by)"
+        " VALUES ('cv_E', 'u1', 'u2', 'u1')")
+    conn.execute("INSERT INTO agent_aliases (alias, uid) VALUES ('shepherd:agent-x', 'U1')")
+    conn.execute(
+        "INSERT INTO device_cursors (device_id, conversation_id, last_seq)"
+        " VALUES ('legacy-shepherd:agent-x', 'cv_E', 7)")
+    conn.commit()
+
+    report = um.ensure_unified_schema(conn)
+    assert report["device_cursors_upgraded"] == 1
+    row = conn.execute(
+        "SELECT uid, device_id, last_seq FROM device_cursors").fetchone()
+    assert (row["uid"], row["device_id"], row["last_seq"]) == (
+        "U1", "legacy-shepherd:agent-x", 7)
+    # 幂等：再跑一次不再迁移
+    assert um.ensure_unified_schema(conn)["device_cursors_upgraded"] == 0
 
 
 # ══════════════════════════════════════════════════════════════════

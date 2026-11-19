@@ -198,33 +198,38 @@ def list_pending(conn: sqlite3.Connection, uid: str,
 # ══════════════════════════════════════════════════════════════════
 
 def device_cursor(conn: sqlite3.Connection, device_id: str,
-                  conversation_id: str) -> int:
-    """该设备在该会话上的 `last_seq`（服务端自己记账的「已推到哪里」）。"""
+                  conversation_id: str, *, uid: str = "") -> int:
+    """该设备在该会话上的 `last_seq`（服务端自己记账的「已推到哪里」）。
+
+    `uid` 必须给：device_id 是客户端自命名，跨账号可能撞名，不能只按它查。
+    """
     if not device_id or not conversation_id:
         return 0
     row = conn.execute(
-        "SELECT last_seq FROM device_cursors WHERE device_id = ? AND conversation_id = ?",
-        (device_id, conversation_id)).fetchone()
+        "SELECT last_seq FROM device_cursors"
+        " WHERE uid = ? AND device_id = ? AND conversation_id = ?",
+        (uid, device_id, conversation_id)).fetchone()
     return int(row["last_seq"] or 0) if row else 0
 
 
 def device_read_cursor(conn: sqlite3.Connection, device_id: str,
-                       conversation_id: str) -> int:
+                       conversation_id: str, *, uid: str = "") -> int:
     """该设备在该会话上的 `last_read_seq`。"""
     if not device_id or not conversation_id:
         return 0
     row = conn.execute(
         "SELECT last_read_seq FROM device_cursors"
-        " WHERE device_id = ? AND conversation_id = ?",
-        (device_id, conversation_id)).fetchone()
+        " WHERE uid = ? AND device_id = ? AND conversation_id = ?",
+        (uid, device_id, conversation_id)).fetchone()
     return int(row["last_read_seq"] or 0) if row else 0
 
 
-def all_device_cursors(conn: sqlite3.Connection, device_id: str) -> dict:
+def all_device_cursors(conn: sqlite3.Connection, device_id: str,
+                       *, uid: str = "") -> dict:
     """一台设备的全部会话游标（`{conversation_id: {last_seq, last_read_seq}}`）。"""
     rows = conn.execute(
         "SELECT conversation_id, last_seq, last_read_seq FROM device_cursors"
-        " WHERE device_id = ?", (device_id,)).fetchall()
+        " WHERE uid = ? AND device_id = ?", (uid, device_id)).fetchall()
     return {r["conversation_id"]: {"last_seq": int(r["last_seq"] or 0),
                                    "last_read_seq": int(r["last_read_seq"] or 0)}
             for r in rows}
@@ -268,7 +273,7 @@ def note_device_delivery(conn: sqlite3.Connection, *, uid: str, device_id: str,
                 "delivered_seq": 0, "read_seq": 0, "drained": 0}
     cursor = unified_model.upsert_device_cursor(
         conn, device_id, conversation_id, last_seq=seq,
-        last_read_seq=(seq if state == "read" else None))
+        last_read_seq=(seq if state == "read" else None), uid=uid)
     receipt = umsg.upsert_receipt(
         conn, conversation_id=conversation_id, uid=uid, seq=seq,
         state=("read" if state == "read" else "delivered"))

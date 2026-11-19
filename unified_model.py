@@ -134,14 +134,16 @@ CREATE TABLE IF NOT EXISTS conversations (
     UNIQUE(participant_lo, participant_hi)
 );
 
--- 每设备一张游标（P2 多设备同步用；本期只建表 + 单调写入口）
+-- 每设备一张游标（P2 多设备同步用；P3 起按账号隔离）
+-- 主键必须带 uid：device_id 是客户端自己起的名字，不同账号撞名时不能互相踩。
 CREATE TABLE IF NOT EXISTS device_cursors (
+    uid             TEXT NOT NULL DEFAULT '',
     device_id       TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     last_seq        INTEGER NOT NULL DEFAULT 0,
     last_read_seq   INTEGER NOT NULL DEFAULT 0,
     updated_at      TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-    PRIMARY KEY (device_id, conversation_id),
+    PRIMARY KEY (uid, device_id, conversation_id),
     FOREIGN KEY (conversation_id) REFERENCES conversations(conversation_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_device_cursors_conv ON device_cursors(conversation_id);
@@ -163,12 +165,14 @@ def ensure_unified_schema(conn: sqlite3.Connection) -> dict:
         conn.row_factory = sqlite3.Row
     conn.executescript(UNIFIED_SCHEMA)
     _ensure_message_columns(conn)
+    cursors_upgraded = _migrate_device_cursors_uid(conn)
     report = {
         "accounts_migrated": backfill_accounts(conn),
         "credentials_migrated": backfill_credentials(conn),
         "conversations_created": backfill_conversations(conn),
         "messages_sequenced": backfill_message_seq(conn),
         "last_seq_repaired": reconcile_last_seq(conn),
+        "device_cursors_upgraded": cursors_upgraded,
     }
     # 唯一约束最后建：先让回填把数据理顺，再上闸（已有重复会在这里响亮失败）
     conn.execute(
@@ -186,6 +190,57 @@ def _ensure_message_columns(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_flute_messages_unified"
         " ON flute_messages(unified_conv_id, seq)")
+
+
+def _migrate_device_cursors_uid(conn: sqlite3.Connection) -> int:
+    """`device_cursors` 加 uid 并重建主键 —— 老库一次性升级，幂等。
+
+    为什么必须带 uid：`device_id` 是客户端自己起的名字（`web-<hex>` /
+    `shepherd-<hex>`），两个不同账号完全可能撞名。旧主键
+    `(device_id, conversation_id)` 会让撞名双方共用一个游标 —— 一方读过的位置
+    被当成另一方也读过，直接少投消息。账号 ID 才是归属判据。
+
+    存量行的 uid 从 `agent_aliases` 反查（`legacy-<agent_id>` 与 `<agent_id>` 两种
+    写法都认）；查不到就留空 —— 空 uid 的行不会被任何账号的查询命中，等价于
+    丢弃一行「不知道属于谁」的进度，比串号安全。
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(device_cursors)").fetchall()}
+    if not cols or "uid" in cols:
+        return 0
+    conn.executescript(
+        """
+        ALTER TABLE device_cursors RENAME TO device_cursors_pre_uid;
+        CREATE TABLE device_cursors (
+            uid             TEXT NOT NULL DEFAULT '',
+            device_id       TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            last_seq        INTEGER NOT NULL DEFAULT 0,
+            last_read_seq   INTEGER NOT NULL DEFAULT 0,
+            updated_at      TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            PRIMARY KEY (uid, device_id, conversation_id),
+            FOREIGN KEY (conversation_id)
+                REFERENCES conversations(conversation_id) ON DELETE CASCADE
+        );
+        """
+    )
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO device_cursors"
+        " (uid, device_id, conversation_id, last_seq, last_read_seq, updated_at)"
+        " SELECT COALESCE("
+        "   (SELECT uid FROM agent_aliases WHERE alias = old.device_id),"
+        "   (SELECT uid FROM agent_aliases WHERE 'legacy-' || alias = old.device_id),"
+        "   ''),"
+        "   old.device_id, old.conversation_id, old.last_seq, old.last_read_seq,"
+        "   old.updated_at"
+        " FROM device_cursors_pre_uid old"
+    )
+    moved = int(cur.rowcount or 0)
+    conn.execute("DROP TABLE device_cursors_pre_uid")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_device_cursors_conv"
+        " ON device_cursors(conversation_id)")
+    conn.commit()
+    return moved
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -585,27 +640,31 @@ def _in_savepoint(conn: sqlite3.Connection, name: str, fn):
 
 def upsert_device_cursor(conn: sqlite3.Connection, device_id: str,
                          conversation_id: str, *, last_seq: "int | None" = None,
-                         last_read_seq: "int | None" = None) -> dict:
-    """写设备游标。**只升不降**（游标回退 = 重复投递，客户端不该有此诉求）。"""
+                         last_read_seq: "int | None" = None,
+                         uid: str = "") -> dict:
+    """写设备游标。**只升不降**（游标回退 = 重复投递，客户端不该有此诉求）。
+
+    `uid` 是归属判据：device_id 由客户端自己起名，不同账号撞名时不得共用游标。
+    """
     if not device_id or not conversation_id:
         raise ValueError("device_id 与 conversation_id 都不能为空")
     row = conn.execute(
         "SELECT last_seq, last_read_seq FROM device_cursors"
-        " WHERE device_id = ? AND conversation_id = ?",
-        (device_id, conversation_id)).fetchone()
+        " WHERE uid = ? AND device_id = ? AND conversation_id = ?",
+        (uid, device_id, conversation_id)).fetchone()
     cur_seq = int(row["last_seq"] or 0) if row else 0
     cur_read = int(row["last_read_seq"] or 0) if row else 0
     new_seq = cur_seq if last_seq is None else max(cur_seq, int(last_seq))
     new_read = cur_read if last_read_seq is None else max(cur_read, int(last_read_seq))
     conn.execute(
-        "INSERT INTO device_cursors (device_id, conversation_id, last_seq,"
+        "INSERT INTO device_cursors (uid, device_id, conversation_id, last_seq,"
         " last_read_seq, updated_at)"
-        " VALUES (?, ?, ?, ?, datetime('now','localtime'))"
-        " ON CONFLICT(device_id, conversation_id) DO UPDATE SET"
+        " VALUES (?, ?, ?, ?, ?, datetime('now','localtime'))"
+        " ON CONFLICT(uid, device_id, conversation_id) DO UPDATE SET"
         "  last_seq = excluded.last_seq, last_read_seq = excluded.last_read_seq,"
         "  updated_at = datetime('now','localtime')",
-        (device_id, conversation_id, new_seq, new_read))
-    return {"device_id": device_id, "conversation_id": conversation_id,
+        (uid, device_id, conversation_id, new_seq, new_read))
+    return {"uid": uid, "device_id": device_id, "conversation_id": conversation_id,
             "last_seq": new_seq, "last_read_seq": new_read}
 
 
