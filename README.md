@@ -188,6 +188,11 @@ handle 全局唯一可改（冷却 30 天，旧值自动进别名仍可投递）
 它会建身份四表、去掉 `flute_agents.display_name` 的 UNIQUE（重建表）、给消息表加
 `sender_uid` / `target_uid`（旧列保留、历史消息不回填），并把存量 `agent_id` 全量登记为别名。
 
+统一通信数据模型（账号 / 凭据 / 会话 / 会话内 seq）：
+`python scripts/migrate_unified_model.py`（幂等，启动时也会自动跑一次）；
+切换前对账：`python scripts/verify_unified_model.py`（按 msg_id 逐条对齐，零差异才退出 0）。
+表、迁移顺序、双写与「旧接口不变」的落地口径见 `docs/unified-model.md`。
+
 ## Channels
 
 公共频道已于 v2.2 移除 —— 默认通信方式是**点对点**。频道只在显式创建时存在（`POST /api/v1/channels`）。

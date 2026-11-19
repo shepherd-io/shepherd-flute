@@ -54,6 +54,9 @@ def _connect(path: "str | None" = None, **kwargs) -> sqlite3.Connection:
     # PRAGMA 不接受参数绑定；本值来自 int()，不构成注入面。
     conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA journal_mode=WAL")
+    # 统一通信模型（P0）要求外键真的生效：`device_cursors` 用
+    # `ON DELETE CASCADE` 挂到 `conversations`，否则删会话会留孤儿游标。
+    conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 SCHEMA = """
@@ -281,6 +284,9 @@ def ensure_schema():
     #                  b) 建身份四表 + 存量 agent_id 全量登记别名（幂等）
     _migrate_agents_table(conn)
     _ensure_identity_tables(conn)
+    # 统一通信模型（P0）：accounts / credentials / conversations / messages.seq /
+    # device_cursors。幂等，且只做加法 —— 旧列与旧接口行为都不动。
+    _ensure_unified_model(conn)
     conn.commit()
     conn.close()
 
@@ -366,6 +372,27 @@ def _ensure_identity_tables(conn):
     if report.get("backfilled_accounts"):
         _out(f"[flute] migrate: {report['backfilled_accounts']} 个存量 agent_id 已登记"
              " uid + 别名")
+
+
+def _ensure_unified_model(conn):
+    """统一通信模型（账号 / 凭据 / 会话 / 消息 seq / 设备游标）建表 + 迁移。
+
+    实现全在 `unified_model`（本模块只负责在启动期调一次）；同样延迟导入，
+    因为 `unified_model` 的迁移会反过来用 `accounts.resolve` 解析参与者。
+    """
+    import unified_model
+    conn.row_factory = sqlite3.Row
+    report = unified_model.ensure_unified_schema(conn)
+    if report.get("accounts_migrated"):
+        _out(f"[flute] migrate: {report['accounts_migrated']} 个账号已进入 accounts"
+             "（kind='agent'）")
+    if report.get("credentials_migrated"):
+        _out(f"[flute] migrate: {report['credentials_migrated']} 把凭据已进入"
+             " credentials（只存哈希）")
+    if report.get("conversations_created"):
+        _out(f"[flute] migrate: {report['conversations_created']} 条一对一 会话已建立")
+    if report.get("messages_sequenced"):
+        _out(f"[flute] migrate: {report['messages_sequenced']} 条消息已分配会话内 seq")
 
 
 def seed_channels():

@@ -112,6 +112,7 @@ from protocol_spec import (
 # 传输面（连接 / 队列 / 会话 / 消息）仍以 agent_id 为键，本期只加身份层。
 import accounts
 import identity
+import unified_model
 
 try:
     SPEC = protocol_spec.get_spec()
@@ -2584,6 +2585,17 @@ class FluteHandler(BaseHTTPRequestHandler):
                 if term_mode != "off" and SPEC.is_terminal_type(msg_type):
                     mark_conversation_closed(conversation_id, msg_type, conn=conn)
 
+                # ── P0 统一模型双写（加法）──────────────────────────────
+                # 旧列 / 旧响应一个字不动：只补 `unified_conv_id` + `seq`。
+                # 与消息**同事务**：重试 rollback 时 seq 一并回滚，不留空洞。
+                # SAVEPOINT 隔离 ⇒ 镜像面失败不影响这条已落库的消息。
+                if msg_id is not None:
+                    unified_model.try_mirror_message(
+                        conn, message_id=int(msg_id), sender_uid=sender_uid,
+                        target_uid=target_uid, sender=sender, target=to_name,
+                        channel_id=msg_channel,
+                        created_at=(dict(row).get("created_at") or ""))
+
                 conn.commit()
                 break
             except sqlite3.OperationalError as exc:
@@ -2955,6 +2967,20 @@ class FluteHandler(BaseHTTPRequestHandler):
         # （`FLUTE_TERMINAL_GATE=off` 时不落痕 ⇒ 库与拦截面一起回到既有形状）
         if term_mode != "off" and SPEC.is_terminal_type(msg_type):
             mark_conversation_closed(conversation_id, msg_type, conn=conn)
+
+        # ── P0 统一模型双写（加法）──────────────────────────────────────
+        # 私聊频道能解出对端 ⇒ 进一对一会话；广播频道 / 解不出 ⇒ 归 legacy 会话。
+        # 与消息同事务；SAVEPOINT 隔离，镜像面失败不影响旧接口返回。
+        _peer_legacy = ""
+        for _peer in unified_model.dm_peer_ids(channel_id or ""):
+            if _peer != sender:
+                _peer_legacy = _peer
+                break
+        if msg_id is not None:
+            unified_model.try_mirror_message(
+                conn, message_id=int(msg_id), sender_uid=_sender_uid,
+                sender=sender, target=_peer_legacy, channel_id=channel_id,
+                created_at=(dict(row).get("created_at") or ""))
 
         # v4.5 会话回执（加法）：`FLUTE_TERMINAL_GATE=off` 时为 None ⇒ 响应回到既有形状
         receipt = (conversation_receipt(conversation_state(conn, conversation_id),

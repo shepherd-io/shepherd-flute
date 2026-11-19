@@ -22,6 +22,7 @@
 import sqlite3
 
 import identity
+import unified_model
 
 #: 关系取值目前只用于展示与统计（真源 §五）
 RELATION_KINDS = ("owner", "member", "delegate")
@@ -160,6 +161,8 @@ def create_account(*, handle, display_name, framework="", status="active",
         uid = _insert_account_with_retry(
             conn, handle=handle, display_name=display_name,
             framework=(framework or "").strip(), status=status)
+        # 统一模型双写（P0）：账号同时进 `accounts`（kind='agent'）
+        unified_model.try_mirror_account(conn, uid)
         conn.commit()
         return get_by_uid(uid, conn=conn)
     finally:
@@ -355,6 +358,10 @@ def ensure_account_for_legacy_agent(agent_id: str, display_name: str,
             display_name=(display_name or "").strip() or agent_id,
             framework=(framework or "").strip(),
         )
+        # 统一模型双写（P0）：放在 add_alias **之前** —— add_alias 会 commit，
+        # 那之后镜像写就成了独立事务（要重新抢写锁，风里来雨里去）。
+        # 同事务内镜像 = 零额外锁竞争，且账号与镜像同生共死。
+        unified_model.try_mirror_account(conn, uid)
         add_alias(agent_id, uid, note="legacy agent_id（注册时双写）", conn=conn)
         conn.commit()
         return get_by_uid(uid, conn=conn)
@@ -390,13 +397,16 @@ def _handle_taken(conn, handle: str) -> bool:
 def issue_agent_key(uid: str, label: str = "", conn=None) -> str:
     """签发一把新 key（返回**一次性明文**）。追加式：不动已有 key。"""
     key = identity.new_agent_key()
+    key_hash = identity.hash_agent_key(key)
     own = conn is None
     conn = conn or _conn()
     try:
         conn.execute(
             "INSERT INTO agent_keys (uid, key_hash, label) VALUES (?, ?, ?)",
-            (uid, identity.hash_agent_key(key), label or ""),
+            (uid, key_hash, label or ""),
         )
+        # 统一模型双写（P0）：同一把凭据进 `credentials`（cred_type='agent_key'）
+        unified_model.try_mirror_credential(conn, uid, key_hash, label or "")
         conn.commit()
         return key
     finally:
@@ -407,14 +417,19 @@ def issue_agent_key(uid: str, label: str = "", conn=None) -> str:
 def rotate_agent_key(uid: str, label: str = "", conn=None) -> str:
     """轮换：删掉该账号全部旧 key 再签一把 ⇒ **旧 key 立即失效**（真源 §六）。"""
     key = identity.new_agent_key()
+    key_hash = identity.hash_agent_key(key)
     own = conn is None
     conn = conn or _conn()
     try:
+        # 统一模型（P0）：旧凭据不删行，改为 **吊销**（revoked_at）—— 审计面要能
+        # 回答「这把 key 曾经存在、什么时候失效」，删行就答不出来了。
+        unified_model.try_revoke_credentials(conn, uid)
         conn.execute("DELETE FROM agent_keys WHERE uid = ?", (uid,))
         conn.execute(
             "INSERT INTO agent_keys (uid, key_hash, label) VALUES (?, ?, ?)",
-            (uid, identity.hash_agent_key(key), label or ""),
+            (uid, key_hash, label or ""),
         )
+        unified_model.try_mirror_credential(conn, uid, key_hash, label or "")
         conn.commit()
         return key
     finally:
@@ -504,6 +519,9 @@ def set_handle(uid: str, new_handle: str, conn=None):
         conn.execute(
             "UPDATE agent_accounts SET handle = ?, handle_changed_at ="
             " datetime('now','localtime') WHERE uid = ?", (new_handle, uid))
+        # 统一模型双写（P0）：在 add_alias 之前（它会 commit；之后镜像就成了
+        # 独立事务，要重新抢写锁）。accounts.handle 的唯一性由 accounts 表本身兜。
+        unified_model.try_mirror_account(conn, uid)
         add_alias(account["handle"], uid, note="旧 handle（改名自动登记）", conn=conn)
         conn.commit()
         return True, 200, "已改名", get_by_uid(uid, conn=conn)
@@ -546,6 +564,10 @@ def create_relation(parent_uid: str, child_uid: str, relation: str, conn=None):
         conn.execute(
             "INSERT INTO agent_relations (parent_uid, child_uid, relation, status)"
             " VALUES (?, ?, ?, 'active')", (parent_uid, child_uid, relation))
+        # 统一模型（P0）：owner 关系同时记到 accounts.owner_uid（agent 的归属人）。
+        # ⚠️ 只表达归属 —— 鉴权路径一律不许读它（与 agent_relations 同纪律）。
+        if relation == "owner":
+            unified_model.try_set_owner(conn, child_uid, parent_uid)
         conn.commit()
         return True, 201, "关系已建立"
     finally:
