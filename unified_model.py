@@ -147,6 +147,22 @@ CREATE TABLE IF NOT EXISTS device_cursors (
     FOREIGN KEY (conversation_id) REFERENCES conversations(conversation_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_device_cursors_conv ON device_cursors(conversation_id);
+
+-- 外部身份 → 账号（uid）：接入牧笛之前的「这个人是谁」的唯一答案。
+-- channel 举例：feishu（external_id = open_id）、web（= 用户名）。解绑 = 置 revoked_at，
+-- 行不删（历史可追溯，重绑可复用人格与历史）。
+CREATE TABLE IF NOT EXISTS account_bindings (
+    channel     TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    uid         TEXT NOT NULL,
+    label       TEXT NOT NULL DEFAULT '',
+    created_by  TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    revoked_at  TEXT,
+    PRIMARY KEY (channel, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_account_bindings_uid ON account_bindings(uid);
 """
 
 #: `flute_messages` 的加法列（旧列一个不动）
