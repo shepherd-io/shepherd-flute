@@ -31,6 +31,7 @@ import re
 import sqlite3
 
 import identity
+import unified_delivery
 import unified_model
 
 
@@ -278,15 +279,21 @@ def _now(conn: sqlite3.Connection) -> str:
 
 
 def _resolve_unified(conn, *, sender_uid, target_uid, sender_label, target_label,
-                     channel_id):
-    """消息归属的统一会话 + 下一个 seq。
+                     channel_id, stamp: str = ""):
+    """消息归属的统一会话 + 下一个 seq + 收件方 uid。
 
     优先用已知的两个 uid（新接口、点对点旧接口）；解不出就走 P0 的
     参与者解析（旧频道路径支持 display_name 兜底，那是**旧链路**的兼容面）。
+
+    返回 `(conversation_id, seq, recipient_uid)`：`recipient_uid` 为空表示
+    「判定不出单一收件人」（频道广播 / 归集会话）—— 这种消息**不进**离线队列
+    （队列是账号级 1:1 的），由旧链路原样处理。
     """
+    pair = None
     if sender_uid and target_uid and sender_uid != target_uid:
         conversation_id = unified_model.get_or_create_conversation(
             conn, sender_uid, target_uid, created_by=sender_uid)
+        pair = unified_model.sort_participants(sender_uid, target_uid)
     else:
         pair = unified_model.resolve_participants(
             conn, sender_uid=sender_uid or "", target_uid=target_uid or "",
@@ -297,7 +304,14 @@ def _resolve_unified(conn, *, sender_uid, target_uid, sender_label, target_label
                 conn, pair[0], pair[1], created_by=pair[0])
         else:
             conversation_id = unified_model.get_or_create_legacy_conversation(conn)
-    return conversation_id
+    recipient_uid = ""
+    if pair:
+        if sender_uid and sender_uid in pair:
+            recipient_uid = pair[0] if pair[1] == sender_uid else pair[1]
+        elif target_uid and target_uid in pair:
+            recipient_uid = target_uid
+    return conversation_id, unified_model.allocate_seq(
+        conn, conversation_id, stamp or _now(conn)), recipient_uid
 
 
 def _warn(line: str) -> None:
@@ -381,21 +395,20 @@ def insert_message(conn: sqlite3.Connection, *,
         conn.execute("BEGIN IMMEDIATE")
 
     def _unified_part():
-        cid = _resolve_unified(conn, sender_uid=sender_uid, target_uid=target_uid,
-                               sender_label=sender_label, target_label=target_label,
-                               channel_id=channel_id)
-        return cid, unified_model.allocate_seq(conn, cid, stamp)
+        return _resolve_unified(conn, sender_uid=sender_uid, target_uid=target_uid,
+                                sender_label=sender_label, target_label=target_label,
+                                channel_id=channel_id, stamp=stamp)
 
     if strict:
-        conversation_id, seq = _unified_part()
+        conversation_id, seq, recipient_uid = _unified_part()
     else:
         # 旧链路：统一模型面失败**不得**影响主链路（P0 纪律）。整段包在同一个
         # SAVEPOINT 里 —— seq 分配与 last_seq 推进必须一起成功或一起回滚。
         resolved = _in_savepoint(conn, "unified_conv", _unified_part)
         if resolved is None:
-            conversation_id, seq = "", None
+            conversation_id, seq, recipient_uid = "", None, ""
         else:
-            conversation_id, seq = resolved
+            conversation_id, seq, recipient_uid = resolved
 
     meta_json = ""
     if meta:
@@ -423,6 +436,16 @@ def insert_message(conn: sqlite3.Connection, *,
         prev = find_by_client_msg_id(conn, client_msg_id)
         if prev is not None:
             return _stored_payload(prev, duplicate=True)
+
+    # 多设备投递（P2）：**落库即入队**（同一事务）。队列行是「还没被任何设备确认
+    # 收到」的账；任一设备 ack ⇒ 出队（`note_device_delivery`）。
+    # 失败不伤主链路（SAVEPOINT 隔离）：消息已在库里，最坏也只是少一行队列账，
+    # 客户端按会话 seq 同步仍能补齐 —— 与「落库成功才回 201」的承诺不冲突。
+    if recipient_uid and conversation_id:
+        row = conn.execute("SELECT * FROM flute_messages WHERE id = ?",
+                           (int(cursor.lastrowid or 0),)).fetchone()
+        _in_savepoint(conn, "pending_queue",
+                      lambda: unified_delivery.enqueue_message(conn, row, recipient_uid))
     return {
         "id": int(cursor.lastrowid or 0),
         "msg_id": client_msg_id or "",
@@ -730,8 +753,18 @@ def upsert_receipt(conn: sqlite3.Connection, *, conversation_id: str, uid: str,
 
 
 def record_receipt(conn: sqlite3.Connection, *, uid: str, conversation_id: str,
-                   seq, state: str) -> dict:
-    """`POST /conversations/{id}/receipts` 的语义面（鉴权在 server 侧先做）。"""
+                   seq, state: str, device_id: str = "") -> dict:
+    """回执的语义面（鉴权在 server 侧先做）。
+
+    delivered 是**设备级**事实、read 是**账号级**事实（设计 §4）—— 两者的落点：
+
+      * `receipts`（账号级）        任一设备 ack ⇒ 账号级 delivered / read（只升不降）
+      * `device_cursors`（设备级）  给了 `device_id` 才写：`last_seq` / `last_read_seq`
+      * `pending_deliveries`        账号级 delivered ⇒ 该会话 seq 之前的队列行出队
+
+    只报 `delivered` 不报 `read` 的客户端（agent 常见）行为与 P1 完全一致；
+    多带一个 `device_id` 只是多了设备游标与出队两笔账。
+    """
     conv = require_participant(conn, conversation_id, uid)
     state = str(state or "").strip()
     if state not in RECEIPT_STATES:
@@ -749,10 +782,22 @@ def record_receipt(conn: sqlite3.Connection, *, uid: str, conversation_id: str,
         raise BadRequest(
             f"seq 超出会话进度（last_seq={last_seq}）", code="seq_ahead_of_conversation",
             extra={"last_seq": last_seq})
-    result = upsert_receipt(conn, conversation_id=conversation_id, uid=uid,
-                            seq=seq, state=state)
+
+    device_id = str(device_id or "").strip()
+    if device_id:
+        # 设备级 + 账号级 + 出队：一次写全（`note_device_delivery` 是唯一写口）
+        result = unified_delivery.note_device_delivery(
+            conn, uid=uid, device_id=device_id, conversation_id=conversation_id,
+            seq=seq, state=state)
+    else:
+        result = upsert_receipt(conn, conversation_id=conversation_id, uid=uid,
+                                seq=seq, state=state)
+        if state in RECEIPT_STATES:
+            # 账号级 delivered ⇒ 队列出队（没有设备 ≠ 不算收到：HTTP 回执就是 ack）
+            unified_delivery.drop_through(conn, uid, conversation_id, seq)
     result["seq"] = seq
     result["state"] = state
+    result["device_id"] = device_id
     return result
 
 

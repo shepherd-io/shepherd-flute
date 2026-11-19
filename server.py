@@ -112,6 +112,7 @@ from protocol_spec import (
 # 传输面（连接 / 队列 / 会话 / 消息）仍以 agent_id 为键，本期只加身份层。
 import accounts
 import identity
+import unified_delivery
 import unified_messages
 import unified_model
 
@@ -1761,9 +1762,28 @@ class FluteHandler(BaseHTTPRequestHandler):
             return self._send_error(400, f"limit 需为整数（收到 {limit_raw!r}）")
 
         with _ws_lock:
-            connected = {a: w is not None for a, w in _ws_connections.items()}
+            # P2：`_ws_connections` 按 uid 分桶 ⇒ 「在不在线」看该 agent 的连接计数；
+            # 队列深度把该账号**每台设备**的常驻队列都算上（legacy 队列只算一次）。
+            connected = {a: n > 0 for a, n in _ws_refcount.items()}
             queue_depth = {a: q.qsize() for a, q in _ws_queues_by_agent.items()}
+            for (uid_key, dev), q in _ws_device_queues.items():
+                meta = _ws_device_meta.get((uid_key, dev)) or {}
+                aid = meta.get("agent_id") or uid_key
+                if dev == _ws_default_device_id(aid):
+                    continue                    # legacy 队列已在上面计过
+                queue_depth[aid] = queue_depth.get(aid, 0) + q.qsize()
             last_seen = dict(_ws_last_seen)
+            devices_by_agent: dict = {}
+            device_idle_by_agent: dict = {}
+            for (uid_key, dev), _q in _ws_device_queues.items():
+                meta = _ws_device_meta.get((uid_key, dev)) or {}
+                aid = meta.get("agent_id") or uid_key
+                devices_by_agent.setdefault(aid, set()).add(dev)
+            for uid_key, devs in _ws_connections.items():
+                for dev in devs:
+                    meta = _ws_device_meta.get((uid_key, dev)) or {}
+                    aid = meta.get("agent_id") or uid_key
+                    device_idle_by_agent.setdefault(aid, set()).add(dev)
 
         conn = get_connection()
         try:
@@ -1792,7 +1812,10 @@ class FluteHandler(BaseHTTPRequestHandler):
                 "display_name": row["display_name"],
                 "connected": bool(connected.get(aid)),
                 "queue_depth": int(queue_depth.get(aid, 0)),
-                "queue_resident": aid in _ws_queues_by_agent,
+                "queue_resident": aid in _ws_queues_by_agent or aid in devices_by_agent,
+                # P2 多设备（加法）：这台 agent 的账号下有几台设备、哪几台在线
+                "devices": sorted(devices_by_agent.get(aid, ())),
+                "devices_online": sorted(device_idle_by_agent.get(aid, ())),
                 "pending_dm": slot["count"],
                 # 可观测口径（本卡要求 4）：深度 + oldest（秒 / 条目 id）直接可读，
                 # 便于后续按 `pending_oldest_age_s` 做告警，而不必自己重算。
@@ -2798,23 +2821,32 @@ class FluteHandler(BaseHTTPRequestHandler):
         return self._send_json(payload, result["status"])
 
     def _push_unified_message(self, message_id, target_uid, to_label):
-        """把新消息推给接收方（人没有传输面：P2 多设备 WS 才有多设备投递）。"""
+        """把新消息推给收件方的**所有设备**（P2：人 / agent 同一套）。
+
+        收件方是 agent ⇒ 用它的 `agent_id` 作传输键（老适配器的队列口径不变）；
+        是人 ⇒ 用 `uid`（她/他用 device_key 挂 WS 时按 uid 分桶）。
+        一个设备都没连过的人只靠 HTTP 拉取，这里入队没有意义。
+        """
         conn = get_connection()
         try:
             row = conn.execute(
-                "SELECT * FROM flute_messages WHERE id = ?", (int(message_id),)).fetchone()
+                "SELECT * FROM flute_messages WHERE id = ?",
+                (int(message_id),)).fetchone()
         finally:
             conn.close()
         if row is None:
             return
         agent_id = accounts.agent_id_for_uid(target_uid or "")
-        if not agent_id:
-            return                       # 人是纯 HTTP 客户端（本期）
+        key = agent_id or (target_uid or "")
+        if not key:
+            return
+        if not agent_id and not _ws_known_devices(target_uid):
+            return                       # 人没有 WS 设备（只靠 HTTP 增量拉取）
         msg_dict = dict(row)
         msg_dict["dm"] = True
         msg_dict["to"] = to_label
         msg_dict["type"] = row["msg_type"]
-        _enqueue_delayed(agent_id, msg_dict)
+        _enqueue_delayed(key, msg_dict)
 
     # ── POST /api/v1/conversations/{id}/receipts ─────────────
     def _post_receipt(self, conversation_id, body):
@@ -2828,7 +2860,8 @@ class FluteHandler(BaseHTTPRequestHandler):
                 conn.execute("BEGIN IMMEDIATE")
                 result = unified_messages.record_receipt(
                     conn, uid=account["uid"], conversation_id=conversation_id,
-                    seq=body.get("seq"), state=str(body.get("state") or ""))
+                    seq=body.get("seq"), state=str(body.get("state") or ""),
+                    device_id=str(body.get("device_id") or ""))
                 conn.commit()
             except unified_messages.MessageApiError:
                 conn.rollback()
@@ -3391,8 +3424,40 @@ CONNECTION_HEALTH_CAPABILITY = {
 #: 常驻队列最大深度（与接线前的 per-connection 队列同值，行为对齐）
 _WS_QUEUE_MAXSIZE = 500
 
-#: 每 agent 私有投递队列 —— **常驻**：不随连接销毁（F1）
+# ── v5.1 P2 多设备（设计 §6：一个账号可多设备同时在线的落地形态）──────────
+#
+#   _ws_connections[uid][device_id] = websocket     ← 设计 §6 的形状
+#
+# 兼容面：**老适配器（Hermes / Shepherd）握手不带 device_id**，服务端给它分配
+# `legacy-<agent_id>` 这个**固定**设备 id —— 于是「该账号只保留一条连接」的
+# 老行为逐字不变（同 device_id 重连 ⇒ 顶掉旧连接），日志/告警/`/connections`
+# 的口径也仍然是 agent_id。
+_ws_connections: dict[str, dict[str, "websockets.WebSocketServerProtocol"]] = {}
+#: `(uid, device_id)` ⇒ {agent_id, legacy, connected_at}（断连后保留：队列常驻、
+#: `/connections` 仍要能看见这台设备压着几条待投）
+_ws_device_meta: dict[tuple, dict] = {}
+#: 每 **设备** 私有投递队列 —— **常驻**：不随连接销毁（F1）。
+#: 一个账号多台设备各有一条队列：fanout 投递，谁也不抢谁的消息。
+_ws_device_queues: dict[tuple, "queue.Queue"] = {}
+#: 兼容面：agent_id ⇒ 它的 legacy 设备队列（`/connections` 的 `queue_resident`
+#: / `queue_depth` 与老剪枝逻辑都还按 agent_id 读它）
 _ws_queues_by_agent: dict[str, "queue.Queue"] = {}
+#: agent_id / uid ⇒ uid 的解析缓存（别名表是追加式的，一个 id 只绑定一个 uid）
+_ws_uid_cache: dict[str, str] = {}
+#: legacy 设备 id 前缀（不带 device_id 的老适配器）
+LEGACY_DEVICE_PREFIX = "legacy-"
+#: device_id 形状：字母数字 + `_.:@-`，1–64 位（它是键，不是地址，不猜语义）
+_WS_DEVICE_ID_RE = re.compile(r"^[0-9A-Za-z_.:@-]{1,64}$")
+#: 现代设备连接后等 `sync` 帧的宽限（秒）：等到了先补发再转实时；等不到就
+#: 只补持久队列后照常转实时（不给客户端无限期挂起的理由）。
+_WS_SYNC_WAIT = float(os.environ.get("FLUTE_WS_SYNC_WAIT", "1.0"))
+#: 客户端 → 服务端的两种新帧（加法：老客户端从不发，行为不变）
+WS_SYNC_TYPE = "sync"
+WS_RECEIPT_TYPE = "receipt"
+#: 服务端 → 客户端的补充帧（只在客户端先发了 sync / receipt 之后才出现）
+WS_SYNC_COMPLETE_EVENT = "sync_complete"
+WS_RECEIPT_ACK_EVENT = "receipt_ack"
+
 #: 最近一次「本 agent 有活动连接」的证明（连接建立 / 收到客户端 ping）
 _ws_last_seen: dict[str, float] = {}
 _ws_alert_lock = threading.Lock()
@@ -3476,20 +3541,124 @@ def _flute_debug(line: str) -> None:
     _ws_log(line)
 
 
-def _ws_agent_queue(agent_id: str) -> "queue.Queue":
-    """取／建 agent 的常驻投递队列。**只建不删**：连接断开会话不影响它（F1）。"""
+def _ws_uid_for(agent_id: str) -> str:
+    """传输键（agent_id / uid）⇒ 账号 uid。
+
+    别名表是**追加式**的（一个 agent_id 只会绑定到同一个 uid），故缓存无 TTL；
+    `accounts.uid_for_agent_id` 解析不到 ⇒ 原样返回（老库半迁移状态下
+    「agent_id 自己就是键」，与接线前一致）。
+    """
+    key = (agent_id or "").strip()
+    if not key:
+        return ""
     with _ws_lock:
-        q = _ws_queues_by_agent.get(agent_id)
+        hit = _ws_uid_cache.get(key)
+    if hit:
+        return hit
+    try:
+        uid = accounts.uid_for_agent_id(key) or key
+    except Exception:                              # pragma: no cover - 查库失败按原样
+        uid = key
+    with _ws_lock:
+        _ws_uid_cache[key] = uid
+    return uid
+
+
+def _ws_default_device_id(agent_id: str) -> str:
+    """老客户端（不带 device_id）的**固定**设备 id —— 保证「一个账号一条连接」。"""
+    return f"{LEGACY_DEVICE_PREFIX}{agent_id}"
+
+
+def _ws_device_queue(uid: str, device_id: str) -> "queue.Queue":
+    """取／建**设备**的常驻投递队列。**只建不删**：连接断开不影响它（F1）。"""
+    key = (uid, device_id)
+    with _ws_lock:
+        q = _ws_device_queues.get(key)
         if q is None:
             q = queue.Queue(maxsize=_WS_QUEUE_MAXSIZE)
-            _ws_queues_by_agent[agent_id] = q
+            _ws_device_queues[key] = q
         return q
 
 
-def _ws_connection_alive(agent_id: str) -> bool:
-    """投递前检查连接状态（F1）：连接不在 ⇒ 调用方**保留待投**，不丢。"""
+def _ws_agent_queue(agent_id: str) -> "queue.Queue":
+    """兼容面：取 agent 的 **legacy 设备**队列（老适配器不带 device_id）。
+
+    行为与接线前逐字一致（队列常驻、按 agent_id 可查）；不同之处只在内部按
+    `(uid, device_id)` 分桶 —— 于是同一账号的现代设备各有自己的队列。
+    """
+    uid = _ws_uid_for(agent_id)
+    device_id = _ws_default_device_id(agent_id)
+    q = _ws_device_queue(uid, device_id)
     with _ws_lock:
-        return _ws_connections.get(agent_id) is not None
+        _ws_queues_by_agent.setdefault(agent_id, q)
+    return q
+
+
+def _ws_register_device(uid: str, device_id: str, websocket, *, agent_id: str,
+                        legacy: bool):
+    """登记一条设备连接。返回被顶掉的旧连接（同 uid+device_id 重连时）。
+
+    `legacy=True` ⇒ 该 agent 的队列同时登记进 `_ws_queues_by_agent`
+    （`/connections` 的口径不变）。
+    """
+    with _ws_lock:
+        bucket = _ws_connections.setdefault(uid, {})
+        previous = bucket.get(device_id)
+        bucket[device_id] = websocket
+        _ws_device_meta[(uid, device_id)] = {
+            "agent_id": agent_id, "legacy": bool(legacy),
+            "connected_at": time.time(),
+        }
+        if agent_id:
+            _ws_refcount[agent_id] = _ws_refcount.get(agent_id, 0) + 1
+            _ws_last_seen[agent_id] = time.time()
+        if legacy and agent_id:
+            _ws_queues_by_agent.setdefault(
+                agent_id, _ws_device_queues.get((uid, device_id))
+                or _ws_agent_queue(agent_id))
+        return previous
+
+
+def _ws_unregister_device(uid: str, device_id: str, websocket):
+    """摘连接（只摘自己，不误摘同 device_id 的新连接）。返回 (是否摘掉, 剩余数, agent_id)。"""
+    with _ws_lock:
+        bucket = _ws_connections.get(uid) or {}
+        removed = bucket.get(device_id) is websocket
+        if removed:
+            bucket.pop(device_id, None)
+        if not bucket:
+            _ws_connections.pop(uid, None)
+        meta = _ws_device_meta.get((uid, device_id)) or {}
+        agent_id = meta.get("agent_id") or ""
+        if removed and agent_id:
+            _ws_refcount[agent_id] = max(0, _ws_refcount.get(agent_id, 1) - 1)
+            if _ws_refcount[agent_id] == 0:
+                _ws_refcount.pop(agent_id, None)
+        remaining = _ws_refcount.get(agent_id, 0) if agent_id else 0
+        return removed, remaining, agent_id
+
+
+def _ws_live_devices(uid: str) -> dict:
+    """该账号**此刻在线**的设备（`{device_id: websocket}`）。"""
+    with _ws_lock:
+        return dict(_ws_connections.get(uid) or {})
+
+
+def _ws_known_devices(uid: str) -> list:
+    """该账号**已知**的设备（含已断开、队列仍常驻的）：`[(device_id, queue, meta)]`。"""
+    with _ws_lock:
+        keys = [k for k in _ws_device_queues if k[0] == uid]
+        items = [(device_id, _ws_device_queues[(uid, device_id)],
+                  dict(_ws_device_meta.get((uid, device_id)) or {}))
+                 for (_, device_id) in keys]
+    return items
+
+
+def _ws_connection_alive(agent_id: str) -> bool:
+    """投递前检查连接状态（F1）：该账号**任一设备**在线 ⇒ 算在线。"""
+    uid = _ws_uid_for(agent_id)
+    with _ws_lock:
+        return bool(_ws_connections.get(uid))
 
 
 def _ws_outage_first_line(agent_id: str) -> bool:
@@ -3848,18 +4017,82 @@ def _ws_prune_agent_queue(agent_id: str) -> int:
 #  v3.0 WebSocket endpoint
 # ═══════════════════════════════════════════════════════
 
-_ws_connections: dict[str, "websockets.WebSocketServerProtocol"] = {}
-_ws_lock = threading.Lock()
+_ws_lock = threading.RLock()
 
-_ws_refcount: dict[str, int] = {}  # track active connection count per agent_id
+_ws_refcount: dict[str, int] = {}  # 每个传输键（agent_id / uid）的活动连接数
+
+
+# ── P2 多设备：连接握手里的 device_id ─────────────────────────────────
+def _ws_parse_device(raw: str) -> str:
+    """校验/规范化客户端给的 `device_id`。空串 ⇒ 交给调用方走 legacy 通道。"""
+    device_id = (raw or "").strip()
+    if not device_id:
+        return ""
+    if not _WS_DEVICE_ID_RE.match(device_id):
+        raise ValueError("device_id 形状不合法（1-64 位字母/数字/_.:@-）")
+    return device_id
+
+
+def _ws_principal(websocket, qs):
+    """握手鉴权：返回 `(principal, uid, device_id, error)`。
+
+    * `principal is None` ⇒ 凭据无效（调用方关连接 4002）
+    * `error` 非空        ⇒ device_id 形状不合法（调用方关连接 4003）
+
+    token 认三类凭据（与 HTTP 面同一套，不新开认证路径）：
+      * `agent_keys` 里的 agent_key（agent）
+      * `flute_agents.flute_token` / 动态 join token（存量 agent）
+      * `credentials.cred_type='device_key'`（人；P2 起人也能挂 WS 多设备）
+    """
+    token = qs.get("token", [""])[0]
+    if not token:
+        return None, "", "", "missing token"
+    agent = verify_agent_token(token)
+    if agent:
+        uid = agent.get("uid") or _ws_uid_for(agent["agent_id"])
+        agent_id = agent["agent_id"]
+        principal = {
+            "agent_id": agent_id, "uid": uid, "kind": "agent",
+            "display_name": agent.get("display_name") or agent_id,
+            "handle": agent.get("handle") or "", "framework": agent.get("framework") or "",
+            "credential": agent.get("credential") or "", "token": token,
+        }
+    else:
+        account = unified_messages.account_for_credential(token)
+        if not account:
+            return None, "", "", "invalid token"
+        uid = account["uid"]
+        agent_id = accounts.agent_id_for_uid(uid) or uid
+        principal = {
+            "agent_id": agent_id, "uid": uid, "kind": account["kind"],
+            "display_name": account["display_name"], "handle": account["handle"],
+            "framework": account["framework"] or "", "credential": "device_key",
+            "token": token,
+        }
+    try:
+        device_id = _ws_parse_device(qs.get("device_id", [""])[0])
+    except ValueError as exc:
+        _ws_log(f"[flute][WARN] WS handshake rejected: {exc} "
+                f"(agent={principal['agent_id']})")
+        return principal, uid, "", str(exc)
+    return principal, uid, device_id, ""
 
 
 async def _ws_handler(websocket, path=None):
-    """WebSocket connection handler — agent-level, token-authenticated.
-    
-    Uses asyncio.Queue (not queue.Queue) to avoid blocking the event loop.
-    Messages are pushed from _delayed_worker via _ws_notify_agent → run_coroutine_threadsafe.
-    
+    """WebSocket connection handler —— 账号级、凭据鉴权、**多设备**（P2）。
+
+    协议（设计 §6）：
+
+        WS /ws?token=&device_id=
+        服务端 → {"event":"connected", data:{...}}          （老客户端逐字兼容）
+        客户端 → {"type":"sync","cursors":{"cv_x":12}}       （可选；现代客户端）
+        服务端 → 该会话 seq>12 的消息帧 … → {"event":"sync_complete", data:{...}}
+        服务端 → 实时消息帧（裸消息：与旧链路同形状）
+
+    次序纪律（本卡验收「先入队、再补发、再转实时」）：投递队列**连接一建就挂上**，
+    新消息在补发进行中照常入队；投递泵在补发（或 `FLUTE_WS_SYNC_WAIT` 宽限）结束前
+    不启动 ⇒ 补发帧一定先于实时帧，且补发期间到达的消息一条不丢。
+
     Compatible with websockets >= 9.0 (path parameter optional for 13+).
     """
     # Parse token from path query string (works with both old and new websockets API)
@@ -3868,77 +4101,98 @@ async def _ws_handler(websocket, path=None):
     else:
         req_path = getattr(websocket, "path", path or "/")
     qs = parse_qs(req_path.split("?")[1]) if "?" in req_path else {}
-    token = qs.get("token", [""])[0]
 
-    if not token:
+    if not qs.get("token", [""])[0]:
         await websocket.close(4001, "Missing token")
         return
 
-    agent = verify_agent_token(token)
-    if not agent:
+    principal, uid, device_raw, device_error = _ws_principal(websocket, qs)
+    if principal is None:
         await websocket.close(4002, "Invalid token")
         return
+    if device_error:                                   # device_id 不合形状
+        await websocket.close(4003, device_error[:120])
+        return
 
-    agent_id = agent["agent_id"]
-    display_name = agent["display_name"]
-    framework = agent.get("framework", "hermes" if agent_id.startswith("hermes:") else "shepherd")
+    agent_id = principal["agent_id"] or uid
+    display_name = principal["display_name"]
+    framework = principal.get("framework") or ""
+    is_agent = principal.get("kind") == "agent" and bool(principal.get("agent_id"))
 
-    # Auto-register / dynamic join (same as SSE)
-    conn = get_connection()
-    existing = conn.execute(
-        "SELECT 1 FROM flute_agents WHERE agent_id = ?", (agent_id,)
-    ).fetchone()
-    if not existing:
-        conn.execute(
-            "INSERT OR IGNORE INTO flute_agents (agent_id, display_name, framework, flute_token) VALUES (?, ?, ?, ?)",
-            (agent_id, display_name, framework, token)
-        )
-        _ws_out(f"[flute] WS dynamic join: {agent_id} ({display_name})")
-    conn.execute("DELETE FROM flute_tokens WHERE token = ?", (token,))
-    conn.commit()
-    conn.close()
+    # 老客户端（Hermes / Shepherd 现状）不带 device_id ⇒ 固定 legacy 设备 id：
+    # 「一个账号只保留一条连接」的老行为因此逐字不变。
+    legacy = not device_raw
+    device_id = device_raw or _ws_default_device_id(agent_id)
+    if legacy:
+        _ws_log(f"[flute][WARN] WS handshake without device_id: {agent_id} ⇒ "
+                f"assigned {device_id} (legacy single-device behaviour)")
 
-    # v5.0：目录行必须有账号（uid + 别名）。动态加入是「目录里凭空多一行」的唯一入口，
-    # 不在这里补账号，按老 agent_id / 显示名寻址就会解析不到 —— 那是半迁移状态。
-    try:
-        accounts.ensure_account_for_legacy_agent(agent_id, display_name, framework)
-    except Exception as exc:  # pragma: no cover - 身份层降级不得拖死连接
-        _ws_log(f"[flute][WARN] identity backfill on WS join failed for {agent_id}: "
-                f"{type(exc).__name__}: {exc}")
+    if is_agent:
+        # Auto-register / dynamic join (same as SSE)
+        conn = get_connection()
+        existing = conn.execute(
+            "SELECT 1 FROM flute_agents WHERE agent_id = ?", (agent_id,)
+        ).fetchone()
+        if not existing:
+            conn.execute(
+                "INSERT OR IGNORE INTO flute_agents (agent_id, display_name, framework, flute_token) VALUES (?, ?, ?, ?)",
+                (agent_id, display_name, framework, principal["token"])
+            )
+            _ws_out(f"[flute] WS dynamic join: {agent_id} ({display_name})")
+        conn.execute("DELETE FROM flute_tokens WHERE token = ?", (principal["token"],))
+        conn.commit()
+        conn.close()
 
-    # Register connection + take the agent's **常驻** message queue (v4.6 F1).
-    # 接线前：每次连接新建一个队列、断开即销毁 ⇒ 重连前投递找不到队列被丢弃。
-    # 现在：队列挂在 agent 上（_ws_agent_queue 只建不删），连接只是队列的消费者。
-    msg_queue: queue.Queue = _ws_agent_queue(agent_id)
-    with _ws_lock:
-        _ws_connections[agent_id] = websocket
-        _ws_refcount[agent_id] = _ws_refcount.get(agent_id, 0) + 1
-        _ws_last_seen[agent_id] = time.time()
+        # v5.0：目录行必须有账号（uid + 别名）。动态加入是「目录里凭空多一行」的唯一入口，
+        # 不在这里补账号，按老 agent_id / 显示名寻址就会解析不到 —— 那是半迁移状态。
+        try:
+            accounts.ensure_account_for_legacy_agent(agent_id, display_name, framework)
+        except Exception as exc:  # pragma: no cover - 身份层降级不得拖死连接
+            _ws_log(f"[flute][WARN] identity backfill on WS join failed for {agent_id}: "
+                    f"{type(exc).__name__}: {exc}")
+
+    # Register connection + take the account's **常驻** device queue (F1 + P2).
+    # 每台设备一条常驻队列：多设备 fanout，谁也不抢谁的消息；断开不销毁队列。
+    msg_queue: queue.Queue = _ws_agent_queue(agent_id) if legacy else \
+        _ws_device_queue(uid, device_id)
+    previous = _ws_register_device(uid, device_id, websocket, agent_id=agent_id,
+                                   legacy=legacy)
+    if previous is not None and previous is not websocket:
+        # 同 device_id 重连 ⇒ 顶掉旧连接（legacy：老行为就是「后到的覆盖先到的」；
+        # 现代设备：同一台设备不该有两条连接，顶掉比让两条抢队列更可预测）。
+        try:
+            await previous.close(4004, "replaced by a newer connection")
+        except Exception:                          # pragma: no cover - 旧连接可能已死
+            pass
 
     # v4.8 F2 收口：**重连成功** ⇒ 结束上一次的失联期（下次真的再失联才重新打第一行）
     _ws_alert_rearm(agent_id)
 
-    conn = get_connection()
-    conn.execute(
-        "INSERT OR REPLACE INTO flute_connections (agent_id, connected_at) VALUES (?, datetime('now','localtime'))",
-        (agent_id,)
-    )
-    conn.commit()
-    conn.close()
+    if is_agent:
+        conn = get_connection()
+        conn.execute(
+            "INSERT OR REPLACE INTO flute_connections (agent_id, connected_at) VALUES (?, datetime('now','localtime'))",
+            (agent_id,)
+        )
+        conn.commit()
+        conn.close()
 
     _ws_log(f"[flute] WS connected: {agent_id} ({display_name}) "
-            f"[refcount={_ws_refcount.get(agent_id, 1)}]")
+            f"[device={device_id} uid={uid} "
+            f"devices={len(_ws_live_devices(uid))} refcount={_ws_refcount.get(agent_id, 1)}]")
 
     # v4.4: 记录「本次连接尚未协商」—— 老客户端不握手时服务端也不报错，
     # 但状态可查（/api/v1/agents 里 status=unnegotiated）。
-    begin_adapter_connection(agent_id)
+    if is_agent:
+        begin_adapter_connection(agent_id)
 
     # v4.4: 连接首帧下发 hello（协议版本 / 类型集 / 状态机 / 别名 / 契约指纹）。
     # 兼容性说明：hello 挂在既有 `connected` 帧的 data 里，而不是单独发一帧
     # 新 event —— 既有适配器（Hermes / Shepherd）对未知 event 帧会退化成
     # 「缺 type 的 chat」去解析，单独发帧会给线上网关制造假消息。
     # v4.6 加法：data 里多一个 connection_health 键（F4 双向健康检查能力声明）。
-    # 老客户端只读它认识的键，行为不变；它**不进协议指纹**（指纹算的是 spec 真源）。
+    # v5.1（P2）加法：`device_id` / `uid` / `devices` / `multi_device` —— 老客户端
+    # 只读它认识的键，行为不变；它们**不进协议指纹**（指纹算的是 spec 真源）。
     await websocket.send(json.dumps({
         "event": "connected",
         "data": {
@@ -3952,15 +4206,64 @@ async def _ws_handler(websocket, path=None):
             # （加法、不进协议指纹；docs/delivery-reliability.md §7.4；
             #   老客户端只读它认识的键 ⇒ 行为不变）。
             "inbound_cursor": _ws_inbound_cursor(agent_id),
+            # ── P2 多设备（加法）─────────────────────────────
+            "uid": uid,
+            "device_id": device_id,
+            "legacy_device": legacy,
+            "devices": sorted(_ws_live_devices(uid).keys()),
+            "multi_device": {
+                "device_id": device_id,
+                "sync_type": WS_SYNC_TYPE,
+                "sync_event": WS_SYNC_COMPLETE_EVENT,
+                "receipt_type": WS_RECEIPT_TYPE,
+                "sync_wait_s": _WS_SYNC_WAIT,
+            },
         },
     }, ensure_ascii=False))
 
-    # Replay pending messages
-    await _ws_replay_pending(agent_id, websocket)
+    # ── 补发（重连补齐）────────────────────────────────────────────
+    if legacy:
+        # 老链路逐字不变：按 DB 里 owed-to-me 的 pending 补投一次，再剪常驻队列残留。
+        await _ws_replay_pending(agent_id, websocket, uid=uid, device_id=device_id)
+        _ws_prune_agent_queue(agent_id)
+    else:
+        # 现代设备：等 sync（≤ _WS_SYNC_WAIT）→ 按游标补发 → 再补持久队列 → 放行泵。
+        pass
 
-    # v4.6 F1：补投跑完后再清常驻队列的残留（已被补投/已送达的条目出队），
-    # 保证「补投一次、不重复」。仍在 pending 的条目保留给下面的泵送达。
-    _ws_prune_agent_queue(agent_id)
+    # ── 补发/实时 的次序闸（「先入队、再补发、再转实时」）───────────────
+    sync_gate = asyncio.Event()
+    sync_lock = asyncio.Lock()
+    sync_state: dict = {"received": False, "done": False, "result": {}}
+    if legacy:
+        sync_gate.set()                              # 老客户端不等 sync：立刻转实时
+
+    async def _bootstrap(cursors=None):
+        """补发（可选游标）＋ 持久队列 ＋ 放行泵。幂等：整条连接只做一遍。"""
+        async with sync_lock:
+            if cursors is not None and not sync_state["received"]:
+                sync_state["received"] = True
+                sync_state["result"] = await _ws_sync_replay(
+                    uid, device_id, websocket, cursors)
+            if not sync_state["done"]:
+                pending_n = await _ws_replay_pending_deliveries(
+                    uid, device_id, websocket, agent_id=agent_id)
+                sync_state["done"] = True
+                if pending_n:
+                    result = dict(sync_state["result"] or {})
+                    result["pending_replayed"] = pending_n
+                    sync_state["result"] = result
+                sync_gate.set()
+            return sync_state["result"]
+
+    async def _wait_bootstrap():
+        """泵启动前的一次等待：现代设备最多等 `_WS_SYNC_WAIT` 秒。"""
+        if legacy:
+            return
+        try:
+            await asyncio.wait_for(sync_gate.wait(), timeout=_WS_SYNC_WAIT)
+        except asyncio.TimeoutError:
+            # 没发 sync（或发得比宽限还晚）⇒ 只补持久队列，照常转实时。
+            await _bootstrap()
 
     # Start a background task to pump messages from the queue
     async def pump_messages():
@@ -3969,21 +4272,75 @@ async def _ws_handler(websocket, path=None):
         pump_count = 0
         idle_ticks = 0
 
-        def _mark_delivered(msg_json: str, agent: str) -> None:
-            """Mark a message as delivered after successful WS send."""
+        def _already_sent(msg_json: str) -> bool:
+            """设备级去重：这条消息**已经推给这台设备**了吗？
+
+            判据换成了 `device_cursors`（设备自己的账），而不再是 DB 的
+            `delivery_status`（账号级的账）。多设备下后者会把「另一台设备已收到」
+            误判成「这台也收到」—— 那正是第二台永远收不到消息的原因。
+            """
             try:
                 data = json.loads(msg_json)
-                msg_id = data.get("id")
-                if msg_id:
-                    conn = get_connection()
-                    conn.execute(
-                        "UPDATE flute_messages SET delivery_status = 'delivered' WHERE id = ?",
-                        (msg_id,)
-                    )
-                    conn.commit()
+            except (json.JSONDecodeError, TypeError):
+                return False
+            conv_id = data.get("unified_conv_id") or ""
+            seq = data.get("seq")
+            if not conv_id or seq is None:
+                return False
+            try:
+                conn = get_connection()
+                try:
+                    cursor = unified_delivery.device_cursor(conn, device_id, conv_id)
+                finally:
                     conn.close()
-            except Exception:
-                pass  # best-effort; don't crash the pump on DB errors
+                return int(seq) <= int(cursor)
+            except Exception:                      # pragma: no cover - 查询失败按「没发过」
+                return False
+
+        def _mark_delivered(msg_json: str) -> None:
+            """成功后记账：DB 状态 + 设备游标 + 账号级回执 + 队列出队（一次连接一次提交）。"""
+            try:
+                data = json.loads(msg_json)
+            except (json.JSONDecodeError, TypeError):
+                return
+            msg_row_id = data.get("id")
+            key = unified_delivery.queue_key(msg_row_id, data.get("msg_id"))
+            conv_id = data.get("unified_conv_id") or ""
+            seq = data.get("seq")
+            if msg_row_id is None and not conv_id:
+                return                             # 事件帧（receipt 等）：不记账
+            try:
+                conn = get_connection()
+                try:
+                    if msg_row_id:
+                        conn.execute(
+                            "UPDATE flute_messages SET delivery_status = 'delivered'"
+                            " WHERE id = ?", (msg_row_id,))
+                    if conv_id and seq is not None:
+                        # 推送成功 = 这台设备的 ack（与接线前的「发送成功即 delivered」
+                        # 同口径）；同时把账号级 delivered 与队列出队一起推进。
+                        unified_delivery.note_device_delivery(
+                            conn, uid=uid, device_id=device_id,
+                            conversation_id=conv_id, seq=seq, state="delivered")
+                    unified_delivery.drop(conn, uid, key)
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception:                      # pragma: no cover - best-effort
+                pass
+
+        def _bump_attempt(key: str) -> None:
+            try:
+                conn = get_connection()
+                try:
+                    unified_delivery.bump_attempt(conn, uid, key)
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception:                      # pragma: no cover
+                pass
+
+        await _wait_bootstrap()                    # 「先补发、再转实时」
 
         while True:
             try:
@@ -4021,25 +4378,18 @@ async def _ws_handler(websocket, path=None):
                         break
                 continue
             idle_ticks = 0
-            # v4.11 收口（P1 投递语义）：投递前**复核 DB 状态** —— 与重连剪枝
-            # `_ws_prune_agent_queue` 同一判据，但**每次投递都执行**（剪枝只在重连
-            # 时跑一次）。关闭这条重复投递窗口：一条 DM 落库 pending 后进常驻队列，
-            # 收件方重连时补投把它置 `replayed`；若 delayed-worker 的入队恰好落在
-            # 「重连剪枝之后」（生产上 = 单线程 delayed-worker 被调度延迟；测试里把
-            # 投递延迟窗口放大即可稳定复现），剪枝已跑完，泵会把这份残留再发一次
-            # ⇒ 同一 msg_id 在 WS 上收两帧（补投帧 + 实时候选副本）。
-            # 判据与剪枝逐字同源：「DB 里已不是 pending ⇒ 已被别的路径处理过」。
-            _status = _ws_msg_status(msg)
-            if _status is not None and _status != "pending":
-                _flute_debug(f"[flute][debug] pump_messages: skip already-handled "
-                             f"msg_id={_ws_msg_id(msg)} status={_status} for {agent_id}")
+            # v4.11/P2：投递前**按设备游标复核** —— 已推给这台设备的不再推第二遍
+            # （补投/游标补发已推进游标，队列里那一份是残留）。
+            if _already_sent(msg):
+                _flute_debug(f"[flute][debug] pump_messages: skip already-sent "
+                             f"msg_id={_ws_msg_id(msg)} device={device_id}")
                 continue
             try:
                 await websocket.send(msg)
             except Exception as send_exc:
                 # v4.6 F2：推送失败**不得静默丢弃** —— 消息放回常驻队列 + ERROR 告警。
                 # DB 里它仍是 pending（_mark_delivered 只在发送成功后调用），
-                # 重连后由补投（DM）／常驻队列送达，且不会重复（重连时按 DB 状态剪枝）。
+                # 重连后由补投（DM）／持久队列送达，且不会重复（游标去重）。
                 if isinstance(send_exc, websockets.ConnectionClosed):
                     # v4.9 日志规范：**事件驱动**（连接关闭）⇒ 保留并升为 WARN。
                     _ws_log(f"[flute][WARN] pump_messages: connection closed for {agent_id} "
@@ -4048,12 +4398,15 @@ async def _ws_handler(websocket, path=None):
                     msg_queue.put_nowait(msg)
                 except queue.Full:
                     pass
+                # P2：失败只记账（attempts += 1），**不删队列行** —— 等下次连接
+                _bump_attempt(unified_delivery.queue_key(_ws_msg_id(msg), None))
                 _ws_alert("push_failed", agent_id, msg_id=_ws_msg_id(msg),
-                          detail=f"WS send failed after {pump_count} msgs: "
+                          detail=f"WS send failed after {pump_count} msgs "
+                                 f"(device={device_id}): "
                                  f"{type(send_exc).__name__}: {send_exc}")
                 break
             # Mark as delivered to prevent replay on reconnect
-            await loop.run_in_executor(None, _mark_delivered, msg, agent_id)
+            await loop.run_in_executor(None, _mark_delivered, msg)
             # v4.8 F2 收口：**投递成功** ⇒ 重新武装（下次失联重新打第一行）
             _ws_alert_rearm(agent_id)
             pump_count += 1
@@ -4061,11 +4414,12 @@ async def _ws_handler(websocket, path=None):
             #   ⇒ debug 级（默认关）。「消息已投」的权威证据在 DB（delivered）。
             if pump_count <= 3 or pump_count % 50 == 0:
                 _flute_debug(f"[flute][debug] pump_messages: sent #{pump_count} to {agent_id} "
-                             f"(qsize={msg_queue.qsize()})")
+                             f"(device={device_id} qsize={msg_queue.qsize()})")
     pump_task = asyncio.create_task(pump_messages())
 
-    # v4.4: 入站帧读取任务 —— 只处理 hello_ack（握手），其余帧忽略。
-    # 之前 WS 是单向的（服务端只发），协议协商需要客户端能回一句话。
+    # v4.4: 入站帧读取任务 —— hello_ack（握手）/ ping（健康检查）之外，
+    # P2 新增两类**加法**帧：`sync`（补发游标）与 `receipt`（设备级回执）。
+    # 老客户端从不发这两类帧 ⇒ 行为与接线前一致（其余帧一律忽略）。
     async def read_frames():
         while True:
             try:
@@ -4098,6 +4452,43 @@ async def _ws_handler(websocket, path=None):
                     except websockets.ConnectionClosed:
                         break
                     continue
+                if isinstance(data, dict) and str(
+                        data.get("type") or data.get("event") or "") == WS_SYNC_TYPE:
+                    try:
+                        cursors = _ws_parse_sync_cursors(data.get("cursors"))
+                    except ValueError as exc:
+                        await websocket.send(json.dumps({
+                            "event": "sync_error",
+                            "data": {"error": str(exc)},
+                        }, ensure_ascii=False))
+                        continue
+                    result = await _bootstrap(cursors)
+                    try:
+                        await websocket.send(json.dumps({
+                            "event": WS_SYNC_COMPLETE_EVENT,
+                            "data": {"device_id": device_id,
+                                     "requested": cursors, **result},
+                        }, ensure_ascii=False))
+                    except websockets.ConnectionClosed:
+                        break
+                    continue
+                if isinstance(data, dict) and str(
+                        data.get("type") or data.get("event") or "") == WS_RECEIPT_TYPE:
+                    try:
+                        receipt = _ws_apply_receipt(uid, device_id, data)
+                    except unified_messages.MessageApiError as exc:
+                        await websocket.send(json.dumps({
+                            "event": WS_RECEIPT_ACK_EVENT,
+                            "data": {"error": exc.message, "code": exc.code},
+                        }, ensure_ascii=False))
+                        continue
+                    try:
+                        await websocket.send(json.dumps({
+                            "event": WS_RECEIPT_ACK_EVENT, "data": receipt,
+                        }, ensure_ascii=False))
+                    except websockets.ConnectionClosed:
+                        break
+                    continue
                 continue  # 非握手帧：忽略（保持既有单向行为不变）
             try:
                 report = handle_hello_ack(agent_id, ack)
@@ -4112,7 +4503,7 @@ async def _ws_handler(websocket, path=None):
 
     read_task = asyncio.create_task(read_frames())
 
-    # Queue registration is now implicit in `_ws_agent_queue(agent_id)` above
+    # Queue registration is implicit in the `_ws_device_queue()` call above
     # (v4.6 F1: the queue is resident, not per-connection) — nothing to store here.
 
     # v4.6 F1 收口：连接的**摘除时机**必须准。
@@ -4135,34 +4526,33 @@ async def _ws_handler(websocket, path=None):
     finally:
         pump_task.cancel()
         read_task.cancel()
-        with _ws_lock:
-            # Pop old connection; keep newer connection if a reconnect happened
-            # v4.6 F1: **队列不随连接销毁** —— 这里只摘连接，队列留在 agent 上，
-            # 重连后由同一个队列继续投递（接线前这里连队列一起 pop，重连前投递即丢）。
-            if _ws_connections.get(agent_id) is websocket:
-                _ws_connections.pop(agent_id, None)
-            _ws_refcount[agent_id] = max(0, _ws_refcount.get(agent_id, 1) - 1)
-            remaining = _ws_refcount.get(agent_id, 0)
-            # Clean up zero-count entries
-            if remaining == 0:
-                _ws_refcount.pop(agent_id, None)
+        # v4.6 F1：**队列不随连接销毁** —— 这里只摘连接，队列留在账号上，
+        # 重连后由同一批队列继续投递（接线前这里连队列一起 pop，重连前投递即丢）。
+        removed, remaining, _ = _ws_unregister_device(uid, device_id, websocket)
         # Only delete from DB when no more connections remain for this agent
-        if remaining == 0:
+        if remaining == 0 and agent_id:
             conn = get_connection()
             conn.execute("DELETE FROM flute_connections WHERE agent_id = ?", (agent_id,))
             conn.commit()
             conn.close()
-        _ws_log(f"[flute] WS disconnected: {agent_id}"
+        _ws_log(f"[flute] WS disconnected: {agent_id} device={device_id}"
                 f"{' (all gone)' if remaining == 0 else f' ({remaining} remaining)'}"
                 f" [queue kept resident]")
-
 
 # NOTE(v4.6): agent 级队列注册表已上移到「连接层可靠性」段（_ws_queues_by_agent
 # 现在是常驻表，不随连接销毁）——此处不再重复声明。
 
 
-async def _ws_replay_pending(agent_id: str, websocket):
-    """Replay pending messages for an agent over WebSocket."""
+async def _ws_replay_pending(agent_id: str, websocket, uid: str = "",
+                             device_id: str = ""):
+    """Replay pending messages for an agent over WebSocket（老链路；行为逐字不变）。
+
+    P2 加法：多两个可选参数 `uid` / `device_id` —— 补投成功后顺手推进**这台设备**
+    的游标与账号级 delivered，并把该条从持久队列里出队。老调用方（不传）行为与
+    接线前完全一致；游标只用于「这台设备已经收到的不再推第二遍」。
+    """
+    device_id = device_id or _ws_default_device_id(agent_id)
+    uid = uid or _ws_uid_for(agent_id)
     try:
         conn = get_connection()
         candidates = conn.execute("""
@@ -4203,6 +4593,25 @@ async def _ws_replay_pending(agent_id: str, websocket):
             conn.close()
             return
 
+        # P2 加法：已经推给这台设备的（游标之前的）不再推第二遍。
+        # 单设备（老适配器）时游标总是落后于待投 ⇒ 这条过滤恒不命中，行为不变。
+        cursors: dict = {}
+        filtered = []
+        for row in rows:
+            conv_id = row["unified_conv_id"] or ""
+            seq = row["seq"]
+            if conv_id and seq is not None:
+                cur = cursors.get(conv_id)
+                if cur is None:
+                    cur = unified_delivery.device_cursor(conn, device_id, conv_id)
+                    cursors[conv_id] = cur
+                if int(seq) <= cur:
+                    unified_delivery.drop(
+                        conn, uid, unified_delivery.queue_key(row["id"], row["msg_id"]))
+                    continue
+            filtered.append(row)
+        rows = filtered
+
         _ws_out(f"[flute] WS replay: found {len(rows)} pending for {agent_id}, sending...")
         replayed_ids = []
         for row in rows:
@@ -4210,6 +4619,14 @@ async def _ws_replay_pending(agent_id: str, websocket):
             msg["replayed"] = True
             replayed_ids.append(msg["id"])
             await websocket.send(json.dumps(msg, ensure_ascii=False))
+            conv_id = row["unified_conv_id"] or ""
+            if uid and conv_id and row["seq"] is not None:
+                # 设备级游标 + 账号级 delivered + 出队（一次写全）
+                unified_delivery.note_device_delivery(
+                    conn, uid=uid, device_id=device_id, conversation_id=conv_id,
+                    seq=row["seq"], state="delivered")
+            unified_delivery.drop(
+                conn, uid, unified_delivery.queue_key(row["id"], row["msg_id"]))
 
         if replayed_ids:
             placeholders = ",".join("?" * len(replayed_ids))
@@ -4225,35 +4642,259 @@ async def _ws_replay_pending(agent_id: str, websocket):
         _ws_out(f"[flute] WS replay error for {agent_id}: {e}")
 
 
-def _ws_notify_agent(agent_id: str, msg_json: str):
-    """Push a message to an agent's WebSocket connection (called from _delayed_worker thread).
+# ═══════════════════════════════════════════════════════
+#  P2：sync 协议 / 持久队列补发 / 设备级回执
+# ═══════════════════════════════════════════════════════
 
-    Uses the agent's **resident** queue (v4.6 F1) — same thread-safe queue.Queue pattern
-    as before, but the queue is no longer destroyed with the connection, so a message
-    handed over while the agent is offline is still there when it reconnects.
+def _ws_parse_sync_cursors(raw) -> dict:
+    """客户端上报的游标 `{conversation_id: seq}`（形状不对 ⇒ ValueError）。
 
-    v4.6 投递前三查（**不静默丢弃**）：
-      1) 连接不在  ⇒ 保留待投（DB 仍为 pending，重连后补投/常驻队列送达）＋ ERROR 告警
-      2) 队列满    ⇒ 保留待投（同上）＋ ERROR 告警
-      3) 正常      ⇒ 入队（行为与接线前逐字一致）
-
-    v4.9 日志规范（docs/delivery-reliability.md §六）：①② 是**事件驱动**
-    （出问题才发生）⇒ `[flute][WARN]` 常驻可见；③ 的「已入队」是**流水驱动**
-    ⇒ `[flute][debug]`，默认不输出（`FLUTE_LOG_DEBUG=1` 打开）。
+    游标是**客户端**的事：它说自己看到哪儿，服务端只按这个数补发。
     """
-    q = _ws_queues_by_agent.get(agent_id)
-    if q is None and not _WS_QUEUE_RESIDENT:
-        # 摘除开关：回到接线前行为（找不到队列 ⇒ 丢弃），但仍必须告警
-        # v4.8 F2 收口：同一失联期只打第一行（DB 仍逐条记账）
-        first = _ws_outage_first_line(agent_id)
-        if first:
-            _ws_log(f"[flute][WARN] _ws_notify_agent: NO QUEUE for {agent_id}")
-        _ws_alert("no_connection", agent_id, msg_id=_ws_msg_id(msg_json),
-                  detail="no resident queue (F1 disabled) — message dropped",
-                  muted=not first)
-        return
-    if q is None:
-        q = _ws_agent_queue(agent_id)
+    if raw in (None, "", b""):
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("cursors 必须是对象：{conversation_id: seq}")
+    if len(raw) > 200:
+        raise ValueError("cursors 最多 200 条会话")
+    out = {}
+    for key, value in raw.items():
+        conv_id = str(key or "").strip()
+        if not conv_id or len(conv_id) > 64:
+            raise ValueError(f"非法 conversation_id：{key!r}")
+        try:
+            seq = int(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"非法游标 seq：{value!r}（会话 {conv_id}）")
+        if seq < 0:
+            raise ValueError(f"游标 seq 不能为负（会话 {conv_id}）")
+        out[conv_id] = seq
+    return out
+
+
+async def _ws_sync_replay(uid: str, device_id: str, websocket, cursors: dict) -> dict:
+    """按客户端游标补发：每个会话从 `cursor+1` 起补，补完转实时。
+
+    设计 §6：「游标是客户端上报的，服务端只做比对与补发；服务端不猜客户端看到
+    哪里。」起点**照客户端说的**（哪怕服务端自己的 `device_cursors` 更靠前 ——
+    客户端可能本地丢了帧，它唯一能说清的就是「我看到哪儿」）。客户端按
+    `(conversation_id, seq)` 去重，所以「宁多补一条」比「漏一条」安全。
+
+    非参与者的会话**静默跳过**：WS 面不做 404 探针（HTTP 面才是权威判据）。
+    """
+    summary: dict = {"replayed": 0, "conversations": {}, "skipped": []}
+    if not cursors:
+        return summary
+    conn = get_connection()
+    try:
+        for conv_id, from_seq in cursors.items():
+            try:
+                conv = unified_messages.require_participant(conn, conv_id, uid)
+            except unified_messages.MessageApiError:
+                summary["skipped"].append(conv_id)
+                continue
+            sent_to = int(from_seq)
+            count = 0
+            while True:
+                page = unified_delivery.message_page(conn, conv_id, sent_to)
+                if not page:
+                    break
+                for msg in page:
+                    msg["replayed"] = True
+                    await websocket.send(json.dumps(msg, ensure_ascii=False))
+                    sent_to = int(msg["seq"])
+                    count += 1
+                    unified_delivery.note_device_delivery(
+                        conn, uid=uid, device_id=device_id,
+                        conversation_id=conv_id, seq=msg["seq"], state="delivered")
+                conn.commit()
+                if len(page) < unified_delivery.REPLAY_BATCH_LIMIT:
+                    break
+            summary["replayed"] += count
+            summary["conversations"][conv_id] = {
+                "from_seq": int(from_seq), "to_seq": sent_to, "count": count,
+                "last_seq": int(conv["last_seq"] or 0),
+            }
+        return summary
+    finally:
+        conn.close()
+
+
+async def _ws_replay_pending_deliveries(uid: str, device_id: str, websocket,
+                                        *, agent_id: str = "") -> int:
+    """重连补发**持久队列**（`pending_deliveries`）—— 进程重启后仍能投递的那条路径。
+
+    与「按游标补发」互补：
+
+      * 游标补发解决「这台设备看到哪儿」（任一台设备收到过、它没收到也算）
+      * 持久队列解决「这条消息还没被**任何**设备确认收到」（含重启前入队的那批）
+
+    两步都过同一道游标闸，所以不会重复；先写游标再出队，所以不会漏。
+    """
+    try:
+        conn = get_connection()
+    except Exception as exc:                       # pragma: no cover
+        _ws_log(f"[flute][WARN] pending replay: db unavailable for {uid}: {exc!r}")
+        return 0
+    sent = 0
+    try:
+        items = unified_delivery.list_pending(conn, uid)
+        if not items:
+            return 0
+        cursors: dict = {}
+        for item in items:
+            msg = dict(item["message"])
+            key = item["key"]
+            conv_id = msg.get("unified_conv_id") or ""
+            seq = msg.get("seq")
+            row_id = msg.get("id")
+            cur = 0
+            if conv_id:
+                if conv_id not in cursors:
+                    cursors[conv_id] = unified_delivery.device_cursor(
+                        conn, device_id, conv_id)
+                cur = cursors[conv_id]
+            # 超补投时效已被巡检归档 ⇒ 出队，不再投
+            if (msg.get("delivery_status") or "") == "expired":
+                unified_delivery.drop(conn, uid, key)
+                continue
+            # 这台设备已经收到过 ⇒ 只出队
+            if conv_id and seq is not None and int(seq) <= int(cur or 0):
+                unified_delivery.drop(conn, uid, key)
+                continue
+            msg["replayed"] = True
+            try:
+                await websocket.send(json.dumps(msg, ensure_ascii=False))
+            except Exception:
+                # 推送失败：**留在队列里**（attempts += 1），等下次连接
+                unified_delivery.bump_attempt(conn, uid, key)
+                conn.commit()
+                raise
+            if (msg.get("delivery_status") or "pending") == "pending" and row_id:
+                conn.execute(
+                    "UPDATE flute_messages SET delivery_status = 'replayed'"
+                    " WHERE id = ? AND delivery_status = 'pending'", (row_id,))
+            if conv_id and seq is not None:
+                unified_delivery.note_device_delivery(
+                    conn, uid=uid, device_id=device_id, conversation_id=conv_id,
+                    seq=seq, state="delivered")
+                cursors[conv_id] = int(seq)
+            unified_delivery.drop(conn, uid, key)
+            sent += 1
+        conn.commit()
+        if sent:
+            _ws_out(f"[flute] WS pending queue replay: {sent} delivered to "
+                    f"{agent_id or uid}/{device_id}")
+        return sent
+    finally:
+        conn.close()
+
+
+def _ws_push_event(uid: str, payload: dict, *, exclude_device: str = "") -> int:
+    """把一帧**事件**（receipt / presence 之类，不是消息）推进账号的设备队列。"""
+    try:
+        raw = json.dumps(payload, ensure_ascii=False)
+    except (TypeError, ValueError):                # pragma: no cover
+        return 0
+    n = 0
+    for device_id, q, _meta in _ws_known_devices(uid):
+        if device_id == exclude_device:
+            continue
+        try:
+            q.put_nowait(raw)
+            n += 1
+        except queue.Full:
+            pass
+    return n
+
+
+def _ws_apply_receipt(uid: str, device_id: str, data: dict) -> dict:
+    """WS 帧 `{"type":"receipt","conversation_id":"cv_x","seq":12,"state":"read"}`。
+
+    `delivered` 设备级、`read` 账号级（设计 §4）；写口只有
+    `unified_messages.record_receipt` 一处（HTTP 回执与 WS 回执同一段代码）。
+    落库后把回执事件 fanout 给**对端**与**本账号其它设备**（设计 §5.1 的
+    「推 A {receipt.read, seq}」+ 多设备已读同步）。
+    """
+    conv_id = str(data.get("conversation_id") or "").strip()
+    if not conv_id:
+        conv_id = str((data.get("data") or {}).get("conversation_id") or "").strip()
+    if not conv_id:
+        raise unified_messages.BadRequest("conversation_id 必填",
+                                         code="conversation_required")
+    seq = data.get("seq")
+    if seq is None:
+        seq = data.get("read_seq") if data.get("read_seq") is not None else data.get("delivered_seq")
+    state = str(data.get("state") or "").strip()
+    if not state:
+        state = "read" if data.get("read") else "delivered"
+
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = unified_messages.record_receipt(
+                conn, uid=uid, conversation_id=conv_id, seq=seq, state=state,
+                device_id=device_id)
+            conv = unified_messages.require_participant(conn, conv_id, uid)
+            conn.commit()
+        except unified_messages.MessageApiError:
+            conn.rollback()
+            raise
+        except sqlite3.OperationalError as exc:
+            conn.rollback()
+            raise unified_messages.MessageApiError(
+                f"写冲突，请重试：{exc}", code="write_conflict", status=503)
+        except BaseException:
+            conn.rollback()
+            raise
+    finally:
+        conn.close()
+
+    peer = conv["participant_hi"] if conv["participant_lo"] == uid else conv["participant_lo"]
+    event = {"event": "receipt",
+             "data": {"conversation_id": conv_id, "uid": uid, "device_id": device_id,
+                      "seq": int(seq or 0), "state": state,
+                      "delivered_seq": result.get("delivered_seq"),
+                      "read_seq": result.get("read_seq")}}
+    if peer:
+        _ws_push_event(_ws_uid_for(peer), event)
+    # 本账号的**其它**设备：未读数跟着归零（read 是账号级事实）
+    _ws_push_event(uid, dict(event, data=dict(event["data"], self=True)),
+                   exclude_device=device_id)
+    return result
+
+
+def _ws_notify_agent(agent_id: str, msg_json: str):
+    """把一条消息 fanout 到该账号的**所有设备**（P2；called from _delayed_worker）。
+
+    与接线前的差别只有一处：队列从「每 agent 一条」变成「每 device 一条」，
+    于是同一账号的两台设备**都能收到**（fanout），而不是谁先取走算谁的。
+
+    投递前三查（**不静默丢弃**，与接线前同口径）：
+      1) 一个已知设备都没有 ⇒ 建 legacy 设备队列保留待投（DB 仍 pending）＋ ERROR 告警
+      2) 当前无活动连接      ⇒ 照样入队（常驻队列等重连）＋ ERROR 告警（失联期只打第一行）
+      3) 队列满              ⇒ 保留待投（DB 仍 pending）＋ ERROR 告警
+
+    v4.9 日志规范：①② 是**事件驱动** ⇒ `[flute][WARN]` 常驻可见；
+    ③ 的「已入队」是**流水驱动** ⇒ `[flute][debug]`，默认不输出。
+    """
+    uid = _ws_uid_for(agent_id)
+    entries = _ws_known_devices(uid)
+
+    if not entries:
+        if not _WS_QUEUE_RESIDENT:
+            # 摘除开关：回到接线前行为（找不到队列 ⇒ 丢弃），但仍必须告警
+            first = _ws_outage_first_line(agent_id)
+            if first:
+                _ws_log(f"[flute][WARN] _ws_notify_agent: NO QUEUE for {agent_id}")
+            _ws_alert("no_connection", agent_id, msg_id=_ws_msg_id(msg_json),
+                      detail="no resident queue (F1 disabled) — message dropped",
+                      muted=not first)
+            return
+        # 首次投递即建 legacy 设备队列（老行为：队列挂在 agent 上、只建不删）
+        _ws_agent_queue(agent_id)
+        entries = _ws_known_devices(uid)
 
     if not _ws_connection_alive(agent_id):
         # 保留待投：消息在 DB 里仍是 pending，重连时由补投（DM）或常驻队列送达。
@@ -4266,15 +4907,21 @@ def _ws_notify_agent(agent_id: str, msg_json: str):
                   detail="no live WS connection — message retained as pending "
                          "(delivered on reconnect)",
                   muted=not first)
-    try:
-        q.put_nowait(msg_json)
-        _flute_debug(f"[flute][debug] _ws_notify_agent: queued to {agent_id} "
-                     f"(qsize={q.qsize()})")
-    except queue.Full:
-        _ws_log(f"[flute][WARN] _ws_notify_agent: QUEUE FULL for {agent_id}")
-        _ws_alert("queue_full", agent_id, msg_id=_ws_msg_id(msg_json),
-                  detail=f"resident queue full ({_WS_QUEUE_MAXSIZE}) — message retained "
-                         "as pending (delivered on reconnect)")
+
+    queued = 0
+    for device_id, q, _meta in entries:
+        try:
+            q.put_nowait(msg_json)
+            queued += 1
+        except queue.Full:
+            _ws_log(f"[flute][WARN] _ws_notify_agent: QUEUE FULL for "
+                    f"{agent_id} (device={device_id})")
+            _ws_alert("queue_full", agent_id, msg_id=_ws_msg_id(msg_json),
+                      detail=f"resident queue full ({_WS_QUEUE_MAXSIZE}) "
+                             f"device={device_id} — message retained "
+                             f"as pending (delivered on reconnect)")
+    _flute_debug(f"[flute][debug] _ws_notify_agent: queued to {agent_id} "
+                 f"devices={queued}")
 
 
 def _start_ws_server(host: str, port: int):

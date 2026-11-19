@@ -113,9 +113,13 @@ class WsLiveClient:
     用例要断言的是「服务端到底发了什么、发了几次」。
     """
 
-    def __init__(self, ws_url: str, token: str):
+    def __init__(self, ws_url: str, token: str, device_id: str | None = None):
         self.ws_url = ws_url
         self.token = token
+        #: P2 多设备：带上 device_id 就是一个独立设备；不带就是老客户端（legacy）
+        self.device_id = (device_id or "").strip() or None
+        self.url = (f"{ws_url}?token={token}"
+                    + (f"&device_id={self.device_id}" if self.device_id else ""))
         self.frames: "queue.Queue[dict]" = queue.Queue()
         self.closed_reason: str = ""
         self._loop = asyncio.new_event_loop()
@@ -133,7 +137,7 @@ class WsLiveClient:
         return fut.result(timeout)
 
     async def _connect(self):
-        self._ws = await _connect(f"{self.ws_url}?token={self.token}")
+        self._ws = await _connect(self.url)
         self._read_task = asyncio.create_task(self._read())
         return self._ws
 

@@ -289,6 +289,8 @@ def ensure_schema():
     _ensure_unified_model(conn)
     # 统一收发（P1）：msg_id / meta / credentials.expires_at / receipts（幂等）
     _ensure_unified_messages(conn)
+    # 多设备投递（P2）：pending_deliveries 离线持久队列（幂等）
+    _ensure_unified_delivery(conn)
     conn.commit()
     conn.close()
 
@@ -405,6 +407,19 @@ def _ensure_unified_messages(conn):
     report = unified_messages.ensure_api_schema(conn)
     if report.get("columns_added"):
         _out(f"[flute] migrate: 统一收发表结构已就绪（{report['columns_added']} 个加法列）")
+
+
+def _ensure_unified_delivery(conn):
+    """多设备投递（P2）：`pending_deliveries` 离线持久队列（幂等）。
+
+    实现只在 `unified_delivery` 一处；顺手清掉指向已删消息的孤儿队列行
+    （否则重启后补发会对着一条不存在的消息空转）。
+    """
+    import unified_delivery
+    conn.row_factory = sqlite3.Row
+    report = unified_delivery.ensure_delivery_schema(conn)
+    if report.get("orphans_pruned"):
+        _out(f"[flute] migrate: {report['orphans_pruned']} 条孤儿待投队列行已清理")
 
 
 def seed_channels():
