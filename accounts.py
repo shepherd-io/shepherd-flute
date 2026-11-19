@@ -170,6 +170,87 @@ def create_account(*, handle, display_name, framework="", status="active",
             conn.close()
 
 
+def create_human_account(*, handle, display_name, owner_uid="", status="active",
+                         conn=None) -> dict:
+    """注册一个**人**（`accounts.kind='human'`）。
+
+    人与 agent 同表同约束（handle 全局唯一），差别只在 `kind` —— 它只影响
+    「怎么认证」（device_key），不影响「怎么收发消息」。
+
+    🔴 人**不**进 `agent_accounts` / `flute_agents`：那两张表是智能体的传输面
+    目录（连接 / 队列以 `agent_id` 为键）。人没有 agent_id，也不需要伪造一个。
+    所以本函数只写 `accounts`（+ 可选 `owner_uid`，表达归属，不参与鉴权）。
+    """
+    handle = identity.normalize_handle(handle)
+    display_name = (display_name or "").strip()
+    if not display_name:
+        raise ValueError("display_name 不能为空")
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        uid = ""
+        for _ in range(UID_INSERT_ATTEMPTS):
+            candidate = identity.new_uid()
+            try:
+                conn.execute(
+                    "INSERT INTO accounts (uid, handle, display_name, kind, status,"
+                    " framework, owner_uid) VALUES (?, ?, ?, 'human', ?, '', ?)",
+                    (candidate, handle, display_name, status or "active",
+                     owner_uid or ""))
+                uid = candidate
+                break
+            except sqlite3.IntegrityError as exc:
+                if "accounts.uid" not in str(exc):
+                    # handle / display_name 撞了：重试同一个 handle 只会再撞一次
+                    raise
+        if not uid:
+            raise RuntimeError(f"uid 连续 {UID_INSERT_ATTEMPTS} 次插入冲突（CSPRNG 异常？）")
+        conn.commit()
+        return get_unified_account(uid, conn=conn)
+    finally:
+        if own:
+            conn.close()
+
+
+def get_unified_account(uid: str, conn=None):
+    """`accounts` 行（uid 精确查）。人 / agent 都走这里。"""
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        return conn.execute(
+            "SELECT * FROM accounts WHERE uid = ?", (uid,)).fetchone()
+    finally:
+        if own:
+            conn.close()
+
+
+def issue_device_key(uid: str, label: str = "", ttl_days: int = 30, conn=None) -> str:
+    """给人签一枚 `device_key`（返回**一次性明文**；库中只有哈希）。
+
+    有效期（设计 §2：30 天）落在 `credentials.expires_at`（P1 加法列，空串 =
+    不过期）。过期判据在 `unified_messages.account_for_credential`，不在本函数 ——
+    签发与校验各说一件事。
+    """
+    key = identity.new_device_key()
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        expires = ""
+        if ttl_days and int(ttl_days) > 0:
+            expires = conn.execute(
+                "SELECT datetime('now', 'localtime', ?) AS t",
+                (f"+{int(ttl_days)} days",)).fetchone()["t"]
+        conn.execute(
+            "INSERT INTO credentials (uid, cred_type, secret_hash, label, expires_at)"
+            " VALUES (?, 'device_key', ?, ?, ?)",
+            (uid, identity.hash_device_key(key), label or "", expires))
+        conn.commit()
+        return key
+    finally:
+        if own:
+            conn.close()
+
+
 def add_alias(alias: str, uid: str, note: str = "", conn=None) -> bool:
     """登记别名。已存在且指向别人 ⇒ False（不静默覆盖）。"""
     own = conn is None
@@ -619,9 +700,11 @@ def _conn():
 __all__ = [
     "RELATION_KINDS", "HANDLE_COOLDOWN_SECONDS", "IDENTITY_SCHEMA",
     "ensure_identity_schema", "backfill_legacy_agents",
-    "create_account", "add_alias", "get_by_uid", "get_by_handle", "get_by_alias",
+    "create_account", "create_human_account", "get_unified_account",
+    "add_alias", "get_by_uid", "get_by_handle", "get_by_alias",
     "resolve", "agent_id_for_uid", "uid_for_agent_id", "list_accounts",
     "ensure_account_for_legacy_agent",
-    "issue_agent_key", "rotate_agent_key", "account_for_key", "count_keys",
+    "issue_agent_key", "issue_device_key", "rotate_agent_key",
+    "account_for_key", "count_keys",
     "set_handle", "create_relation", "list_relations",
 ]

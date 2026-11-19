@@ -174,10 +174,31 @@ def looks_like_agent_key(value: str) -> bool:
     return isinstance(value, str) and value.strip().startswith(AGENT_KEY_PREFIX)
 
 
+# ── device_key（人的凭据）─────────────────────────────────────────
+#: 人的第一把凭据由内核签发（设计 §2）：网页/APP 登录后拿这枚 key 调牧笛。
+#: 前缀只为一眼看出类型 —— 与 uid「不加前缀」不矛盾：前缀属于凭据，不属于地址。
+DEVICE_KEY_PREFIX = "flute_dk_"
+
+
+def new_device_key() -> str:
+    """生成一次性明文设备凭据（**只在这里出现一次**，落库的只有哈希）。"""
+    return DEVICE_KEY_PREFIX + secrets.token_hex(AGENT_KEY_BYTES)
+
+
+def hash_device_key(key: str) -> str:
+    """device_key 的哈希 —— 与 agent_key 同一套 sha256（类型由 cred_type 表达）。"""
+    return hash_agent_key(key)
+
+
+def looks_like_device_key(value: str) -> bool:
+    return isinstance(value, str) and value.strip().startswith(DEVICE_KEY_PREFIX)
+
+
 __all__ = [
     "UID_ALPHABET", "UID_LENGTH", "UID_PATTERN", "UID_SPACE",
     "InvalidUID", "new_uid", "normalize_uid", "is_uid", "format_uid",
     "HANDLE_PATTERN", "InvalidHandle", "normalize_handle", "is_handle",
     "handle_from_legacy_id", "legacy_handle_prefixes", "handle_matches_legacy_id",
     "AGENT_KEY_PREFIX", "new_agent_key", "hash_agent_key", "looks_like_agent_key",
+    "DEVICE_KEY_PREFIX", "new_device_key", "hash_device_key", "looks_like_device_key",
 ]

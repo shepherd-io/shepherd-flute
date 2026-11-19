@@ -197,6 +197,7 @@ def _drain_state(db):
     db.execute("DELETE FROM flute_conversations")
     db.execute("DELETE FROM flute_messages")
     db.execute("DELETE FROM device_cursors")             # P0 统一模型（设备游标）
+    db.execute("DELETE FROM receipts")                   # P1 统一收发（账号级回执）
     db.execute("DELETE FROM conversations")              # P0 统一模型（会话 + seq 分配器）
     db.execute("DELETE FROM flute_ownership_audit")     # v4.4 归属校验审计
     db.execute("DELETE FROM flute_convergence_audit")   # v4.5 会话收敛审计

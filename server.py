@@ -112,6 +112,7 @@ from protocol_spec import (
 # 传输面（连接 / 队列 / 会话 / 消息）仍以 agent_id 为键，本期只加身份层。
 import accounts
 import identity
+import unified_messages
 import unified_model
 
 try:
@@ -1139,6 +1140,18 @@ class FluteHandler(BaseHTTPRequestHandler):
                 "display_name": agent.get("display_name") or "",
                 "via": agent.get("credential") or "token",
             }
+        # 人的凭据（design §2：内核签发的 device_key，只存哈希、可吊销、有有效期）。
+        # 只认 cred_type='device_key'：agent 侧判据顺序一个字不动。
+        device = unified_messages.account_for_credential(token)
+        if device:
+            return {
+                "kind": device["kind"],          # human（或把 device_key 发给 agent）
+                "uid": device["uid"],
+                "agent_id": accounts.agent_id_for_uid(device["uid"]) or "",
+                "handle": device["handle"],
+                "display_name": device["display_name"],
+                "via": "device_key",
+            }
         return {"kind": "invalid"}
 
     # ── v4.12 请求边界：未预期异常不再表现为「连接被拔」─────────────
@@ -1297,6 +1310,21 @@ class FluteHandler(BaseHTTPRequestHandler):
         if parts[0] == "messages" and len(parts) == 3 and parts[2] == "status":
             return self._get_message_status(parts[1])
 
+        # ── 统一收发（P1，design §9）──────────────────────────────
+        # GET /api/v1/me —— 当前账号（uid/handle/kind/display_name）
+        if parts[0] == "me" and len(parts) == 1:
+            return self._get_me()
+        # GET /api/v1/conversations            —— 我的会话（last_message_at 倒序）
+        # GET /api/v1/conversations/{id}       —— 单条会话（非参与者 404）
+        # GET /api/v1/conversations/{id}/messages?after_seq=&limit=
+        if parts[0] == "conversations":
+            if len(parts) == 1:
+                return self._list_my_conversations(qs)
+            if len(parts) == 2:
+                return self._get_my_conversation(parts[1])
+            if len(parts) == 3 and parts[2] == "messages":
+                return self._get_conversation_messages(parts[1], qs)
+
         # /api/v1/messages/sender/:agent_id  (v2.2: query messages by sender for bridge)
         if parts[0] == "messages" and len(parts) >= 3 and parts[1] == "sender":
             return self._get_messages_by_sender(parts[2], qs)
@@ -1380,6 +1408,17 @@ class FluteHandler(BaseHTTPRequestHandler):
         # /api/v1/relations  (v5.0: 建主子关系 —— 只有 parent 凭据能建)
         if parts[0] == "relations" and len(parts) == 1:
             return self._create_relation(body)
+
+        # ── 统一收发（P1，design §9）：人 / agent 同一个发送口 ──────────
+        # POST /api/v1/messages                     —— 统一发送（201 首投 / 200 重复）
+        # POST /api/v1/conversations/{id}/receipts  —— 回执（delivered / read）
+        # 🔴 必须排在 `/messages/to` 之前？不需要：`/messages/to` 要求 len>=2，
+        #    这里的条件是 len==1，两者互斥。
+        if parts[0] == "messages" and len(parts) == 1:
+            return self._post_unified_message(body)
+        if (parts[0] == "conversations" and len(parts) == 3
+                and parts[2] == "receipts"):
+            return self._post_receipt(parts[1], body)
 
         # /api/v1/messages/to  (point-to-point)
         if parts[0] == "messages" and len(parts) >= 2 and parts[1] == "to":
@@ -2282,6 +2321,10 @@ class FluteHandler(BaseHTTPRequestHandler):
         if principal["kind"] == "admin":
             return self._send_error(
                 403, "发送必须用智能体凭据（admin token 只能管理目录）")
+        if principal["kind"] == "human":
+            # 人的收发走统一接口（design §9：旧接口保留给存量适配器）
+            return self._send_error(
+                403, "人的消息请用 POST /api/v1/messages（统一收发接口）")
 
         to_name = body.get("to", "").strip()
         content = body.get("content", "").strip()
@@ -2564,12 +2607,18 @@ class FluteHandler(BaseHTTPRequestHandler):
         msg_id = None
         for _attempt in range(1, _DB_WRITE_RETRY_ATTEMPTS + 1):
             try:
-                cursor = conn.execute(
-                    "INSERT INTO flute_messages (channel_id, sender, content, msg_type, story_id, delivery_status, to_name, conversation_id, origin, sender_uid, target_uid) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
-                    (msg_channel, sender, content, msg_type, story_id, to_name, conversation_id,
-                     origin, sender_uid, target_uid)
+                # 落库与 seq 分配走**统一内核**（与新接口同一段代码）：
+                # 旧接口在这里只是适配层 —— 门禁 / 幂等账本 / 终态落痕仍由本函数
+                # 负责，存储面只有一处实现（`unified_messages.insert_message`）。
+                stored = unified_messages.insert_message(
+                    conn, channel_id=msg_channel, sender_label=sender,
+                    target_label=to_name, sender_uid=sender_uid,
+                    target_uid=target_uid, content=content, msg_type=msg_type,
+                    story_id=story_id, origin=origin, to_name=to_name,
+                    legacy_conversation_id=conversation_id,
+                    client_msg_id=None,       # 旧接口的幂等账本是 flute_idempotency
                 )
-                msg_id = cursor.lastrowid
+                msg_id = stored["id"]
                 row = conn.execute("SELECT * FROM flute_messages WHERE id = ?", (msg_id,)).fetchone()
 
                 # v4.5 幂等账本：首投就记（重复投递查到的就是这一条）
@@ -2584,17 +2633,6 @@ class FluteHandler(BaseHTTPRequestHandler):
                 # （`FLUTE_TERMINAL_GATE=off` 时不落痕 ⇒ 库与拦截面一起回到既有形状）
                 if term_mode != "off" and SPEC.is_terminal_type(msg_type):
                     mark_conversation_closed(conversation_id, msg_type, conn=conn)
-
-                # ── P0 统一模型双写（加法）──────────────────────────────
-                # 旧列 / 旧响应一个字不动：只补 `unified_conv_id` + `seq`。
-                # 与消息**同事务**：重试 rollback 时 seq 一并回滚，不留空洞。
-                # SAVEPOINT 隔离 ⇒ 镜像面失败不影响这条已落库的消息。
-                if msg_id is not None:
-                    unified_model.try_mirror_message(
-                        conn, message_id=int(msg_id), sender_uid=sender_uid,
-                        target_uid=target_uid, sender=sender, target=to_name,
-                        channel_id=msg_channel,
-                        created_at=(dict(row).get("created_at") or ""))
 
                 conn.commit()
                 break
@@ -2664,6 +2702,201 @@ class FluteHandler(BaseHTTPRequestHandler):
                         "已计入其未处理记账，并会在其协议状态里报告。",
             }
         return self._send_json(response, 201)
+
+    # ═══════════════════════════════════════════════════════
+    #  统一收发（P1）：人 / agent 同一套（design §5 §7 §8 §9）
+    # ═══════════════════════════════════════════════════════
+    def _unified_request(self, fn, *args):
+        """统一接口的请求边界：`MessageApiError` ⇒ 可判读的 JSON（不拔连接）。"""
+        try:
+            return fn(*args)
+        except unified_messages.MessageApiError as exc:
+            return self._send_json(exc.payload(), exc.status)
+
+    def _account_principal(self, conn):
+        """新接口的身份：**凭据** ⇒ `accounts` 行。
+
+        🔴 与旧接口的差别只在这一点：**没有**「本机回环免凭据」兼容路径。
+        design §8：发消息的 sender 只从凭据来 —— 回环通道是存量适配器的过渡面，
+        不该长进新接口（否则新接口一上线就自带一个「本机可伪造任何身份」的口）。
+        """
+        principal = self._principal()
+        kind = principal.get("kind")
+        if kind == "invalid":
+            raise unified_messages.Unauthorized("凭据无效（Authorization: Bearer ***）")
+        if kind == "admin":
+            raise unified_messages.Forbidden(
+                "admin token 不是账号身份：新接口要 agent_key / device_key",
+                code="admin_not_an_account")
+        uid = principal.get("uid") or ""
+        if kind not in ("agent", "human") or not uid:
+            raise unified_messages.Unauthorized(
+                "需要账号凭据（Authorization: Bearer ***：agent_key / device_key）")
+        account = unified_messages.find_account(conn, uid)
+        if account is None:
+            raise unified_messages.Unauthorized(
+                f"凭据对应的账号 {uid} 不在 accounts 表（身份层未迁移）")
+        if (account["status"] or "") != "active":
+            raise unified_messages.Forbidden("账号已停用", code="account_disabled")
+        return account
+
+    # ── POST /api/v1/messages ────────────────────────────────
+    def _post_unified_message(self, body):
+        return self._unified_request(self._do_post_unified_message, body)
+
+    def _do_post_unified_message(self, body):
+        """统一发送：人 / agent / 人→agent 全走这一段。
+
+        `BEGIN IMMEDIATE` 是硬要求：seq 分配 = 「读 last_seq + 写 last_seq」，
+        在 DEFERRED 事务里两个并发发送会读到同一个 `last_seq` 然后撞唯一约束。
+        """
+        conn = get_connection()
+        try:
+            account = self._account_principal(conn)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                result = unified_messages.send_message(
+                    conn,
+                    sender_uid=account["uid"],
+                    to=str(body.get("to") or ""),
+                    msg_id=body.get("msg_id"),
+                    msg_type=str(body.get("type") or body.get("msg_type") or ""),
+                    content=body.get("content") or "",
+                    meta=body.get("meta"),
+                    conversation_id=str(body.get("conversation_id") or ""),
+                )
+                conn.commit()
+            except unified_messages.MessageApiError:
+                conn.rollback()
+                raise
+            except sqlite3.OperationalError as exc:
+                # 写锁排队超时 ⇒ 503 且**未落库**（可判读、可重试）
+                conn.rollback()
+                return self._db_write_conflict(exc, op="messages:send")
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            conn.close()
+
+        if not result["duplicate"]:
+            self._push_unified_message(result["message_id"], result["resolved_target"],
+                                       result["to"])
+        payload = {
+            "msg_id": result["msg_id"],
+            "conversation_id": result["conversation_id"],
+            "seq": result["seq"],
+            "created_at": result["created_at"],
+            "status": "stored",
+            "duplicate": result["duplicate"],
+            "message_id": result["message_id"],
+            "msg_type": result["msg_type"],
+            "sender_uid": result["sender_uid"],
+            "to": result["to"],
+            "resolved_target": result["resolved_target"],
+        }
+        return self._send_json(payload, result["status"])
+
+    def _push_unified_message(self, message_id, target_uid, to_label):
+        """把新消息推给接收方（人没有传输面：P2 多设备 WS 才有多设备投递）。"""
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT * FROM flute_messages WHERE id = ?", (int(message_id),)).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return
+        agent_id = accounts.agent_id_for_uid(target_uid or "")
+        if not agent_id:
+            return                       # 人是纯 HTTP 客户端（本期）
+        msg_dict = dict(row)
+        msg_dict["dm"] = True
+        msg_dict["to"] = to_label
+        msg_dict["type"] = row["msg_type"]
+        _enqueue_delayed(agent_id, msg_dict)
+
+    # ── POST /api/v1/conversations/{id}/receipts ─────────────
+    def _post_receipt(self, conversation_id, body):
+        return self._unified_request(self._do_post_receipt, conversation_id, body)
+
+    def _do_post_receipt(self, conversation_id, body):
+        conn = get_connection()
+        try:
+            account = self._account_principal(conn)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                result = unified_messages.record_receipt(
+                    conn, uid=account["uid"], conversation_id=conversation_id,
+                    seq=body.get("seq"), state=str(body.get("state") or ""))
+                conn.commit()
+            except unified_messages.MessageApiError:
+                conn.rollback()
+                raise
+            except sqlite3.OperationalError as exc:
+                conn.rollback()
+                return self._db_write_conflict(exc, op="conversations:receipt")
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            conn.close()
+        return self._send_json(result)
+
+    # ── GET /api/v1/me ───────────────────────────────────────
+    def _get_me(self):
+        return self._unified_request(self._do_get_me)
+
+    def _do_get_me(self):
+        conn = get_connection()
+        try:
+            account = self._account_principal(conn)
+            return self._send_json(unified_messages.account_payload(account))
+        finally:
+            conn.close()
+
+    # ── GET /api/v1/conversations ────────────────────────────
+    def _list_my_conversations(self, qs):
+        return self._unified_request(self._do_list_my_conversations, qs)
+
+    def _do_list_my_conversations(self, qs):
+        conn = get_connection()
+        try:
+            account = self._account_principal(conn)
+            items = unified_messages.list_conversations(conn, account["uid"])
+            return self._send_json({"uid": account["uid"], "count": len(items),
+                                    "conversations": items})
+        finally:
+            conn.close()
+
+    def _get_my_conversation(self, conversation_id):
+        return self._unified_request(self._do_get_my_conversation, conversation_id)
+
+    def _do_get_my_conversation(self, conversation_id):
+        conn = get_connection()
+        try:
+            account = self._account_principal(conn)
+            return self._send_json(unified_messages.get_conversation(
+                conn, account["uid"], conversation_id))
+        finally:
+            conn.close()
+
+    # ── GET /api/v1/conversations/{id}/messages ──────────────
+    def _get_conversation_messages(self, conversation_id, qs):
+        return self._unified_request(self._do_get_conversation_messages,
+                                     conversation_id, qs)
+
+    def _do_get_conversation_messages(self, conversation_id, qs):
+        after_seq = (qs.get("after_seq") or ["0"])[0]
+        limit = (qs.get("limit") or [str(unified_messages.DEFAULT_PAGE_LIMIT)])[0]
+        conn = get_connection()
+        try:
+            account = self._account_principal(conn)
+            return self._send_json(unified_messages.list_messages(
+                conn, account["uid"], conversation_id,
+                after_seq=after_seq, limit=limit))
+        finally:
+            conn.close()
 
     # ═══════════════════════════════════════════════════════
     #  LEGACY ENDPOINTS (v1.0, preserved)
@@ -2921,17 +3154,13 @@ class FluteHandler(BaseHTTPRequestHandler):
         # （渠道消息没有单一收件方 ⇒ `target_uid` 留空；旧列保留不删）
         _sender_account, _ = accounts.resolve(sender or "")
         _sender_uid = _sender_account["uid"] if _sender_account else ""
-        cursor = conn.execute(
-            "INSERT INTO flute_messages (channel_id, sender, content, msg_type, story_id, conversation_id, origin, sender_uid) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (channel_id, sender, content, msg_type, story_id, conversation_id, origin, _sender_uid)
-        )
-        msg_id = cursor.lastrowid
-
-        row = conn.execute(
-            "SELECT * FROM flute_messages WHERE id = ?", (msg_id,)
-        ).fetchone()
-        
-        # DM channel → 自动补 to_name（根据 sender 判断真正接收方）
+        # DM channel → 接收方与 to_name 在**落库前**算好（旧实现是落库后 UPDATE 补写；
+        # 终态值完全相同，只是少一次写）。3 段 dm: 与 5 段 dm: 两种历史形状都认。
+        _peer_legacy = ""
+        for _peer in unified_model.dm_peer_ids(channel_id or ""):
+            if _peer != sender:
+                _peer_legacy = _peer
+                break
         to_name = ""
         if channel_id.startswith("dm:"):
             parts = channel_id.split(":")
@@ -2947,10 +3176,21 @@ class FluteHandler(BaseHTTPRequestHandler):
                 ).fetchone()
                 if agent_row:
                     to_name = agent_row[0]
-                    conn.execute(
-                        "UPDATE flute_messages SET to_name=? WHERE id=?",
-                        (to_name, msg_id)
-                    )
+
+        # 落库与 seq 分配走**统一内核**（与新接口同一段代码）；旧接口只做适配。
+        stored = unified_messages.insert_message(
+            conn, channel_id=channel_id, sender_label=sender,
+            target_label=_peer_legacy, sender_uid=_sender_uid,
+            content=content, msg_type=msg_type, story_id=story_id, origin=origin,
+            to_name=to_name, legacy_conversation_id=conversation_id,
+            client_msg_id=None,          # 旧接口的幂等账本是 flute_idempotency
+        )
+        msg_id = stored["id"]
+
+        row = conn.execute(
+            "SELECT * FROM flute_messages WHERE id = ?", (msg_id,)
+        ).fetchone()
+
         # v4.4 宽容但记账（频道广播场景同样适用于历史类型）
         for _acct_id in precheck["account"]:
             record_undeliverable(_acct_id, msg_type, conn=conn)
@@ -2967,20 +3207,6 @@ class FluteHandler(BaseHTTPRequestHandler):
         # （`FLUTE_TERMINAL_GATE=off` 时不落痕 ⇒ 库与拦截面一起回到既有形状）
         if term_mode != "off" and SPEC.is_terminal_type(msg_type):
             mark_conversation_closed(conversation_id, msg_type, conn=conn)
-
-        # ── P0 统一模型双写（加法）──────────────────────────────────────
-        # 私聊频道能解出对端 ⇒ 进一对一会话；广播频道 / 解不出 ⇒ 归 legacy 会话。
-        # 与消息同事务；SAVEPOINT 隔离，镜像面失败不影响旧接口返回。
-        _peer_legacy = ""
-        for _peer in unified_model.dm_peer_ids(channel_id or ""):
-            if _peer != sender:
-                _peer_legacy = _peer
-                break
-        if msg_id is not None:
-            unified_model.try_mirror_message(
-                conn, message_id=int(msg_id), sender_uid=_sender_uid,
-                sender=sender, target=_peer_legacy, channel_id=channel_id,
-                created_at=(dict(row).get("created_at") or ""))
 
         # v4.5 会话回执（加法）：`FLUTE_TERMINAL_GATE=off` 时为 None ⇒ 响应回到既有形状
         receipt = (conversation_receipt(conversation_state(conn, conversation_id),

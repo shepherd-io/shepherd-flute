@@ -287,6 +287,8 @@ def ensure_schema():
     # 统一通信模型（P0）：accounts / credentials / conversations / messages.seq /
     # device_cursors。幂等，且只做加法 —— 旧列与旧接口行为都不动。
     _ensure_unified_model(conn)
+    # 统一收发（P1）：msg_id / meta / credentials.expires_at / receipts（幂等）
+    _ensure_unified_messages(conn)
     conn.commit()
     conn.close()
 
@@ -393,6 +395,16 @@ def _ensure_unified_model(conn):
         _out(f"[flute] migrate: {report['conversations_created']} 条一对一 会话已建立")
     if report.get("messages_sequenced"):
         _out(f"[flute] migrate: {report['messages_sequenced']} 条消息已分配会话内 seq")
+
+
+def _ensure_unified_messages(conn):
+    """统一收发（P1）的表与加法列：`msg_id` / `meta` / `credentials.expires_at` /
+    `receipts`。实现只在 `unified_messages` 一处，这里只负责启动期调一次。"""
+    import unified_messages
+    conn.row_factory = sqlite3.Row
+    report = unified_messages.ensure_api_schema(conn)
+    if report.get("columns_added"):
+        _out(f"[flute] migrate: 统一收发表结构已就绪（{report['columns_added']} 个加法列）")
 
 
 def seed_channels():
