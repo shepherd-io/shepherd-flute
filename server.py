@@ -2020,7 +2020,7 @@ class FluteHandler(BaseHTTPRequestHandler):
 
         _ws_out(f"[flute] Agent adopted: {account['handle']} uid={account['uid']} "
                 f"legacy_id={legacy_id} (key rotated, 未新建账号)")
-        return self._send_json({
+        resp = {
             "uid": account["uid"],
             "handle": account["handle"],
             "display_name": account["display_name"],
@@ -2028,7 +2028,15 @@ class FluteHandler(BaseHTTPRequestHandler):
             "agent_id": transport_id,
             "agent_key": agent_key,
             "adopted": True,
-        }, 201)
+        }
+        # 客户端带来的 uid 与既有账号不一致：以**既有账号**为准，并显式回告，
+        # 让内核把本地预铸的 uid 换成真值（不静默改号）。
+        proposed = str(body.get("uid") or "").strip().upper()
+        if proposed and proposed != account["uid"]:
+            resp["uid_proposed_ignored"] = proposed
+            _ws_out(f"[flute] adopt: 客户端预铸 uid={proposed} 与既有 {account['uid']} "
+                    f"不一致 —— 以既有为准")
+        return self._send_json(resp, 201)
 
     def _ensure_transport_row(self, account) -> str:
         """接管时保证账号有 `flute_agents` 行，返回其传输面 `agent_id`。
@@ -2054,7 +2062,11 @@ class FluteHandler(BaseHTTPRequestHandler):
         return uid
 
     def _register_account(self, body, handle_raw):
-        """按 `handle` 注册一个账号，返回一次性明文 `agent_key`。"""
+        """按 `handle` 注册一个账号，返回一次性明文 `agent_key`。
+
+        可选 `uid`：由**内核铸造**并带来的身份（统一 UID 设计 §3）。给了就用它，
+        不给仍由牧笛自铸（独立牧笛 / 老调用方）。带了别人的 uid ⇒ 409，绝不静默换号。
+        """
         display_name = str(body.get("display_name") or "").strip()
         framework = str(body.get("framework") or "").strip()
         if not display_name:
@@ -2064,10 +2076,35 @@ class FluteHandler(BaseHTTPRequestHandler):
         except identity.InvalidHandle as exc:
             return self._send_error(400, str(exc))
 
+        proposed = str(body.get("uid") or "").strip()
+        if proposed:
+            try:
+                proposed = identity.normalize_uid(proposed)
+            except identity.InvalidUID as exc:
+                return self._send_error(400, str(exc))
+            conn = get_connection()
+            try:
+                existing = accounts.get_by_uid(proposed, conn=conn)
+            finally:
+                conn.close()
+            if existing:
+                return self._send_json({
+                    "error": f"uid 已被占用（{proposed}）",
+                    "code": "uid_taken",
+                    "uid": existing["uid"],
+                    "handle": existing["handle"],
+                    "hint": "同一身份重复注册请带 legacy_id 走接管；换号请换 uid",
+                }, 409)
+
         try:
             account = accounts.create_account(
-                handle=handle, display_name=display_name, framework=framework)
-        except sqlite3.IntegrityError:
+                handle=handle, display_name=display_name, framework=framework,
+                uid=proposed or None)
+        except sqlite3.IntegrityError as exc:
+            if "accounts.uid" in str(exc) or "agent_accounts.uid" in str(exc):
+                return self._send_json({
+                    "error": "uid 已被占用（并发注册）", "code": "uid_taken",
+                }, 409)
             return self._send_error(409, f"handle 已被占用，可换一个（{handle}）")
         except ValueError as exc:
             return self._send_error(400, str(exc))

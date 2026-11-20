@@ -744,3 +744,54 @@ def test_admin_can_adopt_claimed_identity_and_old_key_dies(inst_with_invite):
     assert status == 200, me
     assert _count_accounts(inst_with_invite) == 2, "管理员接管同样不许新建账号"
 
+
+
+# ═══════════════════════════════════════════════════════════════
+#  10 · 铸币归位：内核可以带号注册（统一 UID 设计 §3）
+# ═══════════════════════════════════════════════════════════════
+
+def _register_with_uid(inst, handle, display_name, uid, *, legacy_id=""):
+    body = {"handle": handle, "display_name": display_name,
+            "framework": "shepherd", "uid": uid}
+    if legacy_id:
+        body["legacy_id"] = legacy_id
+    return inst.client.post("/agents", body, token=inst.admin_token)
+
+
+def test_client_supplied_uid_is_used_verbatim(inst):
+    """内核铸的号必须被原样采纳 —— 不接受「服务端再发一个」。"""
+    minted = "0123456789ABCDEF"
+    status, data = _register_with_uid(inst, "mint-a", "铸号甲", minted)
+    assert status == 201, data
+    assert data["uid"] == minted
+    row = inst.db().execute(
+        "SELECT uid, handle FROM accounts WHERE uid = ?", (minted,)).fetchone()
+    assert row and row["handle"] == "mint-a"
+
+
+def test_client_supplied_uid_taken_is_409(inst):
+    minted = "0123456789ABCDEG"
+    assert _register_with_uid(inst, "mint-b", "铸号乙", minted)[0] == 201
+    status, data = _register_with_uid(inst, "mint-c", "铸号丙", minted)
+    assert status == 409, data
+    assert data.get("code") == "uid_taken"
+    assert data.get("uid") == minted
+
+
+def test_invalid_uid_shape_is_400(inst):
+    status, data = _register_with_uid(inst, "mint-d", "铸号丁", "BAD-UID")
+    assert status == 400, data
+
+
+def test_adoption_keeps_existing_uid_and_reports_ignored_candidate(inst):
+    """接管时以**既有账号**为准：客户端预铸的号作废，并显式回告。"""
+    status, legacy = _register_legacy(inst, "shepherd:agent-z", "存量代理")
+    assert status == 201, legacy
+    status, data = _register_with_uid(
+        inst, "shepherd-agent-z", "存量代理", "ZZZZZZZZZZZZZZZZ",
+        legacy_id="shepherd:agent-z")
+    assert status == 201, data
+    assert data["uid"] == legacy["uid"]
+    assert data.get("adopted") is True
+    assert data.get("uid_proposed_ignored") == "ZZZZZZZZZZZZZZZZ"
+    assert _count_accounts(inst) == 1, "接管不得新增账号"

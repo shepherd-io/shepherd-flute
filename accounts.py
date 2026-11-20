@@ -149,18 +149,26 @@ def _insert_account_with_retry(conn, *, handle, display_name, framework="",
 
 
 def create_account(*, handle, display_name, framework="", status="active",
-                   conn=None) -> dict | None:
-    """注册一个账号。handle 全局唯一（冲突抛 `sqlite3.IntegrityError`）。"""
+                   uid: "str | None" = None, conn=None) -> dict | None:
+    """注册一个账号。handle 全局唯一（冲突抛 `sqlite3.IntegrityError`）。
+
+    `uid` 可选：由**内核铸造**并带来的 uid（设计见统一 UID 文档）。
+    - 给了 uid ⇒ 就用它（不重试、冲突直接抛）
+    - 没给 ⇒ 服务端自铸（独立牧笛 / 老调用方）
+    """
     handle = identity.normalize_handle(handle)
     display_name = (display_name or "").strip()
     if not display_name:
         raise ValueError("display_name 不能为空")
+    uid = (uid or "").strip().upper() or None
+    if uid:
+        uid = identity.normalize_uid(uid)
     own = conn is None
     conn = conn or _conn()
     try:
         uid = _insert_account_with_retry(
             conn, handle=handle, display_name=display_name,
-            framework=(framework or "").strip(), status=status)
+            framework=(framework or "").strip(), status=status, uid=uid)
         # 统一模型双写（P0）：账号同时进 `accounts`（kind='agent'）
         unified_model.try_mirror_account(conn, uid)
         conn.commit()
