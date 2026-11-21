@@ -501,3 +501,14 @@ def test_dual_write_is_idempotent_for_the_same_message(isolated_db):
     assert first == second == {"conversation_id": first["conversation_id"], "seq": 1}
     assert conn.execute("SELECT last_seq FROM conversations WHERE conversation_id = ?",
                         (first["conversation_id"],)).fetchone()["last_seq"] == 1
+
+
+def test_dm_peer_ids_human_uid_shape():
+    """4 段 dm:<framework>:<name>:<uid> —— 人类 uid 是单段，不能被拆成 framework:name。"""
+    from unified_model import dm_peer_ids
+
+    assert dm_peer_ids("dm:framework:agent-a:ABCD1234EFGH5678") == [
+        "framework:agent-a", "ABCD1234EFGH5678",
+    ]
+    assert dm_peer_ids("dm:hermes:a:hermes:b") == ["hermes:a", "hermes:b"]
+    assert dm_peer_ids("dm:a:b") == ["a", "b"]

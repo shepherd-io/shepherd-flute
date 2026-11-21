@@ -638,9 +638,10 @@ def allocate_seq(conn: sqlite3.Connection, conversation_id: str,
 # ══════════════════════════════════════════════════════════════════
 
 def dm_peer_ids(channel_id: str) -> list:
-    """从 `dm:` 频道名解出两方标识。两种历史形状都认：
+    """从 `dm:` 频道名解出两方标识。三种历史形状都认：
 
         dm:<agent_a>:<agent_b>                       （点对点接口，3 段）
+        dm:<framework>:<name>:<uid>                  （人与智能体，4 段）
         dm:<framework>:<name>:<framework>:<name>     （老频道接口，5 段）
     """
     if not (channel_id or "").startswith("dm:"):
@@ -648,6 +649,9 @@ def dm_peer_ids(channel_id: str) -> list:
     parts = channel_id.split(":")
     if len(parts) >= 5:
         return [f"{parts[1]}:{parts[2]}", f"{parts[3]}:{parts[4]}"]
+    if len(parts) == 4:
+        # 人类 uid 只有一段 ⇒ 不能按 5 段的 framework:name 拆
+        return [f"{parts[1]}:{parts[2]}", parts[3]]
     if len(parts) >= 3:
         return [parts[1], parts[2]]
     return []

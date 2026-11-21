@@ -3545,10 +3545,18 @@ class FluteHandler(BaseHTTPRequestHandler):
         # DM channel → 接收方与 to_name 在**落库前**算好（旧实现是落库后 UPDATE 补写；
         # 终态值完全相同，只是少一次写）。3 段 dm: 与 5 段 dm: 两种历史形状都认。
         _peer_legacy = ""
+        _peer_uid = ""
         for _peer in unified_model.dm_peer_ids(channel_id or ""):
-            if _peer != sender:
-                _peer_legacy = _peer
-                break
+            # 比对面要同时认 agent_id 与 uid：3 段 dm 里放的就是 uid，
+            # 只比 sender（agent_id）会把「自己」当成收件方。
+            if _peer in (sender, _sender_uid):
+                continue
+            _uid = _uid_of(conn, _peer)
+            if _uid and _sender_uid and _uid == _sender_uid:
+                continue
+            _peer_legacy = _peer
+            _peer_uid = _uid
+            break
         to_name = ""
         if channel_id.startswith("dm:"):
             parts = channel_id.split(":")
@@ -3569,6 +3577,7 @@ class FluteHandler(BaseHTTPRequestHandler):
         stored = unified_messages.insert_message(
             conn, channel_id=channel_id, sender_label=sender,
             target_label=_peer_legacy, sender_uid=_sender_uid,
+            target_uid=_peer_uid,
             content=content, msg_type=msg_type, story_id=story_id, origin=origin,
             to_name=to_name, legacy_conversation_id=conversation_id,
             client_msg_id=None,          # 旧接口的幂等账本是 flute_idempotency
@@ -3991,6 +4000,25 @@ def _ws_unregister_device(uid: str, device_id: str, websocket):
                 _ws_refcount.pop(agent_id, None)
         remaining = _ws_refcount.get(agent_id, 0) if agent_id else 0
         return removed, remaining, agent_id
+
+
+def _uid_of(conn, value: str) -> str:
+    """标识 → uid。先查**统一账户表**（人也在里面），兜底老 `agent_accounts`。
+
+    为什么不能只用 `accounts.resolve`：它查的是 `agent_accounts`（只有智能体），
+    人类账号在 `accounts` 里 ⇒ 人的 uid 解析不到，dm 的参与者对就配不上，
+    消息只能掉进 `cv_legacy`。
+    """
+    v = (value or "").strip()
+    if not v:
+        return ""
+    row = conn.execute(
+        "SELECT uid FROM accounts WHERE uid = ? OR handle = ?", (v, v)
+    ).fetchone()
+    if row:
+        return row[0]
+    acct, _ = accounts.resolve(v, conn=conn)
+    return acct["uid"] if acct else ""
 
 
 def _ws_live_devices(uid: str) -> dict:
