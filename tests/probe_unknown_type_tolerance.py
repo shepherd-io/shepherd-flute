@@ -88,7 +88,8 @@ def probe_server():
     print("\n【1】Flute 服务端 —— REST /api/v1/messages/to （隔离实例，随机端口 + 临时 DB）")
     data_dir = tempfile.mkdtemp(prefix="flute-probe-")
     http_port = _free_port()
-    env = dict(os.environ, FLUTE_DATA_DIR=data_dir, FLUTE_DELAY_SECONDS="0")
+    env = dict(os.environ, FLUTE_DATA_DIR=data_dir, FLUTE_DELAY_SECONDS="0",
+               FLUTE_ECHO_WINDOW="0")
     proc = subprocess.Popen(
         [sys.executable, SERVER_PY, "--host", "127.0.0.1",
          "--port", str(http_port), "--ws-port", str(_free_port())],

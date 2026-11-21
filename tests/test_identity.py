@@ -65,6 +65,7 @@ def _start(env_extra=None) -> Instance:
     env = dict(os.environ,
                FLUTE_DATA_DIR=data_dir,
                FLUTE_DELAY_SECONDS="0",
+               FLUTE_ECHO_WINDOW="0",
                FLUTE_LOG_DEBUG="0")
     env.update(env_extra or {})
     log_path = os.path.join(data_dir, "server.log")

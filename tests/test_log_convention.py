@@ -222,6 +222,7 @@ def _boot_isolated(extra_env: dict):
     env = dict(os.environ)
     env["FLUTE_DATA_DIR"] = data_dir
     env["FLUTE_DELAY_SECONDS"] = "0"
+    env["FLUTE_ECHO_WINDOW"] = "0"
     env.pop("PYTHONPATH", None)
     env.update(extra_env)
 

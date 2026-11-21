@@ -72,6 +72,7 @@ def _isolated_flute(extra_env: dict | None = None):
     env = dict(os.environ)
     env["FLUTE_DATA_DIR"] = data_dir
     env["FLUTE_DELAY_SECONDS"] = "0"
+    env["FLUTE_ECHO_WINDOW"] = "0"
     env.pop("PYTHONPATH", None)
     env.update(extra_env or {})
 

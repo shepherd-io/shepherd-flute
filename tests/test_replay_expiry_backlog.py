@@ -148,6 +148,7 @@ def start_server(tmp_path_factory):
         env = dict(os.environ)
         env["FLUTE_DATA_DIR"] = str(data_dir)
         env["FLUTE_DELAY_SECONDS"] = "0"
+        env["FLUTE_ECHO_WINDOW"] = "0"
         env.pop("PYTHONPATH", None)
         env.update({k: str(v) for k, v in overrides.items()})
 

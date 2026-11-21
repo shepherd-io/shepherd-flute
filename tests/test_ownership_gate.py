@@ -16,7 +16,7 @@
 
 本文件对应用户验收标准 1–5（逐条见各用例 docstring）。所有用例都跑在
 隔离实例上（`conftest.flute`：临时 `FLUTE_DATA_DIR` + 随机端口 +
-`FLUTE_DELAY_SECONDS=0`），走真实 REST，不 import 内部函数。
+`FLUTE_DELAY_SECONDS=0` + `FLUTE_ECHO_WINDOW=0`，v5.2 起延迟与回声窗口解耦），走真实 REST，不 import 内部函数。
 """
 
 import os
@@ -387,6 +387,7 @@ def gate_env_server(tmp_path, admin_token):
         env = dict(os.environ)
         env["FLUTE_DATA_DIR"] = str(data_dir)
         env["FLUTE_DELAY_SECONDS"] = "0"
+        env["FLUTE_ECHO_WINDOW"] = "0"
         env["FLUTE_OWNERSHIP_GATE"] = mode
         env.pop("PYTHONPATH", None)
         proc = subprocess.Popen(

@@ -305,6 +305,7 @@ def _boot(data_dir, http_port, ws_port, log_path):
     env = dict(os.environ)
     env["FLUTE_DATA_DIR"] = str(data_dir)
     env["FLUTE_DELAY_SECONDS"] = "0"
+    env["FLUTE_ECHO_WINDOW"] = "0"
     env.pop("PYTHONPATH", None)
     log = open(log_path, "a")
     proc = subprocess.Popen(

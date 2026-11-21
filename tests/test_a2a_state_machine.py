@@ -153,7 +153,8 @@ def test_request_conversation_is_closed_after_done(client, db):
 def test_duplicate_request_rejected_while_unclosed(client, db):
     """Same peer, same content, earlier request still open → refused.
 
-    FLUTE_DELAY_SECONDS=0 in the harness disables the 12s echo layer, so this
+    ``FLUTE_ECHO_WINDOW=0`` in the harness disables the content-level echo layer
+    (v5.2: the echo window is decoupled from the delivery delay), so this
     rejection can only come from the window-less duplicate guard."""
     content = "请给我一份服务器巡检报告"
     conv_id = open_conv(client, content)

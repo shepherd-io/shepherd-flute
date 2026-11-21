@@ -5,6 +5,18 @@ Usage:
     python server.py              # default: 0.0.0.0:8765 (HTTP), 8766 (WS)
     python server.py --port 9000  # custom port
 
+v5.2: 推送延迟按**方向**分档 + 独立回声窗口 —— 12 秒延迟本来是为 A2A 防回环
+      加的（两个智能体高速乒乓会烧 token、互相刷屏、上下文互污），却把
+      「人 → 智能体」也一起拖成了 12 秒（实测落库→适配器 12.27 / 12.38 / 13.03s，
+      同一台机器上飞书同链路 1.7s）。现在：
+        · 智能体 → 智能体 = `FLUTE_A2A_DELAY_SECONDS`（默认 12，语义不变）
+        · 人 → 智能体 = `FLUTE_H2A_DELAY_SECONDS`（默认 0）；收件方是**人**一律人档
+        · 内容层回声去重 = `FLUTE_ECHO_WINDOW`（默认 12），与推送延迟**解耦**
+          （旧 `FLUTE_DELAY_SECONDS` 已废弃：显式设置时只覆盖上面两档延迟）
+      延迟队列从「取一条 → `time.sleep` 到底」改为**最小堆 + 条件变量**：按
+      `send_at` 出堆，一条 12s 的 A2A 消息不再堵住紧随其后的人消息；同一收件方
+      保序（堆内 `seq` 保证同刻先入先出），不同收件方互不阻塞。投递层新增
+      **msg_id 幂等**（同收件方同 msg_id 只推一次），防回环不再只靠时间窗。
 v5.1: 事件账本（P0-A，设计 §八 事件模型）—— 事件是**独立文件** `$FLUTE_DATA_DIR/events.db`
       （WAL / 0600 / 30 天滚动删），不进 `flute.db`（写热点 + 生命周期不同）。
       新增 `GET /api/v1/conversations/{id}/events?after_id=&limit=`（增量读）与
@@ -58,6 +70,7 @@ v2.1: Dynamic join, token generation, message ACK, delivery tracking, pending re
 v2.0: Agent directory, token auth, point-to-point messaging.
 """
 
+import heapq
 import json
 import os
 import queue
@@ -133,56 +146,119 @@ except Exception as _spec_err:  # pragma: no cover - 缺真源即无法启动
         "       spec/protocol.yaml 是必需文件（协议唯一真源）。"
     )
 
-# ── Delayed send queue (single worker thread) ─────────
-# Items: (send_at_ts, target_type, target_id, message_json_str, dedup_key)
-_delayed_queue: queue.Queue = queue.Queue()
-# Delay window (seconds): jitter absorption + self-echo suppression.
-# Overridable via FLUTE_DELAY_SECONDS (e.g. 0 for deterministic tests — this is
-# also the window used by _check_echo, so 0 disables content-level echo dedup).
-_DELAY_SECONDS = float(os.environ.get("FLUTE_DELAY_SECONDS", "12"))
+# ── Delayed send queue（最小堆 + 条件变量，单 worker 线程）─────────────
+# 堆元素：(send_at_ts, seq, target_type, target_id, message_json_str, dedup_key, msg_id)
+#   · `seq` 让同一时刻到期的消息**先入先出**（同一收件方保序）
+#   · 堆按 `send_at` 出队 ⇒ 一条 12s 档的 A2A 消息**不会拖住**紧随其后的人消息
+#     （v5.2 之前是「取一条 → time.sleep(send_at-now)」单线程串行阻塞：实测
+#     推延 12.27 / 12.38 / 13.03s，那点漂移就来自前一条的睡眠）
+_delayed_heap: list[tuple] = []
+_delayed_cv = threading.Condition()
+_delayed_seq = 0
+_delayed_stop = False
+
+
+def _env_seconds(name: str, default: str) -> float:
+    """读一个秒数环境变量（空／非法值回落 default；负数按 0）。"""
+    raw = (os.environ.get(name) or "").strip() or default
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return max(0.0, float(default))
+
+
+# 🔴 推送延迟按**方向**分档（v5.2）。
+# 12 秒本来是**为 A2A 防回环**加的：两个智能体高速乒乓会烧穿 token、互相刷屏、
+# 上下文互相污染。而人在等 —— 一句话等 12 秒是纯浪费（飞书同一条链路 1.7s）。
+#   · 智能体 → 智能体：`FLUTE_A2A_DELAY_SECONDS`（默认 12，维持原防回环语义）
+#   · 人 → 智能体：`FLUTE_H2A_DELAY_SECONDS`（默认 0）
+#   · 收件方是**人**：一律人档 —— 人永远不该等这条队列（人没有 WS 设备时本来
+#     就不入队，走 pending_deliveries + 前端拉取；有设备时也没必要拖）
+# 废弃变量 `FLUTE_DELAY_SECONDS`：**显式**设置时同时覆盖两档（测试/回放归零用）。
+# 它**不再**影响回声去重窗口 —— 那是另一件事，见 `_ECHO_WINDOW`。
+#
+# 关于「A2A 再按 msg_type 细化（chat 用 3s）」：**评估后不做**。`chat` 按 §6.1
+# 绕过状态机（不进轮次计数、没有 feedback 上限），也就是说两个智能体之间的
+# chat 乒乓**没有任何次数闸门**，12 秒窗口就是唯一的刹车。给它开快档等于把
+# 「上下文互相污染 + token 烧穿」的口子重新打开，收益（纯 FYI 快 9 秒）远小于
+# 风险。真要调配额，改 `FLUTE_A2A_DELAY_SECONDS` 一个数即可，不必加类型分档。
+_LEGACY_DELAY = (os.environ.get("FLUTE_DELAY_SECONDS") or "").strip()
+_A2A_DELAY_SECONDS = _env_seconds("FLUTE_A2A_DELAY_SECONDS", _LEGACY_DELAY or "12")
+_H2A_DELAY_SECONDS = _env_seconds("FLUTE_H2A_DELAY_SECONDS", _LEGACY_DELAY or "0")
+
+# 自回声去重窗口（秒）：**只给** `_check_echo` / `dedup_key` 用（同发送方 +
+# 内容前 80 字）。v5.2 之前它与推送延迟共用一个常量，于是「把延迟调小」等于
+# 顺手把防回环层摘掉；现在彻底解耦 —— 延迟按档调，窗口该多大还是多大（默认 12）。
+_ECHO_WINDOW = _env_seconds("FLUTE_ECHO_WINDOW", "12")
+
 # Echo dedup: (sender, content_prefix) → last seen timestamp
 _dedup_window: dict[tuple[str, str], float] = {}
 _dedup_lock = threading.Lock()
+
+# msg_id 级幂等（v5.2）：(target_id, msg_id) → 推送时刻。
+# 同一收件方的同一条消息只进一次投递队列 —— 内容窗口可以调小甚至归零，
+# 「同一条消息被推两遍」这种回环靠它兜底，不再依赖 12 秒的时间窗。
+_delivered_ids: dict[tuple[str, str], float] = {}
+_delivered_lock = threading.Lock()
+_DELIVERED_MAX = 4000
 
 ADMIN_TOKEN = None  # set on startup
 
 
 def _delayed_worker() -> None:
-    """Background thread: drain _delayed_queue, dedup echos, push after delay."""
-    global _dedup_window
+    """Background thread: 按 send_at 顺序出堆并推送（不阻塞无关收件方）。"""
+    global _dedup_window, _delivered_ids
     while True:
-        item = _delayed_queue.get()
-        if item is None:  # shutdown sentinel
-            break
-        send_at, target_type, target_id, msg_json, dedup_key = item
+        with _delayed_cv:
+            while True:
+                if _delayed_stop:
+                    return
+                if not _delayed_heap:
+                    _delayed_cv.wait()
+                    continue
+                remaining = _delayed_heap[0][0] - time.time()
+                if remaining > 0:
+                    # 有新消息入堆会 notify ⇒ 醒来重算「最近到期」
+                    _delayed_cv.wait(remaining)
+                    continue
+                item = heapq.heappop(_delayed_heap)
+                break
 
-        # Echo dedup: skip if same (sender, content) seen in last 6s
+        _send_at, _seqno, target_type, target_id, msg_json, dedup_key, msg_id = item
         now = time.time()
+
+        # 内容层回声去重（只对显式给了 dedup_key 的调用方生效；DM 入站不给）
         if dedup_key:
             with _dedup_lock:
                 last = _dedup_window.get(dedup_key, 0)
-                if now - last < _DELAY_SECONDS:
+                if now - last < _ECHO_WINDOW:
                     continue  # duplicate echo, skip
                 _dedup_window[dedup_key] = now
             # Clean old entries periodically
             if len(_dedup_window) > 500:
-                cutoff = now - _DELAY_SECONDS * 2
+                cutoff = now - max(_ECHO_WINDOW, 1.0) * 2
                 _dedup_window = {k: v for k, v in _dedup_window.items() if v > cutoff}
 
-        if send_at > now:
-            time.sleep(send_at - now)
+        # msg_id 级幂等：同一收件方的同一条消息只推一次
+        if msg_id:
+            idem_key = (target_id, msg_id)
+            with _delivered_lock:
+                if idem_key in _delivered_ids:
+                    _flute_debug(f"[flute][debug] delayed_worker: duplicate "
+                                 f"msg_id={msg_id} target={target_id} — skipped")
+                    continue
+                _delivered_ids[idem_key] = now
+                if len(_delivered_ids) > _DELIVERED_MAX:
+                    cutoff = now - max(_ECHO_WINDOW, 60.0) * 2
+                    _delivered_ids = {k: v for k, v in _delivered_ids.items() if v > cutoff}
 
         # v3.0: Push to WebSocket connections
         # v4.9 日志规范：本行是**流水驱动**（每条消息都打）⇒ 收敛到 debug 级，
         #   默认不输出（FLUTE_LOG_DEBUG=1 可开）。投递失败不靠这行留痕 ——
         #   `_ws_notify_agent` 侧有 ERROR 级告警 + 审计落库（F2），比这行更靠得住。
         if target_type == "agent" and _FLUTE_LOG_DEBUG:
-            try:
-                msg = json.loads(msg_json)
-                _flute_debug(f"[flute][debug] delayed_worker: pushing to {target_id} "
-                             f"msg_id={msg.get('id')}")
-            except Exception:
-                pass
+            _flute_debug(f"[flute][debug] delayed_worker: pushing to {target_id} "
+                         f"msg_id={msg_id or '?'}")
         _ws_notify_agent(target_id, msg_json)
 
 
@@ -191,8 +267,11 @@ _worker_thread.start()
 
 
 def _shutdown_delayed_worker() -> None:
-    """Signal the delayed worker to stop."""
-    _delayed_queue.put(None)
+    """Signal the delayed worker to stop and wait for it."""
+    global _delayed_stop
+    with _delayed_cv:
+        _delayed_stop = True
+        _delayed_cv.notify_all()
     _worker_thread.join(timeout=10)
 
 
@@ -290,9 +369,13 @@ def get_agent_channels(agent_id: str) -> list[str]:
 
 
 def _check_echo(sender: str, content: str) -> bool:
-    """Check if a message is an echo (same sender + content prefix within delay window).
+    """Check if a message is an echo (same sender + content prefix within echo window).
     Returns True if echo (should be dropped), False if new (should be stored).
-    Side effect: updates _dedup_window on non-echo."""
+    Side effect: updates _dedup_window on non-echo.
+
+    v5.2：窗口是 `FLUTE_ECHO_WINDOW`（默认 12s），**不再复用推送延迟** ——
+    延迟按方向分档后，内容层去重必须有自己的窗口才不会被「把延迟调小」顺手摘掉。
+    """
     global _dedup_window
     if not sender or not content:
         return False
@@ -300,12 +383,12 @@ def _check_echo(sender: str, content: str) -> bool:
     now = time.time()
     with _dedup_lock:
         last = _dedup_window.get(dedup_key, 0)
-        if now - last < _DELAY_SECONDS:
+        if now - last < _ECHO_WINDOW:
             return True  # echo
         _dedup_window[dedup_key] = now
     # Clean old entries periodically
     if len(_dedup_window) > 500:
-        cutoff = now - _DELAY_SECONDS * 2
+        cutoff = now - max(_ECHO_WINDOW, 1.0) * 2
         _dedup_window = {k: v for k, v in _dedup_window.items() if v > cutoff}
     return False
 
@@ -508,21 +591,85 @@ def _check_conversation_limit(conv_id: str, msg_type: str, sender: str,
     return (True, "")
 
 
-def _enqueue_delayed(agent_id: str, message: dict):
-    """Enqueue a delayed push to an agent's WebSocket connection.
+def _identity_kind(ident: str, conn=None) -> str:
+    """uid / agent_id ⇒ `accounts.kind`（`agent` / `human` / ""）。
 
-    NOTE: dedup_key is intentionally None — DM messages already pass
-    _check_echo at intake (_send_message_to). Passing a dedup_key
-    would cause the delayed_worker to skip the message as a self-duplicate
-    (intake writes dedup_window at T=0, worker reads it back at T≈0.001,
-    finds it's within 12s window, and skips via 'continue')."""
-    _delayed_queue.put((
-        time.time() + _DELAY_SECONDS,
-        "agent",
-        agent_id,
-        json.dumps(message, ensure_ascii=False),
-        None,  # dedup_key — intentionally None (see note above)
-    ))
+    只做身份判断，不改传输键：先按 uid 精确查 `accounts`；查不到再用
+    agent_id → uid 的别名映射再查一次；仍查不到但它在 `flute_agents` / 别名表里
+    有登记 ⇒ 存量智能体（v5.0 之前的 agent 没有 accounts 行）。都没有 ⇒ 空串，
+    调用方按「人」处理（更快，且人档没有回环风险）。
+    """
+    value = (ident or "").strip()
+    if not value:
+        return ""
+    own = False
+    if conn is None:
+        conn = get_connection()
+        own = True
+    try:
+        uids = [value]
+        try:
+            alias_uid = accounts.uid_for_agent_id(value)
+        except Exception:                       # pragma: no cover - 映射缺失
+            alias_uid = None
+        if alias_uid and alias_uid != value:
+            uids.append(alias_uid)
+        for uid in uids:
+            row = conn.execute("SELECT kind FROM accounts WHERE uid = ?", (uid,)).fetchone()
+            if row is not None and row[0]:
+                return str(row[0]).strip().lower()
+        return "agent" if accounts.agent_id_for_uid(value) else ""
+    except Exception:                           # pragma: no cover - 查库失败按人档
+        return ""
+    finally:
+        if own:
+            conn.close()
+
+
+def _delivery_delay(message: dict, target: str) -> float:
+    """这条推送该等多久 —— 按**方向**分档（v5.2，见 `_A2A/_H2A_DELAY_SECONDS`）。
+
+    判据看**发送方是谁**：人是人档（人在等），智能体是 A2A 档（防高速乒乓）。
+    另加一条兜底：**收件方是人 ⇒ 一律人档** —— 人永远不该等这条队列
+    （智能体 → 人 本来就不走这里；万一入了队，也不该让网页端多等 12 秒）。
+
+    收件方身份查不到（既不是在册人、也不是在册智能体）时，只要发送方是智能体
+    就按 A2A 档 —— 不确定就维持 12 秒不动，宁慢不乱。
+    """
+    target_kind = _identity_kind(target)
+    if target_kind == "human":
+        return _H2A_DELAY_SECONDS
+    sender_kind = str(message.get("sender_kind") or "").strip().lower()
+    if sender_kind == "human":
+        return _H2A_DELAY_SECONDS
+    sender_is_agent = sender_kind == "agent" or (
+        _identity_kind(str(message.get("sender_uid") or "")) == "agent"
+        or _identity_kind(str(message.get("sender") or "")) == "agent")
+    return _A2A_DELAY_SECONDS if sender_is_agent else _H2A_DELAY_SECONDS
+
+
+def _enqueue_delayed(agent_id: str, message: dict):
+    """把一条消息放进推送队列；**什么时候推**由方向档位决定（`_delivery_delay`）。
+
+    `dedup_key` 恒为 None —— DM 消息在入站口已经过 `_check_echo`。给 dedup_key
+    会让 worker 把它当自重复丢掉（入站写窗口在 T=0，worker 在 T≈0.001 读回，
+    必然落在窗口内 ⇒ `continue`）。内容层去重留在入站口，投递层只认 `msg_id`。
+    """
+    global _delayed_seq
+    msg_json = json.dumps(message, ensure_ascii=False)
+    send_at = time.time() + _delivery_delay(message, agent_id)
+    with _delayed_cv:
+        _delayed_seq += 1
+        heapq.heappush(_delayed_heap, (
+            send_at,
+            _delayed_seq,
+            "agent",
+            agent_id,
+            msg_json,
+            None,  # dedup_key — intentionally None (see docstring)
+            str(message.get("id") or ""),
+        ))
+        _delayed_cv.notify()
 
 
 def _notify_participant(recipient_uid: str, message: dict) -> bool:

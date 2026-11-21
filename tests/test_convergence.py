@@ -28,7 +28,8 @@
   5. 不回归：`query→answer` / `task→deliver` 等正常流程**逐字不变**
 
 所有用例都跑在隔离实例上（`conftest.flute`：临时 `FLUTE_DATA_DIR` +
-随机端口 + `FLUTE_DELAY_SECONDS=0`），走真实 REST，不 import 内部函数。
+随机端口 + `FLUTE_DELAY_SECONDS=0` + `FLUTE_ECHO_WINDOW=0`（v5.2 起两者解耦：
+延迟是两档投递窗口，回声窗口是内容层去重，必须分别归零）），走真实 REST，不 import 内部函数。
 """
 
 import os
@@ -440,6 +441,7 @@ def conv_env_server(tmp_path_factory):
         env = dict(os.environ)
         env["FLUTE_DATA_DIR"] = str(data_dir)
         env["FLUTE_DELAY_SECONDS"] = "0"
+        env["FLUTE_ECHO_WINDOW"] = "0"
         env.update(env_overrides)
         env.pop("PYTHONPATH", None)
         proc = subprocess.Popen(

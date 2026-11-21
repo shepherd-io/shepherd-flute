@@ -1,14 +1,20 @@
 """Shared fixtures for the Flute test suite.
 
 Spins up a throwaway Flute server (isolated ``FLUTE_DATA_DIR``, random free
-ports, ``FLUTE_DELAY_SECONDS=0``) and talks to it over the real REST API — the
+ports, ``FLUTE_DELAY_SECONDS=0`` + ``FLUTE_ECHO_WINDOW=0``) and talks to it over
+the real REST API — the
 state machine is a *server-side* contract, so it must be exercised over HTTP,
 not by importing internals.
 
-Why ``FLUTE_DELAY_SECONDS=0``: that constant is both the delayed-delivery
-window and the ``_check_echo`` dedup window. Zeroing it removes the 12-second
-content-level echo layer, so the duplicate-**request** guard (which has *no*
-time window, protocol §6.4) can be proven to fire on its own.
+Why ``FLUTE_DELAY_SECONDS=0`` **and** ``FLUTE_ECHO_WINDOW=0``: v5.2 split the old
+single constant into two — the delivery delay (now per direction: ``FLUTE_A2A_*`` /
+``FLUTE_H2A_*``) and the ``_check_echo`` content window (``FLUTE_ECHO_WINDOW``).
+``FLUTE_DELAY_SECONDS`` is the deprecated both-tiers knob, kept so the suite can
+zero the queues deterministically; the echo window must be zeroed **separately**
+now, otherwise the 12-second content-level echo layer would silently swallow the
+duplicate-content cases the state-machine tests are about (and the duplicate-
+**request** guard, which has *no* time window per protocol §6.4, could not be
+proven to fire on its own).
 """
 
 import json
@@ -112,7 +118,8 @@ def flute(tmp_path_factory):
 
     env = dict(os.environ)
     env["FLUTE_DATA_DIR"] = str(data_dir)
-    env["FLUTE_DELAY_SECONDS"] = "0"
+    env["FLUTE_DELAY_SECONDS"] = "0"       # 两档推送延迟归零（v5.2：废弃变量，覆盖 A2A/H2A）
+    env["FLUTE_ECHO_WINDOW"] = "0"         # 内容层回声去重单独关（与延迟已解耦）
     env.pop("PYTHONPATH", None)
 
     # 子进程日志**落盘**而不是接管道：PIPE 没人读，写满 64KB 内核缓冲后服务端
