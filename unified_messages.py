@@ -718,26 +718,53 @@ def get_conversation(conn: sqlite3.Connection, uid: str, conversation_id: str) -
 
 
 def list_messages(conn: sqlite3.Connection, uid: str, conversation_id: str, *,
-                  after_seq: "int | str" = 0,
+                  after_seq: "int | str | None" = None,
+                  before_seq: "int | str | None" = None,
                   limit: "int | str" = DEFAULT_PAGE_LIMIT) -> dict:
-    """增量 / 分页读。`after_seq=N` ⇒ 只给 seq > N 的（断线重连的补齐语义）。"""
+    """增量 / 分页读，两个方向各一个游标（**互斥**，同时给就 400）。
+
+      * ``after_seq=N``  ⇒ 只给 ``seq > N`` 的、升序 —— 断线重连「补齐新的」
+        （老调用方把它当默认 0，语义不变）
+      * ``before_seq=N`` ⇒ 只给 ``seq < N`` 的 —— 上滑翻旧。SQL 取 ``DESC LIMIT``
+        拿**最近**的一页，再翻转回升序返回：页内顺序永远是从旧到新，客户端只管
+        往顶上贴。``has_more`` 在这条路径上表示「还有更旧的」。
+
+    两个游标不同时给：``after_seq`` 的 ``has_more`` 是「还有更新的」，
+    ``before_seq`` 的是「还有更旧的」—— 混在一起调用方没法判读翻页方向。
+    """
     conv = require_participant(conn, conversation_id, uid)
-    try:
-        after_seq = max(0, int(after_seq))
-    except (TypeError, ValueError):
-        raise BadRequest("after_seq 必须是非负整数", code="invalid_after_seq")
+    if after_seq is not None and before_seq is not None:
+        raise BadRequest("after_seq 与 before_seq 互斥，只能给一个",
+                         code="conflicting_cursors")
     try:
         limit = int(limit)
     except (TypeError, ValueError):
         raise BadRequest("limit 必须是正整数", code="invalid_limit")
     limit = min(MAX_PAGE_LIMIT, max(1, limit))
 
-    rows = conn.execute(
-        "SELECT * FROM flute_messages WHERE unified_conv_id = ? AND seq IS NOT NULL"
-        " AND seq > ? ORDER BY seq ASC LIMIT ?",
-        (conversation_id, after_seq, limit + 1)).fetchall()
-    has_more = len(rows) > limit
-    rows = rows[:limit]
+    if before_seq is not None:
+        try:
+            before_seq = max(0, int(before_seq))
+        except (TypeError, ValueError):
+            raise BadRequest("before_seq 必须是非负整数", code="invalid_before_seq")
+        rows = conn.execute(
+            "SELECT * FROM flute_messages WHERE unified_conv_id = ? AND seq IS NOT NULL"
+            " AND seq < ? ORDER BY seq DESC LIMIT ?",
+            (conversation_id, before_seq, limit + 1)).fetchall()
+        has_more = len(rows) > limit
+        rows = list(reversed(rows[:limit]))
+        after_seq = 0
+    else:
+        try:
+            after_seq = max(0, int(after_seq or 0))
+        except (TypeError, ValueError):
+            raise BadRequest("after_seq 必须是非负整数", code="invalid_after_seq")
+        rows = conn.execute(
+            "SELECT * FROM flute_messages WHERE unified_conv_id = ? AND seq IS NOT NULL"
+            " AND seq > ? ORDER BY seq ASC LIMIT ?",
+            (conversation_id, after_seq, limit + 1)).fetchall()
+        has_more = len(rows) > limit
+        rows = rows[:limit]
     reaction_map = reactions.for_messages(conn, [r["id"] for r in rows], uid)
     return {
         "conversation_id": conversation_id,
@@ -745,6 +772,7 @@ def list_messages(conn: sqlite3.Connection, uid: str, conversation_id: str, *,
                      for row in rows],
         "last_seq": int(conv["last_seq"] or 0),
         "after_seq": after_seq,
+        "before_seq": before_seq or 0,
         "has_more": has_more,
     }
 

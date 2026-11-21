@@ -408,6 +408,59 @@ def test_incremental_read_after_seq(client, identities):
     assert limited["has_more"] is True
 
 
+def test_before_seq_pages_backwards_in_ascending_order(client, identities):
+    """`before_seq` 翻旧：最近一页 / 中间一页 / 越界，页内一律升序。
+
+    设计 §14：首屏取的是**最近** 20 条，往上翻用「当前最旧的 seq」当游标 ——
+    不是 `after_seq`（那个方向是补新消息）。三条断言分别对应 首页 / 中间页 / 越界。
+    """
+    amy, ben = _human(identities, "p1-amy"), _human(identities, "p1-ben")
+    st, conv = _send(client, amy, ben["handle"], "第 1 条")
+    assert st == 201
+    cid = conv["conversation_id"]
+    for i in range(2, 8):                       # 共 7 条，交替方向
+        who, to = (ben, amy["handle"]) if i % 2 == 0 else (amy, ben["handle"])
+        st, _ = _send(client, who, to, f"第 {i} 条", conversation_id=cid)
+        assert st == 201
+
+    # ① 首页（取最近的 3 条，客户端首屏就是这么拿的：before_seq=last_seq+1）
+    st, page = client.get(f"/conversations/{cid}/messages?before_seq=8&limit=3",
+                          token=amy["key"])
+    assert st == 200, page
+    assert [m["seq"] for m in page["messages"]] == [5, 6, 7]
+    assert page["has_more"] is True             # 还有更旧的
+    assert page["before_seq"] == 8
+
+    # ② 中间页（游标 = 已拿到的最旧一条 seq ⇒ 再往前 3 条）
+    st, page = client.get(f"/conversations/{cid}/messages?before_seq=5&limit=3",
+                          token=amy["key"])
+    assert st == 200
+    assert [m["seq"] for m in page["messages"]] == [2, 3, 4]
+    assert page["has_more"] is True
+
+    # ③ 越界（游标已到最早一条 ⇒ 空页、没有更旧的；游标 0 同理）
+    st, page = client.get(f"/conversations/{cid}/messages?before_seq=2&limit=3",
+                          token=amy["key"])
+    assert st == 200
+    assert [m["seq"] for m in page["messages"]] == [1]
+    assert page["has_more"] is False
+    st, empty = client.get(f"/conversations/{cid}/messages?before_seq=1&limit=3",
+                          token=amy["key"])
+    assert st == 200 and empty["messages"] == [] and empty["has_more"] is False
+
+    # ④ 两个游标互斥 ⇒ 400（同时给就没法判读 has_more 的方向）
+    st, bad = client.get(f"/conversations/{cid}/messages?after_seq=1&before_seq=8",
+                         token=amy["key"])
+    assert st == 400
+    assert bad["code"] == "conflicting_cursors"
+
+    # ⑤ 非法 before_seq 是 400，不是「当 0 处理」
+    st, bad = client.get(f"/conversations/{cid}/messages?before_seq=abc",
+                         token=amy["key"])
+    assert st == 400
+    assert bad["code"] == "invalid_before_seq"
+
+
 def test_receipts_are_account_level_and_never_go_backwards(client, db, identities):
     amy, ben = _human(identities, "p1-amy"), _human(identities, "p1-ben")
     st, conv = _send(client, amy, ben["handle"], "未读 1")

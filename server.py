@@ -1553,7 +1553,8 @@ class FluteHandler(BaseHTTPRequestHandler):
             return self._get_me()
         # GET /api/v1/conversations            —— 我的会话（last_message_at 倒序）
         # GET /api/v1/conversations/{id}       —— 单条会话（非参与者 404）
-        # GET /api/v1/conversations/{id}/messages?after_seq=&limit=
+        # GET /api/v1/conversations/{id}/messages?after_seq=&limit=   —— 补新（升序）
+        # GET /api/v1/conversations/{id}/messages?before_seq=&limit=  —— 翻旧（升序，has_more=还有更旧）
         # GET /api/v1/conversations/{id}/events?after_id=&limit=   —— 事件账本增量读
         # GET /api/v1/conversations/{id}/stream?after_id=          —— 事件流（SSE）
         if parts[0] == "conversations":
@@ -3747,7 +3748,12 @@ class FluteHandler(BaseHTTPRequestHandler):
         return max_seq
 
     def _do_get_conversation_messages(self, conversation_id, qs):
-        after_seq = (qs.get("after_seq") or ["0"])[0]
+        # 两个游标互斥（上滑翻旧 / 断线补新）：**给没给**比「值是多少」重要 ——
+        # after_seq 缺省 0 与显式 0 同义，before_seq 缺省则不参与。
+        after_raw = qs.get("after_seq")
+        before_raw = qs.get("before_seq")
+        after_seq = after_raw[0] if after_raw else None
+        before_seq = before_raw[0] if before_raw else None
         limit = (qs.get("limit") or [str(unified_messages.DEFAULT_PAGE_LIMIT)])[0]
         conn = get_connection()
         expired = []
@@ -3758,7 +3764,7 @@ class FluteHandler(BaseHTTPRequestHandler):
             expired = reactions.prune_expired(conn)
             payload = unified_messages.list_messages(
                 conn, account["uid"], conversation_id,
-                after_seq=after_seq, limit=limit)
+                after_seq=after_seq, before_seq=before_seq, limit=limit)
             if expired:
                 conn.commit()
         finally:
