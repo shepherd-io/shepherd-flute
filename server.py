@@ -5,6 +5,12 @@ Usage:
     python server.py              # default: 0.0.0.0:8765 (HTTP), 8766 (WS)
     python server.py --port 9000  # custom port
 
+v5.1: 事件账本（P0-A，设计 §八 事件模型）—— 事件是**独立文件** `$FLUTE_DATA_DIR/events.db`
+      （WAL / 0600 / 30 天滚动删），不进 `flute.db`（写热点 + 生命周期不同）。
+      新增 `GET /api/v1/conversations/{id}/events?after_id=&limit=`（增量读）与
+      `/stream?after_id=`（SSE：先补发历史再推新，15s 一次 `: ping`，断线靠 after_id 重放）。
+      写入时机：消息**落库并 commit 之后**写一条 `kind=message`（payload = `message_payload()`
+      原样）；其余 kind 本期只提供 `append_event()`，适配器上报留 P1。
 v3.1: A2A v4.3 — 消息类型 `deliver`（交付结果）取代 `done`；`done` 保留为
       deprecated 兼容别名，两者在状态机中视为同一类型（不因改名改变语义）。
 v4.12: 并发写可靠性 —— 写冲突不再表现为「连接被拔」。原先 `INSERT INTO
@@ -57,6 +63,8 @@ import os
 import queue
 import re
 import secrets
+import select
+import socket
 import sqlite3
 import threading
 import time
@@ -112,6 +120,7 @@ from protocol_spec import (
 # 传输面（连接 / 队列 / 会话 / 消息）仍以 agent_id 为键，本期只加身份层。
 import accounts
 import identity
+import im_events
 import unified_delivery
 import unified_messages
 import unified_model
@@ -1328,6 +1337,8 @@ class FluteHandler(BaseHTTPRequestHandler):
         # GET /api/v1/conversations            —— 我的会话（last_message_at 倒序）
         # GET /api/v1/conversations/{id}       —— 单条会话（非参与者 404）
         # GET /api/v1/conversations/{id}/messages?after_seq=&limit=
+        # GET /api/v1/conversations/{id}/events?after_id=&limit=   —— 事件账本增量读
+        # GET /api/v1/conversations/{id}/stream?after_id=          —— 事件流（SSE）
         if parts[0] == "conversations":
             if len(parts) == 1:
                 return self._list_my_conversations(qs)
@@ -1335,6 +1346,10 @@ class FluteHandler(BaseHTTPRequestHandler):
                 return self._get_my_conversation(parts[1])
             if len(parts) == 3 and parts[2] == "messages":
                 return self._get_conversation_messages(parts[1], qs)
+            if len(parts) == 3 and parts[2] == "events":
+                return self._get_conversation_events(parts[1], qs)
+            if len(parts) == 3 and parts[2] == "stream":
+                return self._stream_conversation_events(parts[1], qs)
 
         # /api/v1/messages/sender/:agent_id  (v2.2: query messages by sender for bridge)
         if parts[0] == "messages" and len(parts) >= 3 and parts[1] == "sender":
@@ -1891,6 +1906,10 @@ class FluteHandler(BaseHTTPRequestHandler):
             "pending_oldest_age_s": (round(max(_ages), 1) if _ages else None),
             "retention_ttl_hours": _WS_REPLAY_TTL_HOURS,
             "retention_sweep_enabled": _WS_REPLAY_TTL_HOURS > 0,
+            # v5.1 事件流：当前 SSE 订阅者数（断线不退订 ⇒ 这个数只涨不落，
+            # 一眼可判「有没有泄漏」；设计 §八 的 `/stream` 靠它做可观测）。
+            "im_stream_subscribers": im_events.subscriber_count(),
+            "im_events_db": im_events.events_db_path(),
         }
 
         return self._send_json({
@@ -3047,6 +3066,10 @@ class FluteHandler(BaseHTTPRequestHandler):
                         f"回执降级为省略)：{exc}")
         conn.close()
 
+        # 事件账本（P0-A）：旧接口落库的 1:1 消息也要进事件面 —— 网页客户端要看到的
+        # 不只是「人发的」，还有「agent 回的」，而 agent 回包走的是旧接口（`/messages/to`）。
+        self._emit_im_event(msg_id)
+
         msg_dict = dict(row)
         msg_dict["dm"] = True
         msg_dict["to"] = to_name
@@ -3158,6 +3181,8 @@ class FluteHandler(BaseHTTPRequestHandler):
             conn.close()
 
         if not result["duplicate"]:
+            # 事件面先于投递面：网页客户端靠 SSE，看到的时间应不晚于 agent。
+            self._emit_im_event(result["message_id"])
             self._push_unified_message(result["message_id"], result["resolved_target"],
                                        result["to"])
         payload = {
@@ -3294,6 +3319,169 @@ class FluteHandler(BaseHTTPRequestHandler):
                 after_seq=after_seq, limit=limit))
         finally:
             conn.close()
+
+    # ═══════════════════════════════════════════════════════
+    #  事件账本（P0-A）：增量读 + SSE 流（设计 §八）
+    # ═══════════════════════════════════════════════════════
+
+    #: SSE 心跳间隔（秒）。注释行 `: ping` —— 不是事件，只是让「连接还活着」
+    #: 在代理 / 客户端两侧都可观测（反代默认 60s 断空闲连接）。
+    _SSE_PING_SECONDS = 15.0
+
+    #: 等新事件的轮询粒度（秒）。**不是**心跳间隔：它决定「客户端拔线后多久发现」。
+    #: 断开靠 `_peer_gone()`（对端 EOF）判定 —— 只在写的时候才发现会有最长一个
+    #: 心跳周期的迟滞（订阅对象多挂 15s），本卡要求「不泄漏」，所以按 0.5s 粒度探活。
+    _SSE_POLL_SECONDS = 0.5
+
+    def _peer_gone(self) -> bool:
+        """对端是否已断开（非阻塞 peek：读到 EOF 才算断开）。
+
+        只认 `recv(MSG_PEEK) == b""`（FIN）：SSE 是一条单向流，客户端**不该**再
+        发数据；万一收到数据也不当断开（宁可多等一轮，也不误杀）。
+        """
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+        except (OSError, ValueError):
+            return True
+        if not readable:
+            return False
+        try:
+            return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
+
+    def _emit_im_event(self, message_id) -> None:
+        """消息**落库并 commit 之后**写一条 `kind=message` 事件。
+
+        🔴 失败只降级（一行 WARN）：事件账本是「过程面」，不能因为记过程失败
+        就把「消息已落库」的结果改口成失败（那会诱使调用方重发出重复消息）。
+        """
+        try:
+            event_id = im_events.record_message_event(message_id)
+        except Exception as exc:  # noqa: BLE001 - 过程面失败不得影响内容面
+            _ws_log(f"[flute][WARN] im event append failed: "
+                    f"message_id={message_id} {type(exc).__name__}: {exc}")
+            return
+        if event_id:
+            _flute_debug(f"[flute][debug] im event: id={event_id} kind=message "
+                         f"message_id={message_id}")
+
+    def _require_conversation_participant(self, conn, conversation_id: str) -> dict:
+        """事件面鉴权（与 `/messages` **同一口径**，不另造一套）。
+
+        无凭据 / 凭据无效 ⇒ 401；不是这条会话的两个参与者 ⇒ 404（与
+        `unified_messages.require_participant` 一致：会话 id 不该成为探针，
+        「不存在」与「无权」不区分）。人或 agent 的凭据都行。
+        """
+        account = self._account_principal(conn)
+        unified_messages.require_participant(conn, conversation_id, account["uid"])
+        return account
+
+    # ── GET /api/v1/conversations/{id}/events?after_id=&limit= ──
+    def _get_conversation_events(self, conversation_id, qs):
+        return self._unified_request(self._do_get_conversation_events,
+                                     conversation_id, qs)
+
+    def _do_get_conversation_events(self, conversation_id, qs):
+        after_id = (qs.get("after_id") or ["0"])[0]
+        limit = (qs.get("limit") or [str(im_events.DEFAULT_LIMIT)])[0]
+        conn = get_connection()
+        try:
+            self._require_conversation_participant(conn, conversation_id)
+        finally:
+            conn.close()
+        try:
+            page = im_events.list_events(conversation_id,
+                                        after_id=after_id, limit=limit)
+        except im_events.BadEventCursor as exc:
+            raise unified_messages.BadRequest(str(exc), code="invalid_after_id")
+        return self._send_json({
+            "conversation_id": page["conversation_id"],
+            "after_id": page["after_id"],
+            "events": page["events"],
+            "has_more": page["has_more"],
+        })
+
+    # ── GET /api/v1/conversations/{id}/stream?after_id= ─────
+    def _stream_conversation_events(self, conversation_id, qs):
+        return self._unified_request(self._do_stream_conversation_events,
+                                     conversation_id, qs)
+
+    def _sse_write(self, event: dict) -> None:
+        """一帧 SSE：`id:` / `event:` / `data:` + 空行。
+
+        `data` 用 repr-free 的 JSON（`json.dumps` 会把换行转义成 `\\n` 两个字符）
+        ⇒ 正文里带换行也不会把帧拆坏。
+        """
+        data = json.dumps(event.get("payload") or {}, ensure_ascii=False)
+        frame = (f"id: {event['id']}\nevent: {event['kind']}\ndata: {data}\n\n")
+        self.wfile.write(frame.encode("utf-8"))
+        self.wfile.flush()
+
+    def _do_stream_conversation_events(self, conversation_id, qs):
+        """先补发 `after_id` 之后的历史事件，再持续推新事件（`text/event-stream`）。
+
+        三条纪律：
+          1. **鉴权在发头之前** —— 头一旦发出，失败就只能断流（客户端拿不到原因）。
+          2. **先订阅、再补历史** —— 反序会漏掉「读完历史 → 订阅生效」之间写入的事件；
+             订阅早了只会重复，重复由 `id <= last_id` 过滤掉。
+          3. **断开必须退订**（`finally`）—— 否则订阅队列常驻 = 泄漏。
+        """
+        after_id = im_events.parse_cursor((qs.get("after_id") or ["0"])[0])
+        conn = get_connection()
+        try:
+            self._require_conversation_participant(conn, conversation_id)
+        finally:
+            conn.close()
+
+        sub = im_events.subscribe(conversation_id)
+        last_id = after_id
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            # 反向代理（nginx）默认会攒满 buffer 再转发 ⇒ SSE 变成「一批一批到」。
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.flush()
+
+            while True:                    # ① 补齐历史（分页，别一次拉太多）
+                page = im_events.list_events(conversation_id, after_id=last_id,
+                                            limit=im_events.MAX_LIMIT)
+                for event in page["events"]:
+                    if event["id"] <= last_id:
+                        continue
+                    self._sse_write(event)
+                    last_id = event["id"]
+                if not page["has_more"]:
+                    break
+
+            last_ping = time.time()
+            while True:                    # ② 持续推新（顺带探活 + 心跳）
+                try:
+                    event = sub.get(timeout=self._SSE_POLL_SECONDS)
+                except queue.Empty:
+                    event = None
+                if event is not None and event["id"] > last_id:
+                    self._sse_write(event)   # 订阅早于历史补发 ⇒ 会重复，按 id 去重
+                    last_id = event["id"]
+                    last_ping = time.time()
+                if self._peer_gone():
+                    break                    # 对端已断开：立刻退订（不泄漏）
+                if time.time() - last_ping >= self._SSE_PING_SECONDS:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    last_ping = time.time()
+        except (BrokenPipeError, ConnectionResetError):
+            pass                            # 客户端主动断开：正常收尾
+        except OSError as exc:              # 套接字层其它错误（EPIPE / ECONNABORTED…）
+            _flute_debug(f"[flute][debug] sse closed conv={conversation_id}: {exc}")
+        finally:
+            im_events.unsubscribe(conversation_id, sub)
+            self.close_connection = True
 
     # ═══════════════════════════════════════════════════════
     #  LEGACY ENDPOINTS (v1.0, preserved)
@@ -5382,6 +5570,9 @@ def main():
     args = parser.parse_args()
 
     init_db()
+    # 事件账本（P0-A）：独立文件 + 启动时一次 30 天巡检 + 每天一次（设计 §八）
+    im_events.init_events_db()
+    im_events.start_prune_thread()
 
     # Generate or read admin token
     admin_file = os.path.join(os.path.dirname(__file__), ".admin_token")
@@ -5399,6 +5590,7 @@ def main():
     _ws_out(f"   Web UI:  http://localhost:{args.port}")
     _ws_out(f"   API:     http://localhost:{args.port}/api/v1")
     _ws_out(f"   DB:      {DB_PATH}")
+    _ws_out(f"   Events:  {im_events.events_db_path()}")
     _ws_out(f"   Admin:   {ADMIN_TOKEN[:16]}... (saved to .admin_token)")
 
     # ── WebSocket server (v3.0) ──────────────────────────
