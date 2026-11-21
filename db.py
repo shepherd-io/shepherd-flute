@@ -263,6 +263,25 @@ CREATE INDEX IF NOT EXISTS idx_connection_alerts_event
 
 CREATE INDEX IF NOT EXISTS idx_connection_alerts_agent
     ON flute_connection_alerts(agent_id, id);
+
+-- v5.3: 附件（设计真源 `牧笛网页端-附件能力设计方案.md` §四）
+-- 库里只存**元信息 + 相对路径**，字节落 `{DB_DIR}/files/YYYYMM/{file_id}`。
+-- 🔴 磁盘名一律 `file_id`、不用原名：上传体里的文件名可以带 `../`，但它永远不进
+--    路径（路径穿越在这一层不可能发生）。`name` 只用于展示 / Content-Disposition。
+-- 🔴 `owner_uid` 是「发送时能引用谁的文件」的唯一判据：只能引用自己上传的附件。
+CREATE TABLE IF NOT EXISTS files (
+    file_id    TEXT PRIMARY KEY,
+    owner_uid  TEXT NOT NULL,
+    name       TEXT NOT NULL DEFAULT '',
+    mime       TEXT NOT NULL DEFAULT '',
+    size       INTEGER NOT NULL DEFAULT 0,
+    sha256     TEXT NOT NULL DEFAULT '',
+    rel_path   TEXT NOT NULL,
+    created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_files_owner
+    ON files(owner_uid, created_at);
 """
 
 DEFAULT_CHANNELS = [

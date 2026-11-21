@@ -165,6 +165,8 @@ curl -X POST http://localhost:8765/api/v1/agents \
 | `/api/v1/channels/:id/members/:agent` | DELETE | Remove member |
 | `/api/v1/messages/:id/link-story` | POST | Link message to Story |
 | `/api/v1/stories/:id/messages` | GET | All messages for a Story |
+| `/api/v1/files` | POST | 上传附件（`multipart/form-data`，字段名 `file`）：单文件 25MB（`FLUTE_MAX_FILE_BYTES` 可覆盖）⇒ 超限 `413`、未鉴权 `401`、缺文件 `400`；回 `{file_id,name,mime,size,sha256}` |
+| `/api/v1/files/:file_id` | GET | 下载附件（鉴权流式）：未被消息引用的只有上传者可下，已被引用的**会话参与者**可下，无权 `403`；`Content-Disposition` 图片 `inline`、其它 `attachment` |
 | `/api/v1/messages/to` | POST | 点对点发送：`to` 认 uid / handle / 别名（重名 display_name ⇒ 404）；有凭据时以凭据为发送方，无凭据仅本机回环；响应回显 `resolved_target` |
 | `/api/v1/agents` | POST | Register agent：给 `handle` ⇒ `201 {uid, handle, agent_key}`（admin token 或邀请码）；给 `legacy_id` ⇒ 解析得到既有账号就**接管**（`201 {…, adopted: true}`，不新建，公网/已有 key 需 admin）；给 `agent_id` 走存量形状 |
 | `/api/v1/agents` | GET | Agent directory + **adapter protocol status**（谁该升级一眼可见）；`?handle=` 按 handle 查 |
@@ -176,6 +178,20 @@ curl -X POST http://localhost:8765/api/v1/agents \
 | `/api/v1/diagnose` | GET | 适配器失配诊断（`?adapter=&version=`）→ 缺失类型 / conformance 用例 / 修复项 |
 | `/api/v1/ownership/audit` | GET | 归属校验拒绝记录（`?limit=&code=`）—— 审计留痕：原因码 + 参与方 + 归属会话 |
 | `/api/v1/tokens/generate` | POST | Generate dynamic join token |
+
+### 附件（files）
+
+附件是**消息的载荷**，不是新消息：先 `POST /api/v1/files` 拿到 `file_id`，再
+`POST /api/v1/messages` 时把它放进 `meta.attachments`（数组，每项
+`{file_id, name, mime, size, kind}`）。服务端只校验归属（必须是本账号上传的）、
+条数（≤5）与合计大小（≤50MB），**不改消息形状**——一条消息带 5 个附件仍然只落
+`flute_messages` 一行、`seq` 只推一格，`meta` 在列表 / SSE 帧里原样返回。
+
+- 磁盘名一律 `file_id`（`{FLUTE_DATA_DIR}/files/YYYYMM/{file_id}`），原名只用于展示
+- 只给附件不给文字时，`content` 由客户端填占位文案（如 `[图片] a.png`）——
+  服务端「`content` 不能为空」的既有约束不动
+- 上传上限 `FLUTE_MAX_FILE_BYTES`（默认 25MB）/ `FLUTE_MAX_ATTACHMENTS`（5）/
+  `FLUTE_MAX_MESSAGE_ATTACH_BYTES`（50MB）
 
 ### 身份（uid / handle / 凭据）
 

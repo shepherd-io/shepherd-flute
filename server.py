@@ -82,6 +82,7 @@ import queue
 import re
 import secrets
 import select
+import shutil
 import socket
 import sqlite3
 import threading
@@ -139,6 +140,7 @@ from protocol_spec import (
 import accounts
 import identity
 import agent_progress
+import files
 import im_events
 import reactions
 import unified_delivery
@@ -1551,6 +1553,10 @@ class FluteHandler(BaseHTTPRequestHandler):
         # GET /api/v1/me —— 当前账号（uid/handle/kind/display_name）
         if parts[0] == "me" and len(parts) == 1:
             return self._get_me()
+        # ── 附件（设计 §4.3）：GET /api/v1/files/{file_id} —— 鉴权流式下载
+        # 必须登录；未被消息引用的只有上传者可下，已引用的会话参与者可下；无权 403。
+        if parts[0] == "files" and len(parts) == 2:
+            return self._get_file(parts[1])
         # GET /api/v1/conversations            —— 我的会话（last_message_at 倒序）
         # GET /api/v1/conversations/{id}       —— 单条会话（非参与者 404）
         # GET /api/v1/conversations/{id}/messages?after_seq=&limit=   —— 补新（升序）
@@ -1650,6 +1656,12 @@ class FluteHandler(BaseHTTPRequestHandler):
         self._send_error(404, "Not found")
 
     def _handle_v1_post(self, parts, qs):
+        # POST /api/v1/files —— multipart 上传（附件能力 §4.2）。
+        # 🔴 必须**排在 `_read_body()` 之前**：上传体是 multipart，`_read_body()` 的
+        #    `json.loads` 会把它当坏 JSON 拒掉（文件根本进不来），而且它按
+        #    `Content-Length` 整读进内存的假设在这里也不成立（25MB 的上传要自己判长度）。
+        if parts and parts[0] == "files" and len(parts) == 1:
+            return self._post_file_upload()
         body = self._read_body()
 
         # /api/v1/tokens/generate  (v2.1: generate token for dynamic join)
@@ -3386,6 +3398,136 @@ class FluteHandler(BaseHTTPRequestHandler):
             raise unified_messages.Forbidden("账号已停用", code="account_disabled")
         return account
 
+    # ═══════════════════════════════════════════════════════
+    #  附件（设计 §四）：上传 / 鉴权下载
+    #  · 上传 `POST /api/v1/files`（multipart，字段名 file）
+    #  · 下载 `GET  /api/v1/files/{file_id}`（流式）
+    #  · 发送 `POST /api/v1/messages` 的 `meta.attachments` 归属校验见
+    #    `_do_post_unified_message`（与落库同一事务）
+    # ═══════════════════════════════════════════════════════
+    def _post_file_upload(self):
+        return self._unified_request(self._do_post_file_upload)
+
+    def _do_post_file_upload(self):
+        """上传 ⇒ `201 {file_id, name, mime, size, sha256}`。
+
+        鉴权与发消息**同一套**（`_account_principal`）：新接口没有「本机回环免凭据」
+        的兼容路径，未登录不得写入存储（防匿名把磁盘塞满，设计 §七）。
+        上限 25MB（`FLUTE_MAX_FILE_BYTES` 可覆盖）⇒ 超限 `413`。
+        """
+        conn = get_connection()
+        try:
+            account = self._account_principal(conn)          # 401 / 403
+            raw = self._read_upload_body()                   # 400 / 413（含排空）
+            part = files.pick_file_part(
+                files.parse_multipart(self.headers.get("Content-Type", ""), raw))
+            data = part["data"]
+            limit = files.max_file_bytes()
+            if len(data) > limit:
+                raise files.PayloadTooLarge(
+                    f"文件超过 {files.human_mb(limit)} 上限",
+                    code="file_too_large",
+                    extra={"max_bytes": limit, "size": len(data)})
+            name = files.normalize_name(part["filename"], "file")
+            mime = files.normalize_mime(part["content_type"], name)
+            stored = files.save_upload(conn, owner_uid=account["uid"], name=name,
+                                       mime=mime, data=data)
+        finally:
+            conn.close()
+        payload = {key: stored[key] for key in
+                   ("file_id", "name", "mime", "size", "sha256")}
+        return self._send_json(payload, 201)
+
+    def _read_upload_body(self) -> bytes:
+        """读 multipart 上传体：**先看声明长度、再有界读**。
+
+        超限时仍然把请求体**读掉**再回 413：一读到上限就回 413 关连接，客户端多半
+        在 write 侧看到 `BrokenPipe`（那个 413 就丢了）。声明的长度超过
+        `files.UPLOAD_READ_CEILING`（64MB）时才不排空 —— 那种请求是恶意的或配置错的，
+        不值得为它把内存读爆。
+        """
+        ctype = self.headers.get("Content-Type", "") or ""
+        if not ctype.lower().startswith("multipart/form-data"):
+            raise unified_messages.BadRequest(
+                "需要 multipart/form-data（字段名 file）", code="not_multipart")
+        try:
+            declared = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            declared = 0
+        if declared <= 0:
+            raise unified_messages.BadRequest(
+                "上传体为空（缺 Content-Length）", code="empty_upload")
+        limit = files.max_file_bytes()
+        want = min(declared, files.UPLOAD_READ_CEILING)
+        buffer = bytearray()
+        while len(buffer) < want:
+            chunk = self.rfile.read(min(files.CHUNK, want - len(buffer)))
+            if not chunk:
+                break
+            buffer.extend(chunk)
+        if declared > files.UPLOAD_READ_CEILING:
+            raise files.PayloadTooLarge(
+                f"文件超过 {files.human_mb(limit)} 上限", code="file_too_large",
+                extra={"max_bytes": limit, "declared": declared})
+        return bytes(buffer)
+
+    def _get_file(self, file_id):
+        return self._unified_request(self._do_get_file, unquote(file_id))
+
+    def _do_get_file(self, file_id):
+        """下载 ⇒ 流式字节（`Content-Type` / `Content-Disposition` 按落库记录）。
+
+        判权两级（设计 §4.3 v1）：未被任何消息引用 ⇒ 只有 `owner_uid` 可下；已被
+        引用 ⇒ 该消息所在会话的参与者可下。无权 **403**，不用 404 遮掩 ——
+        `file_id` 是不可枚举的 ULID，这里需要的是能排障的语义。
+        """
+        conn = get_connection()
+        try:
+            uid = self._account_principal(conn)["uid"]       # 401 / 403
+            row = files.get_file(conn, file_id)
+            if row is None:
+                raise unified_messages.NotFound(f"附件 '{file_id}' 不存在")
+            allowed, reason = files.download_verdict(conn, row, uid)
+            path = files.abs_path(row)
+            mime = row["mime"] or "application/octet-stream"
+            name = row["name"] or row["file_id"]
+        finally:
+            conn.close()
+        if not allowed:
+            _ws_out(f"[flute] file download denied: uid={uid} file={file_id} "
+                    f"reason={reason}")
+            raise unified_messages.Forbidden(
+                "无权下载该附件（只有上传者，或引用它的消息所在会话的参与者可以下载）",
+                code="file_forbidden")
+
+        try:
+            handle = open(path, "rb")
+        except OSError as exc:
+            # 库里有行、盘上没字节 ⇒ 磁盘与库不一致（运维问题，不是 404 能遮的）
+            _ws_log(f"[flute][ERROR] file bytes missing: id={file_id} {path} "
+                    f"{type(exc).__name__}: {exc}")
+            raise unified_messages.NotFound(
+                "附件记录存在，但磁盘上的字节已丢失（库与磁盘不一致）",
+                code="file_bytes_missing")
+        try:
+            size = os.fstat(handle.fileno()).st_size
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition",
+                             files.content_disposition(mime, name))
+            # 上传的字节按「记录的类型」回，并禁止浏览器猜类型：一纸 HTML/SVG 若被
+            # 当页面执行，就是同源存储型 XSS（`inline` 白名单里也不含 svg）。
+            self.send_header("X-Content-Type-Options", "nosniff")
+            # 鉴权内容不进共享缓存；不同凭据看到的东西不同 ⇒ 明确 Vary
+            self.send_header("Cache-Control", "private, max-age=0, must-revalidate")
+            self.send_header("Vary", "Authorization, Cookie")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            shutil.copyfileobj(handle, self.wfile, files.CHUNK)   # 流式，不整读
+        finally:
+            handle.close()
+
     # ── POST /api/v1/messages ────────────────────────────────
     def _post_unified_message(self, body):
         return self._unified_request(self._do_post_unified_message, body)
@@ -3401,6 +3543,11 @@ class FluteHandler(BaseHTTPRequestHandler):
             account = self._account_principal(conn)
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                # 附件归属校验（设计 §4.4）：与落库**同一事务** —— 校验过了才能落库，
+                # 落不进去就一定没过校验（不会出现「消息进了但附件是空的」这种半条记录）。
+                # 非法一律 400：见 files.validate_message_attachments 的判据。
+                files.validate_message_attachments(
+                    conn, body.get("meta"), sender_uid=account["uid"])
                 result = unified_messages.send_message(
                     conn,
                     sender_uid=account["uid"],

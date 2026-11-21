@@ -213,6 +213,7 @@ def _drain_state(db):
     db.execute("DELETE FROM flute_ownership_audit")     # v4.4 归属校验审计
     db.execute("DELETE FROM flute_convergence_audit")   # v4.5 会话收敛审计
     db.execute("DELETE FROM flute_idempotency")         # v4.5 幂等账本
+    db.execute("DELETE FROM files")                     # v5.3 附件（上传即落库，跟着清）
     db.commit()
     yield
 
