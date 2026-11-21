@@ -525,6 +525,34 @@ def _enqueue_delayed(agent_id: str, message: dict):
     ))
 
 
+def _notify_participant(recipient_uid: str, message: dict) -> bool:
+    """把一条消息推给**一个收件方账号**（人 / 智能体同一套口径）。
+
+    传输键：智能体 ⇒ 它的 `agent_id`（老适配器队列口径不变）；人 ⇒ 它的 `uid`。
+
+    🔴 人**一台 WS 设备都没有**时（网页端只做 HTTP 拉取）**不静默返回**：
+    消息已经在 `pending_deliveries` 里排队（落库即入队），这里补一条
+    `no_connection` 审计告警，让「静默积压」变成可对账事件 —— 加这条之前，
+    发给人类账号的每一条消息都既不投递也不告警，队列一路涨到过期。
+
+    返回是否真的进了设备队列（人没设备时 False，但消息仍在持久队列里）。
+    """
+    uid = (recipient_uid or "").strip()
+    if not uid:
+        return False
+    agent_id = accounts.agent_id_for_uid(uid)
+    key = agent_id or uid
+    if not agent_id and not _ws_known_devices(uid):
+        first = _ws_outage_first_line(uid)
+        _ws_alert("no_connection", uid, msg_id=message.get("id"),
+                  detail="human target has no WS device — message retained as "
+                         "pending (delivered on next HTTP pull / WS reconnect)",
+                  muted=not first)
+        return False
+    _enqueue_delayed(key, dict(message))
+    return True
+
+
 def _notify_channel(channel_id: str, message: dict):
     """Push message to all agents in a channel via delayed queue.
 
@@ -539,6 +567,30 @@ def _notify_channel(channel_id: str, message: dict):
             sender = message.get("sender", "")
             recipient_id = agent_b if sender == agent_a else agent_a
             _enqueue_delayed(recipient_id, message)
+            return
+        # 3/4 段 dm ⇒ 人 ↔ 智能体（键里 uid 与 agent_id 可能混着）：都解析成 uid 再找对端
+        peers = unified_model.dm_peer_ids(channel_id)
+        if peers:
+            sender_uid = str(message.get("sender_uid") or "").strip()
+            resolved = list(peers)
+            try:
+                _c = get_connection()
+                try:
+                    if not sender_uid:
+                        sender_uid = _uid_of(_c, str(message.get("sender") or ""))
+                    resolved = [(_uid_of(_c, p) or p) for p in peers]
+                finally:
+                    _c.close()
+            except Exception:                      # pragma: no cover - 查库失败按原样比
+                pass
+            targets = [r for r in resolved if r and r != sender_uid]
+            if len(targets) == 1:
+                _notify_participant(targets[0], message)
+            else:
+                # 解不出唯一对端 ⇒ 不猜（猜错就是投给无关的人），但必须留痕
+                _ws_log(f"[flute][WARN] _notify_channel: cannot resolve recipient "
+                        f"for {channel_id} (sender={sender_uid or message.get('sender')!r}, "
+                        f"peers={resolved})")
         return
 
     # Channel broadcast: get all members, push to each (excluding sender)
@@ -3205,7 +3257,10 @@ class FluteHandler(BaseHTTPRequestHandler):
 
         收件方是 agent ⇒ 用它的 `agent_id` 作传输键（老适配器的队列口径不变）；
         是人 ⇒ 用 `uid`（她/他用 device_key 挂 WS 时按 uid 分桶）。
-        一个设备都没连过的人只靠 HTTP 拉取，这里入队没有意义。
+
+        🔴 人还没有 WS 设备时**不再静默返回**：消息已在 `pending_deliveries`
+        里（落库即入队），由 `_notify_participant` 写一条 `no_connection` 告警，
+        等网页端下一次 HTTP 拉取 / WS 重连补投。
         """
         conn = get_connection()
         try:
@@ -3222,12 +3277,6 @@ class FluteHandler(BaseHTTPRequestHandler):
             conn.close()
         if row is None:
             return
-        agent_id = accounts.agent_id_for_uid(target_uid or "")
-        key = agent_id or (target_uid or "")
-        if not key:
-            return
-        if not agent_id and not _ws_known_devices(target_uid):
-            return                       # 人没有 WS 设备（只靠 HTTP 增量拉取）
         msg_dict = dict(row)
         msg_dict["dm"] = True
         msg_dict["to"] = to_label
@@ -3235,7 +3284,7 @@ class FluteHandler(BaseHTTPRequestHandler):
         # 会话模式判据：人发的消息与 A2A 是两种模式，适配器要能分辨
         # （人类 chat 要回话，智能体 chat 只是 FYI）。
         msg_dict["sender_kind"] = sender_kind
-        _enqueue_delayed(key, msg_dict)
+        _notify_participant(target_uid or "", msg_dict)
 
     # ── POST /api/v1/conversations/{id}/receipts ─────────────
     def _post_receipt(self, conversation_id, body):
@@ -3308,17 +3357,75 @@ class FluteHandler(BaseHTTPRequestHandler):
         return self._unified_request(self._do_get_conversation_messages,
                                      conversation_id, qs)
 
+    #: HTTP 拉取（网页端没有 WS 设备时唯一的收件路径）用的默认设备 id
+    _HTTP_PULL_DEVICE = "http-pull"
+
+    def _ack_http_pull(self, uid, conversation_id, messages) -> int:
+        """HTTP 拉取即「收到」：把对端消息里最大的 seq 记成账号级 delivered。
+
+        🔴 为什么这步必须落在读接口里：网页端**不挂 WS**（只有 SSE ＋ 3 秒轮询），
+        所以 `_ws_replay_pending_deliveries()` 永远等不到它。没有这一步，
+        发给人的消息在 `pending_deliveries` 里一直躺着、`attempts` 恒为 0，
+        直到巡检按 TTL 归档成 `expired` —— 正是「静默积压」的另一半。
+
+        语义与 WS 补发同源（`note_device_delivery` 是唯一写口）：拿到手 = delivered，
+        设备游标随之推进，队列里 seq 之前的一并出队。返回推进到的 seq（0 = 没动）。
+        """
+        if not uid or not conversation_id:
+            return 0
+        max_seq = 0
+        for msg in messages or []:
+            try:
+                seq = int(msg.get("seq") or 0)
+            except (TypeError, ValueError):
+                continue
+            if seq > max_seq:
+                max_seq = seq
+        if max_seq <= 0:
+            return 0
+        device_id = (str(self.headers.get("X-Flute-Device") or "").strip()[:64]
+                     or self._HTTP_PULL_DEVICE)
+        conn = get_connection()
+        try:
+            unified_delivery.note_device_delivery(
+                conn, uid=uid, device_id=device_id,
+                conversation_id=conversation_id, seq=max_seq, state="delivered")
+            conn.execute(
+                "UPDATE flute_messages SET delivery_status = 'delivered'"
+                " WHERE unified_conv_id = ? AND seq IS NOT NULL AND seq <= ?"
+                " AND delivery_status = 'pending' AND sender_uid != ?",
+                (conversation_id, max_seq, uid))
+            conn.commit()
+        except sqlite3.OperationalError as exc:
+            # 读接口不得因为「记账」失败而改口成读失败（降级一行 WARN）
+            conn.rollback()
+            _ws_log(f"[flute][WARN] http pull ack degraded "
+                    f"(uid={uid} conv={conversation_id}): {exc}")
+            return 0
+        except Exception as exc:                    # pragma: no cover - 记账降级
+            conn.rollback()
+            _ws_log(f"[flute][WARN] http pull ack failed "
+                    f"(uid={uid} conv={conversation_id}): {type(exc).__name__}: {exc}")
+            return 0
+        finally:
+            conn.close()
+        return max_seq
+
     def _do_get_conversation_messages(self, conversation_id, qs):
         after_seq = (qs.get("after_seq") or ["0"])[0]
         limit = (qs.get("limit") or [str(unified_messages.DEFAULT_PAGE_LIMIT)])[0]
         conn = get_connection()
         try:
             account = self._account_principal(conn)
-            return self._send_json(unified_messages.list_messages(
+            payload = unified_messages.list_messages(
                 conn, account["uid"], conversation_id,
-                after_seq=after_seq, limit=limit))
+                after_seq=after_seq, limit=limit)
         finally:
             conn.close()
+        # 拉到了 = 收到了：推进设备游标 + 出队（细节见 _ack_http_pull）
+        self._ack_http_pull(account["uid"], conversation_id,
+                            payload.get("messages") or [])
+        return self._send_json(payload)
 
     # ═══════════════════════════════════════════════════════
     #  事件账本（P0-A）：增量读 + SSE 流（设计 §八）
@@ -3815,6 +3922,12 @@ class FluteHandler(BaseHTTPRequestHandler):
         msg_dict["type"] = msg_type  # v2.3
         if receipt is not None:
             msg_dict["conversation"] = receipt   # v4.5 会话回执（加法）
+
+        # 事件账本（P0-A）：频道接口落库的消息也要进事件面。
+        # 🔴 智能体的回包走的正是本接口（`POST /channels/dm:{a}:{b}/messages`）——
+        # 少了这一行，网页端 SSE 只看得到「人发的」，agent 的回包永远不出现；
+        # 页面不刷新就永远「没回复」，而 DB 里其实已经落库。
+        self._emit_im_event(msg_id)
 
         _notify_channel(channel_id, msg_dict)
 
@@ -4488,6 +4601,30 @@ def _ws_backlog_alert_once(conn=None) -> list:
     return fired
 
 
+def _ws_prune_orphan_pending(conn=None) -> int:
+    """清掉「消息行已经不在」的待投行（孤儿）。
+
+    什么时候会有孤儿：消息行被删/被归档掉、或者入队与落库不在同一事务里提交。
+    孤儿永远不会被投递（JOIN 不到消息），也永远不会 `expired`（巡检只扫
+    `flute_messages`），于是 `attempts` 恒 0 地躺在队列里 —— 只能靠定时清。
+
+    「落库即入队」是入队侧口径；这是它的对偶账：**库里没有这条消息，队列里就不能
+    还欠着它**。返回清掉的行数。
+    """
+    own = conn is None
+    conn = conn or get_connection()
+    try:
+        removed = unified_delivery.prune_orphans(conn)
+        if removed:
+            conn.commit()
+            _ws_log(f"[flute] pending sweep: {removed} orphan row(s) dropped "
+                    f"(message row no longer exists)")
+        return removed
+    finally:
+        if own:
+            conn.close()
+
+
 def _ws_expire_stale_pending(conn=None) -> list:
     """时效驱动的归档（docs/delivery-reliability.md §7.2）：把**过龄的待投**清出 backlog，使 `oldest` 有界。
 
@@ -4534,6 +4671,10 @@ def _ws_backlog_sweeper(stop: "threading.Event") -> None:
     同一线程先跑**时效归档**（`oldest` 有界；docs/delivery-reliability.md §7.2），再跑堆积告警。
     """
     while not stop.wait(max(0.1, _WS_BACKLOG_SWEEP_INTERVAL)):
+        try:
+            _ws_prune_orphan_pending()
+        except Exception as exc:  # pragma: no cover - 巡检异常只留痕
+            _ws_log(f"[flute][WARN] pending sweep failed: {exc!r}")
         try:
             _ws_expire_stale_pending()
         except Exception as exc:  # pragma: no cover - 巡检异常只留痕
@@ -5570,6 +5711,17 @@ def main():
     args = parser.parse_args()
 
     init_db()
+    # 投递队列的 DDL + 孤儿清理：`ensure_delivery_schema` 内含 `prune_orphans`，
+    # 启动即对账一次（消息行已不在的待投行不该继续欠着）。
+    try:
+        _delivery_conn = get_connection()
+        try:
+            unified_delivery.ensure_delivery_schema(_delivery_conn)
+            _delivery_conn.commit()
+        finally:
+            _delivery_conn.close()
+    except Exception as exc:  # pragma: no cover - 兜底：启动不因对账失败而失败
+        _ws_log(f"[flute][WARN] delivery schema/prune at startup failed: {exc!r}")
     # 事件账本（P0-A）：独立文件 + 启动时一次 30 天巡检 + 每天一次（设计 §八）
     im_events.init_events_db()
     im_events.start_prune_thread()
