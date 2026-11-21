@@ -1238,9 +1238,10 @@ class FluteHandler(BaseHTTPRequestHandler):
     def _do_get(self):
         path_parts, qs = self._parse_path()
 
-        # Root: serve index.html
+        # Root: 不对外提供说明页（产品入口在 chat 域名的登录态网页里）。
+        # 仅保留一个最小的 404，避免公网出现无鉴权页面。
         if self.path == "/" or self.path == "":
-            return self._serve_static("index.html")
+            return self._send_json({"error": "not_found"}, status=404)
 
         # Static files
         if len(path_parts) == 1 and path_parts[0] != "api":
@@ -1287,7 +1288,6 @@ class FluteHandler(BaseHTTPRequestHandler):
             return self._send_json({
                 "name": "牧笛 · Flute Post",
                 "version": "3.0.0",
-                "db": DB_PATH,
                 "endpoints": ["/api/v1/channels", "/api/v1/agents", "/ws (WebSocket)", "/api/v1/messages/to"],
             })
 
@@ -1296,7 +1296,6 @@ class FluteHandler(BaseHTTPRequestHandler):
                 return self._send_json({
                     "name": "牧笛 · Flute Post",
                     "version": "3.0.0",
-                    "db": DB_PATH,
                 })
             return self._handle_v1_get(parts[1:], qs)
 
