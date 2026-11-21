@@ -1155,6 +1155,17 @@ class FluteHandler(BaseHTTPRequestHandler):
             }
         return {"kind": "invalid"}
 
+    def _reader_ok(self) -> bool:
+        """读接口的准入：有有效凭据，或真正的本机直连（非代理）。
+
+        目录类接口（agents / channels 列表）以前是无鉴权的：公网任何人都能
+        枚举有哪些智能体、哪些频道。这条判据把它们收回来 —— 凭据或回环，二者其一。
+        """
+        kind = self._principal().get("kind")
+        if kind in ("admin", "agent", "human"):
+            return True
+        return self._is_loopback()
+
     # ── v4.12 请求边界：未预期异常不再表现为「连接被拔」─────────────
     def _guard(self, handler, *args):
         """请求边界（do_POST / do_GET / do_DELETE 共用）。
@@ -1362,16 +1373,23 @@ class FluteHandler(BaseHTTPRequestHandler):
                 return self._list_device_keys(parts[1])
 
         # /api/v1/agents  or  /api/v1/agents?name=xxx  or  ?handle=xxx
+        # 目录不对外公开：无凭据的公网请求一律 401（回环直连仍放行，供本机运维与网页进程用）
         if parts[0] == "agents":
             if len(parts) == 1:
+                if not self._reader_ok():
+                    return self._send_error(401, "需要凭据（智能体目录不对外公开）")
                 return self._list_agents(qs)
             # v5.0: /api/v1/agents/{uid}（也接受 handle / 历史 agent_id 作为路径值）
             if len(parts) == 2:
+                if not self._reader_ok():
+                    return self._send_error(401, "需要凭据（智能体目录不对外公开）")
                 return self._get_agent(parts[1])
 
         # /api/v1/channels
         if parts[0] == "channels":
             if len(parts) == 1:
+                if not self._reader_ok():
+                    return self._send_error(401, "需要凭据（频道列表不对外公开）")
                 return self._list_channels()
             if len(parts) == 3 and parts[2] == "messages":
                 return self._get_messages(parts[1], qs)
