@@ -19,6 +19,7 @@
 删一条主子关系会连带改变可达性 —— 那正是这次要拆开的东西。
 """
 
+import re
 import sqlite3
 
 import identity
@@ -179,7 +180,7 @@ def create_account(*, handle, display_name, framework="", status="active",
 
 
 def create_human_account(*, handle, display_name, owner_uid="", status="active",
-                         conn=None) -> dict:
+                         uid: "str | None" = None, conn=None) -> dict:
     """注册一个**人**（`accounts.kind='human'`）。
 
     人与 agent 同表同约束（handle 全局唯一），差别只在 `kind` —— 它只影响
@@ -188,14 +189,30 @@ def create_human_account(*, handle, display_name, owner_uid="", status="active",
     🔴 人**不**进 `agent_accounts` / `flute_agents`：那两张表是智能体的传输面
     目录（连接 / 队列以 `agent_id` 为键）。人没有 agent_id，也不需要伪造一个。
     所以本函数只写 `accounts`（+ 可选 `owner_uid`，表达归属，不参与鉴权）。
+
+    `uid` 可选，语义与 `create_account` 完全一致：**内核铸的 uid 带过来就用它**
+    （不重试，`sqlite3.IntegrityError` 直接抛给调用方）；不给则由牧笛自铸。
+    人的 uid 必须与内核身份账本里那个人是同一个号 —— 否则网页登录态、飞书
+    绑定、牧笛账号会各自指向「同名的不同人」。
     """
     handle = identity.normalize_handle(handle)
     display_name = (display_name or "").strip()
     if not display_name:
         raise ValueError("display_name 不能为空")
+    uid = ("" if uid is None else str(uid).strip().upper()) or None
+    if uid:
+        uid = identity.normalize_uid(uid)          # 形状非法 ⇒ InvalidUID（调用方 400）
     own = conn is None
     conn = conn or _conn()
     try:
+        if uid:
+            conn.execute(
+                "INSERT INTO accounts (uid, handle, display_name, kind, status,"
+                " framework, owner_uid) VALUES (?, ?, ?, 'human', ?, '', ?)",
+                (uid, handle, display_name, status or "active", owner_uid or ""))
+            conn.commit()
+            return get_unified_account(uid, conn=conn)
+
         uid = ""
         for _ in range(UID_INSERT_ATTEMPTS):
             candidate = identity.new_uid()
@@ -232,6 +249,16 @@ def get_unified_account(uid: str, conn=None):
             conn.close()
 
 
+#: `key_id` = 凭据哈希的前 12 位（不可逆、足够区分同一账号的多把 key）。
+#: 为什么不加一列自增 id：`credentials` 是 P0 的加法表，加列要有迁移；
+#: 而哈希前缀本来就是「这把 key 的稳定短指纹」，吊销时按前缀定位即可。
+DEVICE_KEY_ID_LEN = 12
+
+
+def device_key_id(secret_hash: str) -> str:
+    return (secret_hash or "")[:DEVICE_KEY_ID_LEN]
+
+
 def issue_device_key(uid: str, label: str = "", ttl_days: int = 30, conn=None) -> str:
     """给人签一枚 `device_key`（返回**一次性明文**；库中只有哈希）。
 
@@ -239,7 +266,21 @@ def issue_device_key(uid: str, label: str = "", ttl_days: int = 30, conn=None) -
     不过期）。过期判据在 `unified_messages.account_for_credential`，不在本函数 ——
     签发与校验各说一件事。
     """
+    return issue_device_key_record(uid, label=label, ttl_days=ttl_days,
+                                   conn=conn)["device_key"]
+
+
+def issue_device_key_record(uid: str, label: str = "", ttl_days: int = 30,
+                            conn=None) -> dict:
+    """签一枚 `device_key` 并回**签发凭据本身的可公开面**（不含别的 key）。
+
+    返回 `{device_key, key_id, label, created_at, expires_at}`：
+      · `device_key` 是明文，**只在这一次响应里出现**（库里只有哈希）
+      · `key_id` 是哈希前缀（可公开；用来吊销 / 列设备，不泄露明文）
+      · `expires_at` 为空串 = 不过期（`ttl_days<=0`）
+    """
     key = identity.new_device_key()
+    key_hash = identity.hash_device_key(key)
     own = conn is None
     conn = conn or _conn()
     try:
@@ -251,9 +292,78 @@ def issue_device_key(uid: str, label: str = "", ttl_days: int = 30, conn=None) -
         conn.execute(
             "INSERT INTO credentials (uid, cred_type, secret_hash, label, expires_at)"
             " VALUES (?, 'device_key', ?, ?, ?)",
-            (uid, identity.hash_device_key(key), label or "", expires))
+            (uid, key_hash, label or "", expires))
         conn.commit()
-        return key
+        row = conn.execute(
+            "SELECT created_at, COALESCE(expires_at, '') AS expires_at"
+            " FROM credentials WHERE cred_type = 'device_key' AND secret_hash = ?",
+            (key_hash,)).fetchone()
+        return {
+            "device_key": key,
+            "key_id": device_key_id(key_hash),
+            "label": label or "",
+            "created_at": row["created_at"] if row else "",
+            "expires_at": row["expires_at"] if row else expires,
+        }
+    finally:
+        if own:
+            conn.close()
+
+
+def list_device_keys(uid: str, conn=None) -> list:
+    """列某人的 device_key（**绝不回明文**）。`active` 由吊销 + 有效期一起算。
+
+    只给 `key_id` / `label` / 时间戳：设备管理只需要「这是哪把、还能用吗」。
+    """
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        rows = conn.execute(
+            "SELECT secret_hash, label, created_at, last_used_at,"
+            " COALESCE(expires_at, '') AS expires_at,"
+            " COALESCE(revoked_at, '') AS revoked_at,"
+            " CASE WHEN COALESCE(revoked_at, '') = ''"
+            "       AND (COALESCE(expires_at, '') = ''"
+            "            OR expires_at > datetime('now','localtime'))"
+            "      THEN 1 ELSE 0 END AS active"
+            " FROM credentials WHERE uid = ? AND cred_type = 'device_key'"
+            " ORDER BY created_at DESC, secret_hash", (uid,)).fetchall()
+        return [{
+            "key_id": device_key_id(r["secret_hash"]),
+            "label": r["label"] or "",
+            "created_at": r["created_at"],
+            "last_used_at": r["last_used_at"] or "",
+            "expires_at": r["expires_at"],
+            "revoked_at": r["revoked_at"],
+            "active": bool(r["active"]),
+        } for r in rows]
+    finally:
+        if own:
+            conn.close()
+
+
+def revoke_device_keys(uid: str, key_id: str = "", conn=None) -> int:
+    """吊销某人的 `device_key`。`key_id` 空 ⇒ 吊销该账号**全部**在用的 device_key。
+
+    返回被吊销的行数（0 = 没有匹配的在用 key，不是错误）。只置 `revoked_at`
+    不删行：审计面要能回答「这把 key 什么时候失效」（与 `rotate_agent_key` 同纪律）。
+    """
+    key_id = (key_id or "").strip().lower()
+    if key_id and not re.fullmatch(r"[0-9a-f]{%d,64}" % 8, key_id):
+        raise ValueError("key_id 应为 8-64 位十六进制（凭据哈希前缀）")
+    own = conn is None
+    conn = conn or _conn()
+    try:
+        sql = ("UPDATE credentials SET revoked_at = datetime('now','localtime')"
+               " WHERE uid = ? AND cred_type = 'device_key'"
+               "  AND COALESCE(revoked_at, '') = ''")
+        params = [uid]
+        if key_id:
+            sql += " AND substr(secret_hash, 1, ?) = ?"
+            params += [len(key_id), key_id]
+        cur = conn.execute(sql, params)
+        conn.commit()
+        return cur.rowcount
     finally:
         if own:
             conn.close()
@@ -712,7 +822,8 @@ __all__ = [
     "add_alias", "get_by_uid", "get_by_handle", "get_by_alias",
     "resolve", "agent_id_for_uid", "uid_for_agent_id", "list_accounts",
     "ensure_account_for_legacy_agent",
-    "issue_agent_key", "issue_device_key", "rotate_agent_key",
+    "issue_agent_key", "issue_device_key", "issue_device_key_record",
+    "device_key_id", "list_device_keys", "revoke_device_keys", "rotate_agent_key",
     "account_for_key", "count_keys",
     "set_handle", "create_relation", "list_relations",
 ]

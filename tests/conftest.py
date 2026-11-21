@@ -78,6 +78,9 @@ class FluteClient:
     def get(self, path, token=None):
         return self._request("GET", path, None, token)
 
+    def delete(self, path, token=None):
+        return self._request("DELETE", path, None, token)
+
     # ── domain helpers ────────────────────────────────────
     def send(self, sender, to_name, content, msg_type, **extra):
         body = {"from": sender, "to": to_name, "content": content, "type": msg_type}

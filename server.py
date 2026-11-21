@@ -1349,6 +1349,18 @@ class FluteHandler(BaseHTTPRequestHandler):
         if parts[0] == "convergence" and len(parts) >= 2 and parts[1] == "audit":
             return self._convergence_audit(qs)
 
+        # ── B1 人类客户端：账号目录（只读）──────────────────────────────
+        # GET /api/v1/accounts?kind=&status=          —— 账号目录（人 / agent 同表）
+        # GET /api/v1/accounts/{uid|handle}           —— 单个账号
+        # GET /api/v1/accounts/{uid}/device-keys      —— 该账号的凭据清单（无明文）
+        if parts[0] == "accounts":
+            if len(parts) == 1:
+                return self._list_accounts(qs)
+            if len(parts) == 2:
+                return self._get_account(parts[1])
+            if len(parts) == 3 and parts[2] == "device-keys":
+                return self._list_device_keys(parts[1])
+
         # /api/v1/agents  or  /api/v1/agents?name=xxx  or  ?handle=xxx
         if parts[0] == "agents":
             if len(parts) == 1:
@@ -1401,6 +1413,15 @@ class FluteHandler(BaseHTTPRequestHandler):
         if parts[0] == "agents" and len(parts) == 3 and parts[1] == "self" and parts[2] == "handle":
             return self._rename_self_handle(body)
 
+        # ── B1 人类客户端：账号注册 / 人类凭据（device_key）───────────────
+        # POST /api/v1/accounts                     —— kind=agent|human（统一注册口）
+        # POST /api/v1/accounts/{uid}/device-keys   —— 签一枚人类凭据（明文只回一次）
+        if parts[0] == "accounts":
+            if len(parts) == 1:
+                return self._register_accounts(body)
+            if len(parts) == 3 and parts[2] == "device-keys":
+                return self._issue_device_key(parts[1], body)
+
         # /api/v1/agents  (register)
         if parts[0] == "agents" and len(parts) == 1:
             return self._register_agent(body)
@@ -1448,6 +1469,13 @@ class FluteHandler(BaseHTTPRequestHandler):
 
     def _do_delete(self):
         path_parts, qs = self._parse_path()
+
+        # /api/v1/accounts/{uid}/device-keys[/{key_id}]  —— 吊销人类凭据（不删行）
+        if (len(path_parts) in (5, 6) and path_parts[0] == "api"
+                and path_parts[1] == "v1" and path_parts[2] == "accounts"
+                and path_parts[4] == "device-keys"):
+            return self._revoke_device_keys(
+                path_parts[3], path_parts[5] if len(path_parts) == 6 else "")
 
         if len(path_parts) >= 4 and path_parts[0] == "api" and path_parts[1] == "v1":
             # /api/v1/channels/:id/members/:agent
@@ -1588,14 +1616,26 @@ class FluteHandler(BaseHTTPRequestHandler):
             "SELECT agent_id, display_name, framework, created_at FROM flute_agents ORDER BY display_name"
         ).fetchall()
         online = {r["agent_id"] for r in conn.execute("SELECT agent_id FROM flute_connections").fetchall()}
+        # v5.2（B1）：目录只列**活 agent** —— 人（kind='human'）与停用账号不是联系人。
+        # 判据取身份层 `accounts`；没有账号行的存量目录行照旧列出（半迁移状态可见，
+        # 与 `_attach_identity` 的「不隐藏」纪律一致）。
+        not_live_agent = {r["uid"] for r in conn.execute(
+            "SELECT uid FROM accounts WHERE kind <> 'agent' OR status <> 'active'"
+        ).fetchall()}
         conn.close()
         result = []
         for r in rows:
             d = dict(r)
             d["online"] = d["agent_id"] in online
             d["protocol"] = self._protocol_state_for(d["agent_id"], adapter_states)
+            d["kind"] = "agent"
             result.append(d)
         self._attach_identity(result, adapter_states, batch=True)
+        result = [d for d in result
+                  if not (d.get("uid") and d["uid"] in not_live_agent)]
+        # 联系人顺序按 handle（身份层的地址）；没有 handle 的存量行退回 display_name。
+        result.sort(key=lambda d: ((d.get("handle") or d.get("display_name") or "").lower(),
+                                   d["agent_id"]))
         return self._send_json(result)
 
     def _attach_identity(self, rows, adapter_states=None, batch: bool = False) -> None:
@@ -2157,6 +2197,267 @@ class FluteHandler(BaseHTTPRequestHandler):
             "agent_id": uid,      # 兼容：老客户端把 agent_id 当传输面的键
             "agent_key": agent_key,
         }, 201)
+
+    # ── B1: POST /api/v1/accounts（统一注册口，kind=agent|human）──────
+    def _register_accounts(self, body):
+        """`POST /api/v1/accounts` —— 账号注册的统一入口。
+
+        · `kind='agent'`（缺省）⇒ 与 `POST /api/v1/agents` **同一段实现**
+          （legacy_id 接管 / 邀请码鉴权 / 一次性 `agent_key` 逐字不变）。
+        · `kind='human'` ⇒ 建 **或接管** 一个人类账号（只写 `accounts`，不进
+          `agent_accounts` / `flute_agents` —— 人没有传输面的 `agent_id`）。
+
+        人的三条硬约束（design `web-chat-multi-agent.md` §6 B1）：
+
+          1. **必须带内核铸的 uid**：人的身份在身份账本里，牧笛只是投影。
+             形状非法 ⇒ 400（不是「查不到」，是「根本不像一个 uid」）。
+          2. **uid 已存在 ⇒ 幂等接管**：不新建第二行、不改既有 handle /
+             display_name（以既有账号为准），回 200 + `adopted: true`，
+             并把被忽略的候选值显式回告（不静默改人家的名字）。
+          3. **一个号只能有一种 kind**：uid 已属于 agent ⇒ 409（否则同一个号
+             既是人又是智能体，凭据体系会打架）。
+        """
+        kind = str(body.get("kind") or "agent").strip().lower()
+        if kind == "agent":
+            return self._register_agent(body)
+        if kind != "human":
+            return self._send_error(400, f"kind 取值非法（human / agent）：{kind!r}")
+        if not self._account_operator_ok(body):
+            return self._send_error(
+                403, "Admin token or invite code required. Use Authorization: Bearer ***")
+
+        uid_raw = str(body.get("uid") or "").strip()
+        if not uid_raw:
+            return self._send_json({
+                "error": "kind='human' 必须带 uid（内核身份账本铸的 16 位 uid）",
+                "code": "uid_required",
+                "hint": "牧笛不在人类账号上自铸 uid —— 自铸会让网页登录态、"
+                        "飞书绑定、牧笛账号指向「同名的不同人」",
+            }, 400)
+        try:
+            uid = identity.normalize_uid(uid_raw)
+            handle = identity.normalize_handle(str(body.get("handle") or ""))
+        except identity.InvalidUID as exc:
+            return self._send_error(400, str(exc))
+        except identity.InvalidHandle as exc:
+            return self._send_error(400, str(exc))
+        display_name = str(body.get("display_name") or "").strip()
+        if not display_name:
+            return self._send_error(400, "display_name is required")
+
+        conn = get_connection()
+        try:
+            existing = accounts.get_unified_account(uid, conn=conn)
+        finally:
+            conn.close()
+        if existing:
+            if existing["kind"] != "human":
+                return self._send_json({
+                    "error": f"uid {uid} 已属于一个 {existing['kind']} 账号",
+                    "code": "uid_kind_conflict",
+                    "uid": uid,
+                    "handle": existing["handle"],
+                    "kind": existing["kind"],
+                    "hint": "一个号只能有一种 kind（人 / 智能体凭据体系不同）",
+                }, 409)
+            payload = unified_messages.account_payload(existing)
+            payload["created_at"] = existing["created_at"]
+            payload["adopted"] = True
+            if handle != existing["handle"]:
+                payload["handle_ignored"] = handle
+            if display_name != existing["display_name"]:
+                payload["display_name_ignored"] = display_name
+            return self._send_json(payload, 200)
+
+        try:
+            account = accounts.create_human_account(
+                uid=uid, handle=handle, display_name=display_name,
+                owner_uid=str(body.get("owner_uid") or "").strip())
+        except identity.InvalidUID as exc:
+            return self._send_error(400, str(exc))
+        except sqlite3.IntegrityError as exc:
+            if "accounts.uid" in str(exc):
+                return self._send_json({
+                    "error": "uid 已被占用（并发注册）", "code": "uid_taken", "uid": uid,
+                }, 409)
+            return self._send_error(409, f"handle 已被占用，可换一个（{handle}）")
+        except ValueError as exc:
+            return self._send_error(400, str(exc))
+        except sqlite3.OperationalError as exc:
+            return self._db_write_conflict(exc, op="accounts:register:human")
+        if not account:  # 理论不可达：要么返回账号要么抛
+            return self._send_error(500, "注册失败：账号写入未返回结果，请重试")
+
+        _ws_out(f"[flute] Human account registered: {handle} uid={uid}")
+        payload = unified_messages.account_payload(account)
+        payload["created_at"] = account["created_at"]
+        payload["adopted"] = False
+        return self._send_json(payload, 201)
+
+    # ── B1: 人类凭据（device_key）：签发 / 清单 / 吊销 ────────────────
+    def _account_operator_ok(self, body) -> bool:
+        """运维口鉴权：admin token 或邀请码 —— 与 `POST /api/v1/agents` 同一套。"""
+        if self._principal().get("kind") == "admin":
+            return True
+        codes = _invite_codes()
+        if not codes:
+            return False
+        return (self._bearer_token() in codes
+                or str(body.get("invite") or "").strip() in codes)
+
+    def _device_key_authorized(self, uid: str, body) -> bool:
+        """谁能动这台设备的凭据：管理员、该账号自己（已持有效 device_key）、或邀请码。"""
+        principal = self._principal()
+        if principal.get("kind") == "admin":
+            return True
+        if principal.get("kind") == "human" and principal.get("uid") == uid:
+            return True
+        return self._account_operator_ok(body)
+
+    def _human_account_or_none(self, uid_value: str):
+        """`(account, error_response)`：只接受形状合法的 uid，账号必须存在且是 human。"""
+        try:
+            uid = identity.normalize_uid(uid_value)
+        except identity.InvalidUID as exc:
+            return None, self._send_error(400, str(exc))
+        account = accounts.get_unified_account(uid)
+        if not account:
+            return None, self._send_error(
+                404, f"账号 {uid} 不存在（先用 POST /api/v1/accounts 建 human 账号）")
+        if account["kind"] != "human":
+            return None, self._send_json({
+                "error": f"device_key 只发给人类账号（{uid} 是 {account['kind']}）",
+                "code": "not_a_human_account",
+                "hint": "智能体凭据走 POST /api/v1/agents（agent_key）",
+            }, 400)
+        return account, None
+
+    def _issue_device_key(self, uid_value, body):
+        """`POST /api/v1/accounts/{uid}/device-keys` —— 签发人类凭据（一次性明文）。
+
+        库里只落哈希；`ttl_days` 缺省 30 天，`0` = 不过期；`label` 用来区分设备。
+        """
+        account, error = self._human_account_or_none(uid_value)
+        if error is not None:
+            return error
+        uid = account["uid"]
+        if not self._device_key_authorized(uid, body):
+            return self._send_error(
+                403, "需要 admin token / 邀请码，或该账号自己的 device_key")
+        raw_ttl = body.get("ttl_days", unified_messages.DEVICE_KEY_TTL_DAYS)
+        try:
+            ttl_days = int(raw_ttl)
+        except (TypeError, ValueError):
+            return self._send_error(400, "ttl_days 必须是整数（天数；0 = 不过期）")
+        if ttl_days < 0 or ttl_days > 3650:
+            return self._send_error(400, "ttl_days 取值 0-3650（0 = 不过期）")
+        label = str(body.get("label") or "").strip()
+        try:
+            record = accounts.issue_device_key_record(uid, label=label, ttl_days=ttl_days)
+        except sqlite3.OperationalError as exc:
+            return self._db_write_conflict(exc, op="accounts:device-keys:issue")
+
+        _ws_out(f"[flute] device_key issued: uid={uid} key_id={record['key_id']} "
+                f"ttl={ttl_days}d label={label or '-'}")
+        record.update({"uid": uid, "handle": account["handle"], "kind": "human"})
+        return self._send_json(record, 201)
+
+    def _list_device_keys(self, uid_value):
+        """`GET /api/v1/accounts/{uid}/device-keys` —— 凭据清单（绝不回明文）。"""
+        account, error = self._human_account_or_none(uid_value)
+        if error is not None:
+            return error
+        return self._send_json({
+            "uid": account["uid"],
+            "handle": account["handle"],
+            "device_keys": accounts.list_device_keys(account["uid"]),
+        })
+
+    def _revoke_device_keys(self, uid_value, key_id: str = ""):
+        """`DELETE /api/v1/accounts/{uid}/device-keys[/{key_id}]` —— 吊销（不删行）。
+
+        不带 `key_id` ⇒ 吊销该账号全部在用 device_key（「这台电脑丢了」的全量兜底）；
+        带 ⇒ 只吊销那一把（`key_id` = 凭据哈希前缀，见签发响应）。
+        """
+        account, error = self._human_account_or_none(uid_value)
+        if error is not None:
+            return error
+        uid = account["uid"]
+        if not self._device_key_authorized(uid, {}):
+            return self._send_error(
+                403, "需要 admin token / 邀请码，或该账号自己的 device_key")
+        try:
+            revoked = accounts.revoke_device_keys(uid, key_id)
+        except ValueError as exc:
+            return self._send_error(400, str(exc))
+        except sqlite3.OperationalError as exc:
+            return self._db_write_conflict(exc, op="accounts:device-keys:revoke")
+        _ws_out(f"[flute] device_key revoked: uid={uid} "
+                f"key_id={key_id or '*'} rows={revoked}")
+        return self._send_json({"uid": uid, "key_id": key_id or "", "revoked": revoked})
+
+    # ── B1: GET /api/v1/accounts（账号目录，只读）─────────────────
+    def _list_accounts(self, qs):
+        """`GET /api/v1/accounts?kind=&status=` —— 人与 agent 同表的账号目录。
+
+        与 `/api/v1/agents` 的分工：那个是**智能体目录**（传输面 + 协议状态，
+        给适配器看）；这个是**身份目录**（人也在里面，给内核/运维看）。
+        """
+        kind = (qs.get("kind", [""])[0] or "").strip().lower()
+        status = (qs.get("status", [""])[0] or "").strip().lower()
+        conn = get_connection()
+        try:
+            sql = ("SELECT uid, handle, display_name, kind, status, framework,"
+                   " created_at FROM accounts")
+            where, params = [], []
+            if kind:
+                where.append("kind = ?")
+                params.append(kind)
+            if status:
+                where.append("status = ?")
+                params.append(status)
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY handle"
+            rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+            online = {r["agent_id"] for r in conn.execute(
+                "SELECT agent_id FROM flute_connections").fetchall()}
+        finally:
+            conn.close()
+        for row in rows:
+            agent_id = accounts.agent_id_for_uid(row["uid"]) or ""
+            row["agent_id"] = agent_id
+            row["online"] = bool(agent_id) and agent_id in online
+        return self._send_json(rows)
+
+    def _get_account(self, value):
+        """`GET /api/v1/accounts/{uid|handle}` —— 单个账号（uid → handle → 别名）。"""
+        conn = get_connection()
+        try:
+            account = unified_messages.find_account(conn, value)
+        finally:
+            conn.close()
+        if account is None:
+            return self._send_error(
+                404, f"账号 '{value}' 不存在（用 uid 或 handle 查；GET /api/v1/accounts 可列目录）")
+        payload = unified_messages.account_payload(account)
+        payload["created_at"] = account["created_at"]
+        agent_id = accounts.agent_id_for_uid(account["uid"]) or ""
+        payload["agent_id"] = agent_id
+        payload["online"] = self._agent_online(agent_id)
+        return self._send_json(payload)
+
+    def _agent_online(self, agent_id: str) -> bool:
+        """该传输面 `agent_id` 现在有没有活连接 —— `flute_connections` 是唯一判据。"""
+        if not agent_id:
+            return False
+        conn = get_connection()
+        try:
+            return conn.execute(
+                "SELECT 1 FROM flute_connections WHERE agent_id = ?", (agent_id,)
+            ).fetchone() is not None
+        finally:
+            conn.close()
 
     # ── v5.0: POST /api/v1/agents/self/keys ────────────────
     def _rotate_self_key(self):
