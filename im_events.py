@@ -57,6 +57,9 @@ EVENT_KINDS = (
     # 表情回应（设计 §七 追加需求）：只写事件表，不写 flute_messages、不占 seq、
     # 不进状态机。payload = {msg_id, message_id, seq, emoji, action, source}
     "reaction",
+    # 智能体工具进度（设计 §3.2）：只写事件表（只给人看），不写 flute_messages、
+    # 不占 seq、不进状态机。payload = {tool, state, summary, ts, turn_id}
+    "agent_progress",
 )
 
 #: `/events` 分页（事件比消息密，默认一页给 200）
@@ -65,6 +68,11 @@ MAX_LIMIT = 500
 
 #: 保留天数（设计 §八「保留 30 天」）
 RETENTION_DAYS = int(os.environ.get("FLUTE_EVENTS_RETENTION_DAYS", "30"))
+
+#: 过程面里更短寿的一类：工具进度只对「当下这一轮」有意义，7 天足够
+#: （设计 §3.3）。按 kind 单列，避免为了进度把消息保留期一起缩短。
+PROGRESS_KIND = "agent_progress"
+PROGRESS_RETENTION_DAYS = int(os.environ.get("FLUTE_PROGRESS_RETENTION_DAYS", "7"))
 
 #: 巡检周期（秒）：每天一次
 PRUNE_INTERVAL_SECONDS = float(os.environ.get("FLUTE_EVENTS_PRUNE_INTERVAL", "86400"))
@@ -317,16 +325,28 @@ def list_events(conversation_id: str, after_id: "int | str" = 0,
     }
 
 
-def prune(days: int = RETENTION_DAYS) -> int:
-    """删掉 `days` 天前的事件，返回删除条数（不可变纪律允许的唯一删除面）。"""
+def prune(days: int = RETENTION_DAYS,
+          progress_days: int = PROGRESS_RETENTION_DAYS) -> int:
+    """删掉过期事件，返回删除条数（不可变纪律允许的唯一删除面）。
+
+    两条线：全部事件按 `days`（默认 30 天）；`agent_progress` 额外按更短的
+    `progress_days`（默认 7 天）。第二条按 kind 精确匹配 —— 进度是过程面里
+    最碎的噪声，留短一点，但不动消息面。
+    """
     days = max(1, int(days))
+    progress_days = max(1, int(progress_days))
     conn = _connect()
     try:
         cur = conn.execute(
             "DELETE FROM im_events WHERE created_at < datetime('now','localtime', ?)",
             (f"-{days} days",))
-        conn.commit()
         deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        if progress_days < days:
+            cur = conn.execute(
+                "DELETE FROM im_events WHERE kind = ? AND created_at < datetime('now','localtime', ?)",
+                (PROGRESS_KIND, f"-{progress_days} days"))
+            deleted += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        conn.commit()
     finally:
         conn.close()
     return deleted
@@ -400,6 +420,7 @@ def start_prune_thread(days: int = RETENTION_DAYS,
 
 __all__ = [
     "EVENT_KINDS", "DEFAULT_LIMIT", "MAX_LIMIT", "RETENTION_DAYS",
+    "PROGRESS_KIND", "PROGRESS_RETENTION_DAYS",
     "BadEventCursor", "events_db_path", "init_events_db",
     "append_event", "list_events", "parse_cursor", "prune", "prune_once",
     "record_message_event", "start_prune_thread",

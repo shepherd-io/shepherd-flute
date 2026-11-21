@@ -5,6 +5,11 @@ Usage:
     python server.py              # default: 0.0.0.0:8765 (HTTP), 8766 (WS)
     python server.py --port 9000  # custom port
 
+v5.3: 工具进度可见（服务端）—— 新增事件类型 `agent_progress` 与
+      `POST /api/v1/conversations/{id}/progress`。进度只写 `events.db`
+      （**不写 `flute_messages`、不占 seq、不进状态机**），保留 7 天。
+      **人类门禁**：会话里除上报方之外没有真人 ⇒ 204 且一个字都不写
+      （A2A 一律不发：进度只给人看）。前端渲染与适配器上报由后续卡片负责。
 v5.2: 推送延迟按**方向**分档 + 独立回声窗口 —— 12 秒延迟本来是为 A2A 防回环
       加的（两个智能体高速乒乓会烧 token、互相刷屏、上下文互污），却把
       「人 → 智能体」也一起拖成了 12 秒（实测落库→适配器 12.27 / 12.38 / 13.03s，
@@ -133,6 +138,7 @@ from protocol_spec import (
 # 传输面（连接 / 队列 / 会话 / 消息）仍以 agent_id 为键，本期只加身份层。
 import accounts
 import identity
+import agent_progress
 import im_events
 import reactions
 import unified_delivery
@@ -1282,6 +1288,17 @@ class FluteHandler(BaseHTTPRequestHandler):
     def _send_error(self, status, message):
         self._send_json({"error": message}, status)
 
+    def _send_no_content(self):
+        """204：**成功且无事可报**（如 A2A 会话的进度上报被门禁挡下）。
+
+        用 204 而不是 200+空对象，是为了让适配器一眼分清「写了」与「按规矩
+        没写」—— 两者都不该被当成失败，也都不该触发重试。
+        """
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _read_body(self) -> dict:
         """Read and parse JSON body."""
         length = int(self.headers.get("Content-Length", 0))
@@ -1677,6 +1694,10 @@ class FluteHandler(BaseHTTPRequestHandler):
         if (parts[0] == "conversations" and len(parts) == 3
                 and parts[2] == "receipts"):
             return self._post_receipt(parts[1], body)
+        # POST /api/v1/conversations/{id}/progress —— 工具进度（设计 §3.2）
+        if (parts[0] == "conversations" and len(parts) == 3
+                and parts[2] == "progress"):
+            return self._post_conversation_progress(parts[1], body)
 
         # /api/v1/messages/to  (point-to-point)
         if parts[0] == "messages" and len(parts) >= 2 and parts[1] == "to":
@@ -3806,6 +3827,58 @@ class FluteHandler(BaseHTTPRequestHandler):
         account = self._account_principal(conn)
         unified_messages.require_participant(conn, conversation_id, account["uid"])
         return account
+
+    # ── POST /api/v1/conversations/{id}/progress ──────────────
+    #  工具进度（设计 §3.2 / §3.3）：只写事件账本 —— 不写 flute_messages、
+    #  不占 seq、不进状态机；A2A 会话一律 204 且不落库。
+    def _post_conversation_progress(self, conversation_id, body):
+        return self._unified_request(self._do_post_conversation_progress,
+                                     conversation_id, body)
+
+    def _do_post_conversation_progress(self, conversation_id, body):
+        """上报一条 `agent_progress`。
+
+        顺序就是纪律：
+          1. **凭据 ⇒ 账号**（`_account_principal`，与发消息同一套 token 校验）
+          2. **会话存在 ⇒ 404**；参与者判定失败 ⇒ 403（卡片硬要求）
+          3. **形状校验 + 截断**（落库前完成，账本里不留长文）
+          4. **人类门禁**：除上报方之外没有真人 ⇒ 204，一个字都不写
+          5. 只 `append_event`（events.db），消息面完全不动
+        """
+        conn = get_connection()
+        try:
+            account = self._account_principal(conn)
+            row = unified_messages.require_conversation(conn, conversation_id)
+            if account["uid"] not in unified_messages.participants(row):
+                raise unified_messages.Forbidden(
+                    "不是这条会话的参与者，不能上报进度",
+                    code="not_participant")
+            try:
+                payload = agent_progress.normalize(
+                    body.get("tool"), body.get("state"),
+                    body.get("summary"), body.get("turn_id"))
+            except agent_progress.InvalidProgress as exc:
+                raise unified_messages.BadRequest(str(exc), code="invalid_progress")
+        finally:
+            conn.close()
+
+        # 门禁 + 落库都在 `agent_progress.record()`：除上报方之外没有真人
+        # ⇒ 返回 0（一个字都不写）。events.db 自己开连接，且在 flute.db 关闭
+        # 之后写，避免两把写锁叠加。
+        progress_conn = get_connection()
+        try:
+            event_id = agent_progress.record(
+                progress_conn, row, account["uid"], payload)
+        finally:
+            progress_conn.close()
+        if not event_id:      # A2A / 门禁收紧：成功但无事可记
+            return self._send_no_content()
+        return self._send_json({
+            "ok": True,
+            "conversation_id": row["conversation_id"],
+            "event_id": event_id,
+            "progress": payload,
+        })
 
     # ── GET /api/v1/conversations/{id}/events?after_id=&limit= ──
     def _get_conversation_events(self, conversation_id, qs):
