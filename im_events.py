@@ -54,6 +54,9 @@ EVENT_KINDS = (
     "approval_resolved",
     "done",
     "error",
+    # 表情回应（设计 §七 追加需求）：只写事件表，不写 flute_messages、不占 seq、
+    # 不进状态机。payload = {msg_id, message_id, seq, emoji, action, source}
+    "reaction",
 )
 
 #: `/events` 分页（事件比消息密，默认一页给 200）

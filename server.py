@@ -106,7 +106,7 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     #: 的连接」排队上限，**不是并发上限**（并发由线程数决定）。
     request_queue_size = 128
 
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 from db import (
     get_connection, init_db, DB_PATH, DB_BUSY_TIMEOUT_MS,
     get_adapter_state, list_adapter_states, begin_adapter_connection,
@@ -134,6 +134,7 @@ from protocol_spec import (
 import accounts
 import identity
 import im_events
+import reactions
 import unified_delivery
 import unified_messages
 import unified_model
@@ -1669,6 +1670,10 @@ class FluteHandler(BaseHTTPRequestHandler):
         #    这里的条件是 len==1，两者互斥。
         if parts[0] == "messages" and len(parts) == 1:
             return self._post_unified_message(body)
+        # POST /api/v1/messages/{msg_id}/reactions      —— 给一条消息加表情（设计 §7.3）
+        if (parts[0] == "messages" and len(parts) == 3
+                and parts[2] == "reactions"):
+            return self._post_message_reaction(parts[1], body)
         if (parts[0] == "conversations" and len(parts) == 3
                 and parts[2] == "receipts"):
             return self._post_receipt(parts[1], body)
@@ -1701,6 +1706,14 @@ class FluteHandler(BaseHTTPRequestHandler):
 
     def _do_delete(self):
         path_parts, qs = self._parse_path()
+
+        # /api/v1/messages/{msg_id}/reactions/{emoji}  —— 取消表情（设计 §7.3）
+        # emoji 在路径里是 percent-encoded ⇒ 取出后必须 unquote（否则删不到原键）。
+        if (len(path_parts) == 6 and path_parts[0] == "api"
+                and path_parts[1] == "v1" and path_parts[2] == "messages"
+                and path_parts[4] == "reactions"):
+            return self._delete_message_reaction(path_parts[3],
+                                                 unquote(path_parts[5]))
 
         # /api/v1/accounts/{uid}/device-keys[/{key_id}]  —— 吊销人类凭据（不删行）
         if (len(path_parts) in (5, 6) and path_parts[0] == "api"
@@ -2832,17 +2845,24 @@ class FluteHandler(BaseHTTPRequestHandler):
             return self._send_error(400, "Invalid message ID")
 
         conn = get_connection()
-        row = conn.execute("SELECT id, delivery_status FROM flute_messages WHERE id = ?", (msg_id_int,)).fetchone()
-        if not row:
-            conn.close()
-            return self._send_error(404, "Message not found")
+        receipts = []
+        try:
+            row = conn.execute("SELECT id, delivery_status FROM flute_messages WHERE id = ?", (msg_id_int,)).fetchone()
+            if not row:
+                return self._send_error(404, "Message not found")
 
-        conn.execute(
-            "UPDATE flute_messages SET delivery_status = 'delivered' WHERE id = ?",
-            (msg_id_int,)
-        )
-        conn.commit()
-        conn.close()
+            conn.execute(
+                "UPDATE flute_messages SET delivery_status = 'delivered' WHERE id = ?",
+                (msg_id_int,)
+            )
+            # 表情回执（设计 §7.4）：人类消息 pending → delivered ⇒ 插 system 👀。
+            # 只在**真的发生转移**时插（重复 ack 不该把刚被回复撤掉的表情又贴回来）。
+            if (row["delivery_status"] or "") != "delivered":
+                receipts = reactions.add_receipts(conn, [msg_id_int])
+            conn.commit()
+        finally:
+            conn.close()
+        _append_reaction_events(receipts)
 
         return self._send_json({
             "message_id": msg_id_int,
@@ -3201,6 +3221,7 @@ class FluteHandler(BaseHTTPRequestHandler):
         # 每轮先 `rollback()`：一次尝试里的 INSERT 不留半条 ⇒ 重试不制造重复行。
         row = None
         msg_id = None
+        stored = {}
         for _attempt in range(1, _DB_WRITE_RETRY_ATTEMPTS + 1):
             try:
                 # 落库与 seq 分配走**统一内核**（与新接口同一段代码）：
@@ -3241,6 +3262,9 @@ class FluteHandler(BaseHTTPRequestHandler):
                 conn.close()
                 return self._db_write_conflict(
                     exc, op="messages/to:insert", agent_id=target_agent_id)
+
+        # 表情回执撤回（设计 §7.4）：落库之后才发事件（过程面晚于内容面）
+        _append_reaction_events(stored.get("receipts_cleared"))
 
         # 落库**之后**：副账（宽容投递记账 / 会话回执）失败只降级、不改口。
         # 判据：消息已 commit ⇒ 结果就是 201；此刻回 503 会诱使调用方重试出重复消息。
@@ -3382,6 +3406,8 @@ class FluteHandler(BaseHTTPRequestHandler):
         if not result["duplicate"]:
             # 事件面先于投递面：网页客户端靠 SSE，看到的时间应不晚于 agent。
             self._emit_im_event(result["message_id"])
+            # 表情回执撤回（设计 §7.4）：对端智能体的新消息让之前的 👀 消失
+            _append_reaction_events(result.get("receipts_cleared"))
             self._push_unified_message(result["message_id"], result["resolved_target"],
                                        result["to"])
         payload = {
@@ -3461,6 +3487,137 @@ class FluteHandler(BaseHTTPRequestHandler):
             conn.close()
         return self._send_json(result)
 
+    # ═══════════════════════════════════════════════════════
+    #  表情回应（设计 §七）：人手动加 / 取消
+    #
+    #  只写 `message_reactions` + `im_events`（kind=reaction）——
+    #  不写 `flute_messages`、不占 `seq`、不进状态机。
+    #  A2A 门禁：会话里没有人（两个参与者都是 agent）⇒ 一律拒绝，不写不推。
+    # ═══════════════════════════════════════════════════════
+
+    def _resolve_message_ref(self, conn, ref):
+        """路径里的 `{msg_id}`：纯数字 ⇒ `flute_messages.id`；其它 ⇒ 客户端 ULID `msg_id`。
+
+        两个都认的理由：设计 §7.3 的接口写的是 `{msg_id}`（表里的行号），而网页端
+        手里只有 ULID（气泡的去重键）。只认一种就会逼前端多存一份映射。
+        """
+        text = str(ref or "").strip()
+        if not text:
+            return None
+        if text.isdigit():
+            return conn.execute(
+                "SELECT * FROM flute_messages WHERE id = ?", (int(text),)).fetchone()
+        return conn.execute(
+            "SELECT * FROM flute_messages WHERE msg_id = ?", (text,)).fetchone()
+
+    def _reaction_target(self, conn, account, ref):
+        """校验目标消息：存在 → 在统一会话里 → 我是参与者 → 会话不是 A2A。"""
+        row = self._resolve_message_ref(conn, ref)
+        if row is None:
+            raise unified_messages.NotFound("消息不存在", code="message_not_found")
+        conversation_id = row["unified_conv_id"] or ""
+        if not conversation_id:
+            raise unified_messages.BadRequest(
+                "这条消息不在统一会话里（老链路消息），暂不支持表情回应",
+                code="reaction_not_supported")
+        unified_messages.require_participant(conn, conversation_id, account["uid"])
+        if reactions.is_a2a(conn, conversation_id):
+            raise unified_messages.Forbidden(
+                "A2A 会话不支持表情回应（表情只给人看）",
+                code="a2a_not_supported")
+        return row, conversation_id
+
+    def _reaction_view(self, conn, row, uid) -> dict:
+        row_id = int(row["id"])
+        return {
+            "msg_id": row["msg_id"] or "",
+            "message_id": row_id,
+            "seq": int(row["seq"]) if row["seq"] is not None else None,
+            "reactions": reactions.for_messages(conn, [row_id], uid).get(row_id) or [],
+        }
+
+    def _post_message_reaction(self, ref, body):
+        return self._unified_request(self._do_post_message_reaction, ref, body)
+
+    def _do_post_message_reaction(self, ref, body):
+        try:
+            emoji = reactions.normalize_emoji(body.get("emoji"),
+                                              source=reactions.SOURCE_USER)
+        except reactions.InvalidEmoji as exc:
+            raise unified_messages.BadRequest(str(exc), code="invalid_emoji")
+
+        conn = get_connection()
+        try:
+            account = self._account_principal(conn)
+            row, conversation_id = self._reaction_target(conn, account, ref)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                inserted = reactions.add(conn, msg_id=row["id"],
+                                         uid=account["uid"], emoji=emoji)
+                view = self._reaction_view(conn, row, account["uid"])
+                conn.commit()
+            except unified_messages.MessageApiError:
+                conn.rollback()
+                raise
+            except sqlite3.OperationalError as exc:
+                conn.rollback()
+                return self._db_write_conflict(exc, op="messages:reaction:add")
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            conn.close()
+
+        # 幂等：同一个人对同一条消息的同一种表情再加一次 ⇒ 不重复发事件（不刷屏）
+        if inserted:
+            _append_reaction_events([reactions.event_item(
+                message_id=row["id"], client_msg_id=row["msg_id"],
+                seq=row["seq"], conversation_id=conversation_id,
+                emoji=emoji, source=reactions.SOURCE_USER, action="add")])
+        payload = {"ok": True, "action": "add" if inserted else "noop"}
+        payload.update(view)
+        return self._send_json(payload)
+
+    def _delete_message_reaction(self, ref, emoji):
+        return self._unified_request(self._do_delete_message_reaction, ref, emoji)
+
+    def _do_delete_message_reaction(self, ref, emoji):
+        try:
+            emoji = reactions.normalize_emoji(emoji, source=reactions.SOURCE_USER)
+        except reactions.InvalidEmoji as exc:
+            raise unified_messages.BadRequest(str(exc), code="invalid_emoji")
+
+        conn = get_connection()
+        try:
+            account = self._account_principal(conn)
+            row, conversation_id = self._reaction_target(conn, account, ref)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                removed = reactions.remove(conn, msg_id=row["id"],
+                                           uid=account["uid"], emoji=emoji)
+                view = self._reaction_view(conn, row, account["uid"])
+                conn.commit()
+            except unified_messages.MessageApiError:
+                conn.rollback()
+                raise
+            except sqlite3.OperationalError as exc:
+                conn.rollback()
+                return self._db_write_conflict(exc, op="messages:reaction:remove")
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            conn.close()
+
+        if removed:
+            _append_reaction_events([reactions.event_item(
+                message_id=row["id"], client_msg_id=row["msg_id"],
+                seq=row["seq"], conversation_id=conversation_id,
+                emoji=emoji, source=reactions.SOURCE_USER, action="remove")])
+        payload = {"ok": True, "action": "remove" if removed else "noop"}
+        payload.update(view)
+        return self._send_json(payload)
+
     # ── GET /api/v1/me ───────────────────────────────────────
     def _get_me(self):
         return self._unified_request(self._do_get_me)
@@ -3533,15 +3690,24 @@ class FluteHandler(BaseHTTPRequestHandler):
         device_id = (str(self.headers.get("X-Flute-Device") or "").strip()[:64]
                      or self._HTTP_PULL_DEVICE)
         conn = get_connection()
+        receipts = []
         try:
             unified_delivery.note_device_delivery(
                 conn, uid=uid, device_id=device_id,
                 conversation_id=conversation_id, seq=max_seq, state="delivered")
+            pending_ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM flute_messages"
+                " WHERE unified_conv_id = ? AND seq IS NOT NULL AND seq <= ?"
+                " AND delivery_status = 'pending' AND sender_uid != ?",
+                (conversation_id, max_seq, uid)).fetchall()]
             conn.execute(
                 "UPDATE flute_messages SET delivery_status = 'delivered'"
                 " WHERE unified_conv_id = ? AND seq IS NOT NULL AND seq <= ?"
                 " AND delivery_status = 'pending' AND sender_uid != ?",
                 (conversation_id, max_seq, uid))
+            # 表情回执（设计 §7.4）：只对人发的消息插 👀（`add_receipts` 里判发送方）
+            if pending_ids:
+                receipts = reactions.add_receipts(conn, pending_ids)
             conn.commit()
         except sqlite3.OperationalError as exc:
             # 读接口不得因为「记账」失败而改口成读失败（降级一行 WARN）
@@ -3556,19 +3722,27 @@ class FluteHandler(BaseHTTPRequestHandler):
             return 0
         finally:
             conn.close()
+        _append_reaction_events(receipts)
         return max_seq
 
     def _do_get_conversation_messages(self, conversation_id, qs):
         after_seq = (qs.get("after_seq") or ["0"])[0]
         limit = (qs.get("limit") or [str(unified_messages.DEFAULT_PAGE_LIMIT)])[0]
         conn = get_connection()
+        expired = []
         try:
             account = self._account_principal(conn)
+            # TTL 兜底（设计 §7.4）：10 分钟没等到智能体回复 ⇒ 👀 撤掉。
+            # 读路径上顺手做一次，保证「刷新页面」看到的就是真源状态。
+            expired = reactions.prune_expired(conn)
             payload = unified_messages.list_messages(
                 conn, account["uid"], conversation_id,
                 after_seq=after_seq, limit=limit)
+            if expired:
+                conn.commit()
         finally:
             conn.close()
+        _append_reaction_events(expired)
         # 拉到了 = 收到了：推进设备游标 + 出队（细节见 _ack_http_pull）
         self._ack_http_pull(account["uid"], conversation_id,
                             payload.get("messages") or [])
@@ -4075,6 +4249,8 @@ class FluteHandler(BaseHTTPRequestHandler):
         # 少了这一行，网页端 SSE 只看得到「人发的」，agent 的回包永远不出现；
         # 页面不刷新就永远「没回复」，而 DB 里其实已经落库。
         self._emit_im_event(msg_id)
+        # 表情回执撤回（设计 §7.4）：这条是对端智能体的新消息 ⇒ 之前的 👀 消失
+        _append_reaction_events(stored.get("receipts_cleared"))
 
         _notify_channel(channel_id, msg_dict)
 
@@ -4360,6 +4536,64 @@ def _flute_debug(line: str) -> None:
     if not _FLUTE_LOG_DEBUG:
         return
     _ws_log(line)
+
+
+def _append_reaction_events(items) -> None:
+    """把表情条目写成 `kind='reaction'` 事件（设计 §七 §7.5）。
+
+    🔴 三条纪律：
+      1. **只写事件表** —— 不写 `flute_messages`、不占 `seq`、不进状态机；
+      2. **commit 之后调用** —— 事件面晚于内容面（反序会让客户端看到
+         「表情来了但消息还没落库」）；
+      3. **失败只降级** —— 记过程面失败不得把「消息已落库」的结果改口成失败。
+    A2A 门禁在写入侧（`reactions.add` / `add_receipts` / `clear_receipts`）已经
+    把关：agent ↔ agent 的会话根本不会产生条目，这里不必再判一次。
+    """
+    for item in items or []:
+        conversation_id = (item or {}).get("conversation_id") or ""
+        if not conversation_id:
+            continue
+        try:
+            event_id = im_events.append_event(
+                conversation_id, "reaction", reactions.event_payload(item))
+        except Exception as exc:                   # noqa: BLE001 - 过程面降级
+            _ws_log(f"[flute][WARN] reaction event append failed: "
+                    f"conv={conversation_id} msg={item.get('message_id')} "
+                    f"{type(exc).__name__}: {exc}")
+            continue
+        _flute_debug(f"[flute][debug] im event: id={event_id} kind=reaction "
+                     f"msg={item.get('message_id')} emoji={item.get('emoji')} "
+                     f"action={item.get('action')}")
+
+
+def _start_reaction_ttl_thread(interval: float = 30.0) -> threading.Thread:
+    """守护线程：每 `interval` 秒撤掉超过 TTL 的 `system 👀`（设计 §7.4 兜底）。
+
+    为什么要有线程而不只靠读路径懒清：网页端的实时通道是 SSE（不反复拉消息），
+    智能体不回复时页面上那枚 👀 只能靠这里推 `reaction remove` 事件才会消失。
+    """
+    def _loop() -> None:
+        while True:
+            time.sleep(max(5.0, float(interval)))
+            try:
+                conn = get_connection()
+                try:
+                    expired = reactions.prune_expired(conn)
+                    if expired:
+                        conn.commit()
+                finally:
+                    conn.close()
+                if expired:
+                    _flute_debug(f"[flute][debug] receipt reaction TTL: "
+                                 f"removed={len(expired)}")
+                _append_reaction_events(expired)
+            except Exception as exc:               # noqa: BLE001 - 巡检不得拖垮服务
+                _ws_log(f"[flute][WARN] receipt reaction TTL failed: "
+                        f"{type(exc).__name__}: {exc}")
+
+    thread = threading.Thread(target=_loop, name="flute-reaction-ttl", daemon=True)
+    thread.start()
+    return thread
 
 
 def _ws_uid_for(agent_id: str) -> str:
@@ -5180,7 +5414,12 @@ async def _ws_handler(websocket, path=None):
             try:
                 conn = get_connection()
                 try:
+                    receipts = []
+                    prev = None
                     if msg_row_id:
+                        prev = conn.execute(
+                            "SELECT delivery_status FROM flute_messages WHERE id = ?",
+                            (msg_row_id,)).fetchone()
                         conn.execute(
                             "UPDATE flute_messages SET delivery_status = 'delivered'"
                             " WHERE id = ?", (msg_row_id,))
@@ -5190,8 +5429,14 @@ async def _ws_handler(websocket, path=None):
                         unified_delivery.note_device_delivery(
                             conn, uid=uid, device_id=device_id,
                             conversation_id=conv_id, seq=seq, state="delivered")
+                    # 表情回执（设计 §7.4）：推送成功 = 这条已送达 ⇒ 人发的消息插 👀
+                    # 只在**真的发生** pending→delivered 时插 —— 断线补发/重放一条
+                    # 早已送达的旧消息，不该把已经回复撤掉的 👀 又贴回去。
+                    if msg_row_id and prev is not None and (prev["delivery_status"] or "") != "delivered":
+                        receipts = reactions.add_receipts(conn, [msg_row_id])
                     unified_delivery.drop(conn, uid, key)
                     conn.commit()
+                    _append_reaction_events(receipts)
                 finally:
                     conn.close()
             except Exception:                      # pragma: no cover - best-effort
@@ -5872,6 +6117,8 @@ def main():
     # 事件账本（P0-A）：独立文件 + 启动时一次 30 天巡检 + 每天一次（设计 §八）
     im_events.init_events_db()
     im_events.start_prune_thread()
+    # 表情回执 TTL 兜底（设计 §7.4）：每 30 秒撤掉超过 10 分钟仍挂着的 👀
+    _start_reaction_ttl_thread()
 
     # Generate or read admin token
     admin_file = os.path.join(os.path.dirname(__file__), ".admin_token")

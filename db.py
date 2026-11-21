@@ -291,6 +291,8 @@ def ensure_schema():
     _ensure_unified_messages(conn)
     # 多设备投递（P2）：pending_deliveries 离线持久队列（幂等）
     _ensure_unified_delivery(conn)
+    # 表情回应（设计 §七）：独立表 `message_reactions`，与消息同库、只做加法
+    _ensure_reactions(conn)
     conn.commit()
     conn.close()
 
@@ -420,6 +422,16 @@ def _ensure_unified_delivery(conn):
     report = unified_delivery.ensure_delivery_schema(conn)
     if report.get("orphans_pruned"):
         _out(f"[flute] migrate: {report['orphans_pruned']} 条孤儿待投队列行已清理")
+
+
+def _ensure_reactions(conn):
+    """表情回应（设计 §七）：独立表 `message_reactions`（幂等，只做加法）。
+
+    与 `flute_messages` 同库、同事务模型；**不动**消息表、不占 `seq`。
+    """
+    import reactions
+    conn.row_factory = sqlite3.Row
+    reactions.ensure_schema(conn)
 
 
 def seed_channels():

@@ -206,6 +206,7 @@ def _drain_state(db):
     """Keep test cases independent: wipe conversations/messages between tests."""
     db.execute("DELETE FROM flute_conversations")
     db.execute("DELETE FROM flute_messages")
+    db.execute("DELETE FROM message_reactions")          # 设计 §七 表情回应（跟随消息清）
     db.execute("DELETE FROM device_cursors")             # P0 统一模型（设备游标）
     db.execute("DELETE FROM receipts")                   # P1 统一收发（账号级回执）
     db.execute("DELETE FROM conversations")              # P0 统一模型（会话 + seq 分配器）

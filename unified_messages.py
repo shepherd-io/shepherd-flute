@@ -31,6 +31,7 @@ import re
 import sqlite3
 
 import identity
+import reactions
 import unified_delivery
 import unified_model
 
@@ -446,6 +447,14 @@ def insert_message(conn: sqlite3.Connection, *,
                            (int(cursor.lastrowid or 0),)).fetchone()
         _in_savepoint(conn, "pending_queue",
                       lambda: unified_delivery.enqueue_message(conn, row, recipient_uid))
+
+    # 表情回执的撤回（设计 §七）：对端智能体说话了 ⇒ 撤掉它之前那些消息上的
+    # `system 👀`。判据在 `reactions.clear_receipts`（发送方必须是 agent），
+    # 失败只降级 —— 记过程面失败不得影响「消息已落库」这个内容面结果。
+    cleared = _in_savepoint(
+        conn, "receipt_reactions",
+        lambda: reactions.clear_receipts(conn, conversation_id=conversation_id,
+                                         sender_uid=sender_uid, seq=seq)) or []
     return {
         "id": int(cursor.lastrowid or 0),
         "msg_id": client_msg_id or "",
@@ -453,6 +462,7 @@ def insert_message(conn: sqlite3.Connection, *,
         "seq": seq,
         "created_at": stamp,
         "duplicate": False,
+        "receipts_cleared": cleared,
     }
 
 
@@ -464,6 +474,7 @@ def _stored_payload(row, *, duplicate: bool) -> dict:
         "seq": int(row["seq"]) if row["seq"] is not None else None,
         "created_at": row["created_at"] or "",
         "duplicate": duplicate,
+        "receipts_cleared": [],
     }
 
 
@@ -596,6 +607,9 @@ def send_message(conn: sqlite3.Connection, *, sender_uid: str, to: str,
         "to": target["handle"],
         "resolved_target": target["uid"],
         "resolved_target_kind": target["kind"],
+        # 表情回执撤回（设计 §七）：对端智能体的新消息会让它之前那些 👀 消失。
+        # 事件由调用方在 commit 之后追加（事件面晚于内容面，不能反序）。
+        "receipts_cleared": stored.get("receipts_cleared") or [],
     }
 
 
@@ -611,14 +625,26 @@ def parse_meta(raw) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def message_payload(conn, row, *, sender_account=None) -> dict:
+def message_payload(conn, row, *, sender_account=None, uid: str = "",
+                    reactions_map=None) -> dict:
+    """一条消息的对外形状。
+
+    `reactions` 是设计 §七 的加法：`[{emoji, count, mine}]`，`mine` 由**当前
+    读者**的 uid 判定。整页读过时调用方应传 `reactions_map`（一次查询覆盖整页），
+    单条读过（WS 帧 / 会话尾条）不传就按单条回表。
+    """
     account = sender_account
     if account is None and (row["sender_uid"] or ""):
         account = conn.execute(
             "SELECT * FROM accounts WHERE uid = ?", (row["sender_uid"],)).fetchone()
     meta = parse_meta(row["meta"])
+    row_id = int(row["id"])
+    if reactions_map is not None:
+        reaction_items = reactions_map.get(row_id) or []
+    else:
+        reaction_items = reactions.for_messages(conn, [row_id], uid).get(row_id) or []
     return {
-        "id": int(row["id"]),
+        "id": row_id,
         "msg_id": row["msg_id"] or "",
         "conversation_id": row["unified_conv_id"] or "",
         "seq": int(row["seq"]) if row["seq"] is not None else None,
@@ -630,6 +656,7 @@ def message_payload(conn, row, *, sender_account=None) -> dict:
         "meta": meta,
         "reply_to": str(meta.get("reply_to") or ""),
         "delivery_status": row["delivery_status"] or "",
+        "reactions": reaction_items,
         "created_at": row["created_at"] or "",
     }
 
@@ -662,7 +689,7 @@ def conversation_payload(conn, row, uid: str) -> dict:
         "created_at": row["created_at"] or "",
     }
     if tail is not None:
-        payload["last_message"] = message_payload(conn, tail)
+        payload["last_message"] = message_payload(conn, tail, uid=uid)
     return payload
 
 
@@ -711,9 +738,11 @@ def list_messages(conn: sqlite3.Connection, uid: str, conversation_id: str, *,
         (conversation_id, after_seq, limit + 1)).fetchall()
     has_more = len(rows) > limit
     rows = rows[:limit]
+    reaction_map = reactions.for_messages(conn, [r["id"] for r in rows], uid)
     return {
         "conversation_id": conversation_id,
-        "messages": [message_payload(conn, row) for row in rows],
+        "messages": [message_payload(conn, row, uid=uid, reactions_map=reaction_map)
+                     for row in rows],
         "last_seq": int(conv["last_seq"] or 0),
         "after_seq": after_seq,
         "has_more": has_more,
