@@ -215,7 +215,8 @@ def test_migration_is_idempotent_second_run_zero_changes(isolated_db):
     conn.commit()
     assert second == {"accounts_migrated": 0, "credentials_migrated": 0,
                       "conversations_created": 0, "messages_sequenced": 0,
-                      "last_seq_repaired": 0, "device_cursors_upgraded": 0}, second
+                      "last_seq_repaired": 0, "device_cursors_upgraded": 0,
+                      "bindings_rekeyed": 0, "unresolved_created": 0}, second
 
     # 迁移脚本本身也要幂等（快照差值逐项为 0）
     runs = []

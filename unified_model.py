@@ -10,7 +10,9 @@
     credentials     ← agent_keys（cred_type='agent_key'）   凭据（只存哈希，可吊销）
     conversations   cv_ + ULID，两个 uid 排序后 UNIQUE      会话（一对一）
     flute_messages  ＋ unified_conv_id / seq                会话内单调 seq
-    device_cursors  (device_id, conversation_id) 游标      多设备（P2 用）
+    device_cursors  (uid, device_id, conversation_id) 游标  多设备（P2 用）
+    account_bindings (channel, claim, external_id) → uid    渠道多级标识 → 账号
+    identity_unresolved (channel, claim, external_id, hits) 认不出的入站审计
 
 三条纪律：
 
@@ -47,6 +49,58 @@ LEGACY_CONVERSATION_ID = "cv_legacy"
 #: 凭据类型（设计 §2）。本模块本期只迁 `agent_key`，其余为 human 侧预留。
 CRED_TYPES = ("agent_key", "device_key", "password", "oidc_subject")
 ACCOUNT_KINDS = ("human", "agent")
+
+# ══════════════════════════════════════════════════════════════════
+#  claim 词表：同一个渠道可以有多级标识，稳定性从强到弱
+# ══════════════════════════════════════════════════════════════════
+#
+# 为什么绑定表的主键必须带 `claim`：飞书一个人手上同时有 `union_id`（租户级）、
+# `open_id`（应用级）、还可能有一个本地用户名。少了 claim，这三者挤在
+# `(channel, external_id)` 一个主键里，「同一个人的多个标识」根本没有位置可放，
+# 只能靠人记。词表与内核 `shepherd/identity_store.py` 同一套语义。
+
+#: 稳定范围（强 → 弱）· Claim stability scopes, strongest first.
+CLAIM_SCOPES = ("global", "tenant", "app", "local")
+#: 常见 claim 名 ⇒ 稳定范围 · Well-known claims → scope.
+#: 未登记的 claim 按 `app` 处理（「某个应用里的标识」是最常见也最保守的假设）。
+SCOPE_BY_CLAIM = {
+    "user_id": "global",
+    "uid": "global",
+    "phone": "global",
+    "email": "global",
+    "union_id": "tenant",
+    "member_id": "tenant",
+    "open_id": "app",
+    "openid": "app",
+    "username": "local",
+    "login": "local",
+    "local_id": "local",
+}
+
+
+def claim_scope(claim: str) -> str:
+    """claim 名 ⇒ 稳定范围；空 claim ⇒ 空（不知道就不假装知道）。"""
+    name = str(claim or "").strip().lower()
+    if not name:
+        return ""
+    return SCOPE_BY_CLAIM.get(name, "app")
+
+
+def infer_claim(external_id: str) -> str:
+    """按 `external_id` 形状推断 claim —— 只用于迁移回填，不猜渠道语义。
+
+    `on_` ⇒ `union_id`（飞书租户级）；`ou_` ⇒ `open_id`（飞书应用级）；
+    其余非空值 ⇒ `username`（本地用户名）；空值判不出 ⇒ 空串。
+    """
+    ext = str(external_id or "").strip()
+    if not ext:
+        return ""
+    if ext.startswith("on_"):
+        return "union_id"
+    if ext.startswith("ou_"):
+        return "open_id"
+    return "username"
+
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -90,6 +144,54 @@ def sort_participants(uid_a: str, uid_b: str) -> "tuple[str, str]":
 # ══════════════════════════════════════════════════════════════════
 #  建表（幂等）
 # ══════════════════════════════════════════════════════════════════
+
+# ── 绑定表与未识别审计表（DDL 单独成常量：重建主键时同一份定义复用）────────
+#
+# 主键 `(channel, claim, external_id)`：一个人的多级标识各占一行，互不挤压。
+# `scope` 是 claim 的稳定范围（global > tenant > app > local），落库而不是每次算，
+# 是为了「当时按什么强度认的人」可追溯；老行判定不出的 claim 留空（空 scope 也是空）。
+ACCOUNT_BINDINGS_TABLE = """
+CREATE TABLE IF NOT EXISTS account_bindings (
+    channel     TEXT NOT NULL,
+    claim       TEXT NOT NULL DEFAULT '',        -- union_id / open_id / username …
+    scope       TEXT NOT NULL DEFAULT '',        -- global / tenant / app / local
+    external_id TEXT NOT NULL,
+    uid         TEXT NOT NULL,
+    label       TEXT NOT NULL DEFAULT '',
+    created_by  TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    revoked_at  TEXT,
+    PRIMARY KEY (channel, claim, external_id)
+)"""
+ACCOUNT_BINDINGS_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_account_bindings_uid ON account_bindings(uid)",
+    "CREATE INDEX IF NOT EXISTS idx_account_bindings_ext"
+    " ON account_bindings(channel, external_id)",
+)
+
+# 未识别审计：入站认不出身份时不丢消息（按匿名来源处理），在这里记一行；同一键
+# 反复出现只累加 hits —— 运维看这张表就知道「该给谁补绑定」。
+IDENTITY_UNRESOLVED_TABLE = """
+CREATE TABLE IF NOT EXISTS identity_unresolved (
+    channel     TEXT NOT NULL,
+    claim       TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    first_seen  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    last_seen   TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    hits        INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (channel, claim, external_id)
+)"""
+IDENTITY_UNRESOLVED_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_identity_unresolved_seen"
+    " ON identity_unresolved(last_seen)",
+)
+
+ACCOUNT_BINDINGS_DDL = ";\n".join(
+    [ACCOUNT_BINDINGS_TABLE, *ACCOUNT_BINDINGS_INDEXES]) + ";\n"
+IDENTITY_UNRESOLVED_DDL = ";\n".join(
+    [IDENTITY_UNRESOLVED_TABLE, *IDENTITY_UNRESOLVED_INDEXES]) + ";\n"
+
 
 UNIFIED_SCHEMA = """
 -- 账号：人与智能体同构。kind 只影响「怎么认证」，不影响「怎么收发消息」。
@@ -149,21 +251,9 @@ CREATE TABLE IF NOT EXISTS device_cursors (
 CREATE INDEX IF NOT EXISTS idx_device_cursors_conv ON device_cursors(conversation_id);
 
 -- 外部身份 → 账号（uid）：接入牧笛之前的「这个人是谁」的唯一答案。
--- channel 举例：feishu（external_id = open_id）、web（= 用户名）。解绑 = 置 revoked_at，
--- 行不删（历史可追溯，重绑可复用人格与历史）。
-CREATE TABLE IF NOT EXISTS account_bindings (
-    channel     TEXT NOT NULL,
-    external_id TEXT NOT NULL,
-    uid         TEXT NOT NULL,
-    label       TEXT NOT NULL DEFAULT '',
-    created_by  TEXT NOT NULL DEFAULT '',
-    created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-    updated_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-    revoked_at  TEXT,
-    PRIMARY KEY (channel, external_id)
-);
-CREATE INDEX IF NOT EXISTS idx_account_bindings_uid ON account_bindings(uid);
-"""
+-- 授权口径：同一个渠道一个人可以有多级标识（union_id / open_id / username），
+-- 各占一行；一个标识同时只指向一个 uid。解绑 = 置 revoked_at，行不删。
+""" + ACCOUNT_BINDINGS_DDL + IDENTITY_UNRESOLVED_DDL
 
 #: `flute_messages` 的加法列（旧列一个不动）
 MESSAGE_COLUMNS = {"unified_conv_id": "TEXT DEFAULT ''", "seq": "INTEGER"}
@@ -179,9 +269,12 @@ def ensure_unified_schema(conn: sqlite3.Connection) -> dict:
     """建表 + 存量迁移（幂等）。返回变更报告，供迁移脚本打印。"""
     if conn.row_factory is None:
         conn.row_factory = sqlite3.Row
+    # 审计表是否「本次新建」只能在建表前判定（DDL 是 IF NOT EXISTS，建完就查不出来了）
+    unresolved_existed = _table_exists(conn, "identity_unresolved")
     conn.executescript(UNIFIED_SCHEMA)
     _ensure_message_columns(conn)
     cursors_upgraded = _migrate_device_cursors_uid(conn)
+    bindings = _migrate_bindings_claim(conn)
     report = {
         "accounts_migrated": backfill_accounts(conn),
         "credentials_migrated": backfill_credentials(conn),
@@ -189,6 +282,8 @@ def ensure_unified_schema(conn: sqlite3.Connection) -> dict:
         "messages_sequenced": backfill_message_seq(conn),
         "last_seq_repaired": reconcile_last_seq(conn),
         "device_cursors_upgraded": cursors_upgraded,
+        "bindings_rekeyed": bindings["bindings_rekeyed"],
+        "unresolved_created": 0 if unresolved_existed else 1,
     }
     # 唯一约束最后建：先让回填把数据理顺，再上闸（已有重复会在这里响亮失败）
     conn.execute(
@@ -257,6 +352,119 @@ def _migrate_device_cursors_uid(conn: sqlite3.Connection) -> int:
         " ON device_cursors(conversation_id)")
     conn.commit()
     return moved
+
+
+# ══════════════════════════════════════════════════════════════════
+#  绑定表升级：加 claim / scope 并重建三列主键（幂等）
+# ══════════════════════════════════════════════════════════════════
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (name,)).fetchone() is not None
+
+
+def _pk_columns(conn: sqlite3.Connection, table: str) -> list:
+    """主键列（按主键内顺序）；表不存在 ⇒ 空列表。"""
+    try:
+        rows = conn.execute(f"PRAGMA table_info('{table}')").fetchall()
+    except sqlite3.Error:
+        return []
+    keyed = [r for r in rows if int(r[5] or 0) > 0]
+    return [r[1] for r in sorted(keyed, key=lambda r: int(r[5]))]
+
+
+def _migrate_bindings_claim(conn: sqlite3.Connection) -> dict:
+    """`account_bindings` 升级成 `(channel, claim, external_id)` 主键 —— 老库一次性。
+
+    为什么必须重建表：SQLite 改不了主键。做法是「读旧行 → 改名 → 按新定义建表 →
+    逐行回填 → 删旧表」；`claim` 按 `external_id` 形状回填（`on_` / `ou_` / 其余），
+    判不出的留空（空 claim 的行不会被在线解析命中，等价于「这条老绑定要先人工确认」）。
+
+    幂等判据：列与主键形状都对 ⇒ 一行不动（第二次跑返回 0）。
+    """
+    if not _table_exists(conn, "account_bindings"):
+        return {"bindings_rekeyed": 0}
+    cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info('account_bindings')").fetchall()}
+    if ("claim" in cols and "scope" in cols
+            and _pk_columns(conn, "account_bindings")
+            == ["channel", "claim", "external_id"]):
+        return {"bindings_rekeyed": 0}
+
+    # 缺列也要能读：老表没有 claim / scope，用默认值补齐（不改旧表结构，只读）
+    def _field(name: str, default: str) -> str:
+        return name if name in cols else f"{default} AS {name}"
+
+    rows = conn.execute(
+        "SELECT channel, external_id, "
+        + ", ".join((
+            _field("uid", "''"),
+            _field("claim", "''"),
+            _field("scope", "''"),
+            _field("label", "''"),
+            _field("created_by", "''"),
+            _field("created_at", "datetime('now','localtime')"),
+            _field("updated_at", "datetime('now','localtime')"),
+            _field("revoked_at", "NULL"),
+        ))
+        + " FROM account_bindings ORDER BY channel, external_id").fetchall()
+
+    # 原子性：SAVEPOINT 包住整段重建。SQLite 的 DDL 是可回滚的，但前提是语句
+    # 确实落在事务里 —— 启动期这条路径没开显式事务，`ALTER` 会各自提交，
+    # 中途失败就留下「半张表」。SAVEPOINT 在事务内外都合法，两种调用方都安全。
+    conn.execute("SAVEPOINT bindings_claim")
+    try:
+        conn.execute("ALTER TABLE account_bindings RENAME TO account_bindings_pre_claim")
+        conn.execute(ACCOUNT_BINDINGS_TABLE)
+        rekeyed = 0
+        for row in rows:
+            external_id = row["external_id"] or ""
+            claim = (row["claim"] or "").strip() or infer_claim(external_id)
+            scope = (row["scope"] or "").strip() or claim_scope(claim)
+            conn.execute(
+                "INSERT INTO account_bindings (channel, claim, scope, external_id, uid,"
+                " label, created_by, created_at, updated_at, revoked_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (row["channel"], claim.lower(), scope, external_id, row["uid"],
+                 row["label"] or "", row["created_by"] or "",
+                 row["created_at"] or "", row["updated_at"] or "",
+                 row["revoked_at"]))
+            rekeyed += 1
+        # 索引随旧表一起被 DROP；新表建好后再补（此时同名索引已随旧表消失，不会撞名）
+        conn.execute("DROP TABLE account_bindings_pre_claim")
+        for stmt in ACCOUNT_BINDINGS_INDEXES:
+            conn.execute(stmt)
+    except Exception:
+        conn.execute("ROLLBACK TO bindings_claim")
+        conn.execute("RELEASE bindings_claim")
+        raise
+    conn.execute("RELEASE bindings_claim")
+    # 事务边界交给调用方：启动期由 ensure_unified_schema 收口，迁移脚本用
+    # BEGIN IMMEDIATE 包住整段（中途 commit 会把「半张表」落库）
+    return {"bindings_rekeyed": rekeyed}
+
+
+def ensure_identity_unresolved(conn: sqlite3.Connection) -> int:
+    """建未识别审计表；返回本次是否新建（0/1）。"""
+    created = 0 if _table_exists(conn, "identity_unresolved") else 1
+    conn.execute(IDENTITY_UNRESOLVED_TABLE)
+    for stmt in IDENTITY_UNRESOLVED_INDEXES:
+        conn.execute(stmt)
+    return created
+
+
+def migrate_bindings_claim(conn: sqlite3.Connection) -> dict:
+    """绑定层升级的唯一入口（迁移脚本用）：重建主键 + 建审计表。
+
+    返回 `{"bindings_rekeyed": n, "unresolved_created": 0|1}` —— 两项在已升级的库上
+    都为 0，所以「连跑两次」可以直接拿它当幂等判据。
+    """
+    if conn.row_factory is None:
+        conn.row_factory = sqlite3.Row
+    report = dict(_migrate_bindings_claim(conn))
+    report["unresolved_created"] = ensure_identity_unresolved(conn)
+    return report
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -686,9 +894,14 @@ def upsert_device_cursor(conn: sqlite3.Connection, device_id: str,
 
 __all__ = [
     "CONVERSATION_PREFIX", "LEGACY_CONVERSATION_ID", "CRED_TYPES", "ACCOUNT_KINDS",
+    "CLAIM_SCOPES", "SCOPE_BY_CLAIM", "claim_scope", "infer_claim",
     "UNIFIED_SCHEMA", "MESSAGE_COLUMNS",
+    "ACCOUNT_BINDINGS_TABLE", "ACCOUNT_BINDINGS_INDEXES", "ACCOUNT_BINDINGS_DDL",
+    "IDENTITY_UNRESOLVED_TABLE", "IDENTITY_UNRESOLVED_INDEXES",
+    "IDENTITY_UNRESOLVED_DDL",
     "new_ulid", "new_conversation_id", "is_conversation_id", "sort_participants",
-    "ensure_unified_schema", "backfill_accounts", "backfill_credentials",
+    "ensure_unified_schema", "migrate_bindings_claim", "ensure_identity_unresolved",
+    "backfill_accounts", "backfill_credentials",
     "backfill_conversations", "backfill_message_seq", "reconcile_last_seq",
     "mirror_account", "mirror_credential", "revoke_credentials", "set_owner",
     "get_conversation", "get_or_create_conversation",
