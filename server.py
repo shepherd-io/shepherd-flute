@@ -3187,6 +3187,12 @@ class FluteHandler(BaseHTTPRequestHandler):
             row = conn.execute(
                 "SELECT * FROM flute_messages WHERE id = ?",
                 (int(message_id),)).fetchone()
+            sender_kind = ""
+            if row is not None:
+                kind_row = conn.execute(
+                    "SELECT kind FROM accounts WHERE uid = ?",
+                    (row["sender_uid"] or "",)).fetchone()
+                sender_kind = kind_row[0] if kind_row else ""
         finally:
             conn.close()
         if row is None:
@@ -3201,6 +3207,9 @@ class FluteHandler(BaseHTTPRequestHandler):
         msg_dict["dm"] = True
         msg_dict["to"] = to_label
         msg_dict["type"] = row["msg_type"]
+        # 会话模式判据：人发的消息与 A2A 是两种模式，适配器要能分辨
+        # （人类 chat 要回话，智能体 chat 只是 FYI）。
+        msg_dict["sender_kind"] = sender_kind
         _enqueue_delayed(key, msg_dict)
 
     # ── POST /api/v1/conversations/{id}/receipts ─────────────
