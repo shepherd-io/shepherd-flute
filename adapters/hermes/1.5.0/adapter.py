@@ -6204,6 +6204,7 @@ class FluteAdapter(BasePlatformAdapter):
             return False
         conversation_id = self._progress_conversation_id(chat_id, thread_id)
         if not conversation_id:
+            logger.info("[flute] 进度跳过：无会话 chat_id=%s thread=%s", chat_id, thread_id)
             return False        # 会话未知 ⇒ 跳过（宁可没有进度，也不猜一个会话）
         tool_name, summary = self._split_progress_line(text, tool)
         body = {
@@ -6253,6 +6254,13 @@ class FluteAdapter(BasePlatformAdapter):
                 conv = self._conversation_id_by_sender.get(part, "")
                 if self._looks_like_conversation_id(conv):
                     return str(conv)
+        # 兜底二：会话表里最新的那条（任何入站都会写这张表，私聊/群聊都在）
+        try:
+            for conv in reversed(list(self._conversation_id_by_sender.values())):
+                if self._looks_like_conversation_id(conv):
+                    return str(conv)
+        except Exception:
+            pass
         # 兜底：最近一条带会话的入站（工具调用必然发生在某条入站之后；这张表
         # 是 LRU，末尾即最新）。多会话并发时 thread_id 才是判据，这里只兜旧调用方。
         try:
