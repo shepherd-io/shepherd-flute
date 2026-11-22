@@ -2346,19 +2346,23 @@ class FluteAdapter(BasePlatformAdapter):
         msg_type = _normalize_type(wire_type)
         self._last_inbound_type = msg_type
 
-        # v4.7 §②: 会话归属 —— 本条的 conversation_id（服务端给），以及按会话的索引键。
+        # v4.7 §②: 会话归属 —— 本条的会话号（服务端给），以及按会话的索引键。
         # 从这里往下，同一份事实**同时**记两份：
         #   · `sender → 值`（旧）：会话未知时的兜底
         #   · `(sender, conversation_id) → 值`（v4.7）：会话已知时的**唯一**判据
-        inbound_conv = str(msg.get("conversation_id") or "")
+        inbound_conv = self._inbound_conversation_id(msg)
         conv_key = self._conv_key(sender, inbound_conv)
         # 会话表：**任何**入站都记一份，供审批卡 / 进度上报回找会话。
-        # 这两条早于类型分流（chat 走 im_chat 分支时不经过下面的 A2A 记账）。
+        # 这个写入点早于类型分流（chat 走 `im_chat` 分支、不可路由类型提前 return
+        # 时都不经过下面的 A2A 记账），而审批卡的会话解析恰恰只读这张表。
+        # 键不只发送方：审批卡的 `chat_id` 是 `dm:<本端>:<对端>`，解析时按段逐个查
+        # 这张表 ⇒ 两端 uid / 原样 chat_id 都记一份，才不会「对端名带冒号就查不到」。
         if conv_key:
-            self._conversation_id_by_sender[sender] = inbound_conv
-            channel_id = str(msg.get("channel_id") or "")
-            if channel_id:
-                self._conversation_id_by_sender[channel_id] = inbound_conv
+            for _key in (sender, str(msg.get("sender_uid") or ""),
+                         str(msg.get("target_uid") or ""),
+                         str(msg.get("channel_id") or "")):
+                if _key:
+                    self._conversation_id_by_sender[_key] = inbound_conv
         # ── v4.14 提问-作答原语：本条是不是「我们正在等的那一条 reply」？─────────
         # 判据：类型是作答型（`reply`）**且**本实例登记了匹配的待答。命中 ⇒ 解铃
         # （`_resume_pending_ask`）：答案交还给**挂起的那个回合**、**不派发新回合**。
@@ -3375,7 +3379,7 @@ class FluteAdapter(BasePlatformAdapter):
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     str(msg.get("id", "")),
-                    str(msg.get("conversation_id") or ""),
+                    self._inbound_conversation_id(msg),
                     str(msg.get("sender") or ""),
                     str(msg.get("to_name") or ""),
                     str(msg_type or ""),
@@ -3524,7 +3528,8 @@ class FluteAdapter(BasePlatformAdapter):
         sender = str(msg.get("sender") or "")
         answer = self._inbound_content(msg)
         waited = float(getattr(entry, "waited_s", 0.0) or 0.0)
-        conversation = str(msg.get("conversation_id") or getattr(entry, "conversation_id", "") or "")
+        conversation = str(self._inbound_conversation_id(msg)
+                           or getattr(entry, "conversation_id", "") or "")
         logger.info(
             "[flute] 提问已作答 ⇒ **恢复同一回合**（不派发新回合）：ask=%s from=%s "
             "conversation=%s waited=%.1fs answer_chars=%d",
@@ -4485,7 +4490,7 @@ class FluteAdapter(BasePlatformAdapter):
     def _owner_relay_text(self, msg: dict) -> str:
         """转述给本体的**结构化原文**：本体要能照它自己判断「推不推进 / 建不建 Story」。"""
         sender = str(msg.get("sender") or "") or "(未知)"
-        conv = str(msg.get("conversation_id") or "") or "-"
+        conv = self._inbound_conversation_id(msg) or "-"
         mid = str(msg.get("id", ""))
         parts = [
             f"[牧笛 request 转述 → 本体] id={mid} 来自={sender} 会话={conv}\n"
@@ -4669,8 +4674,8 @@ class FluteAdapter(BasePlatformAdapter):
             # 与 v2.0 对 auto-generated story_id 的取舍一致：**每条消息一个新 story
             # 会让每条消息各开一会话**（那是错的），但 conversation_id 是**整轮协作
             # 稳定不变**的标识，按它分会话正是我们要的粒度。
-            # 认不出形状（非 `conv-…`）⇒ 不设 thread_id，退回原有的 story/频道级键。
-            inbound_conv = str(msg.get("conversation_id") or "")
+            # 认不出形状（非 `cv_…` / `conv-…`）⇒ 不设 thread_id，退回原有的 story/频道级键。
+            inbound_conv = self._inbound_conversation_id(msg)
             source = SessionSource(
                 platform=Platform("flute"),
                 user_id=sender,
@@ -5188,6 +5193,29 @@ class FluteAdapter(BasePlatformAdapter):
         认不出 ⇒ 不设线程维度、不出站挂会话号 —— 退回旧行为，绝不发明会话。
         """
         return looks_like_conversation_id(value)
+
+    @staticmethod
+    def _inbound_conversation_id(msg: Dict[str, Any]) -> str:
+        """入站帧的**会话号**：`unified_conv_id` 优先 → `conversation_id` 次之 → 都没有则 `""`。
+
+        为什么必须两列都看：服务端推给适配器的是 `dict(row)`（整行），`flute_messages`
+        里**两列并存**，含义不同：
+
+          · `unified_conv_id` —— 统一会话号 `cv_…`，人 / 智能体同一套口径（**新**）
+          · `conversation_id` —— 旧适配器会话号 `conv-de-…`；**人发的消息这一列是空串**
+
+        只读旧列 ⇒ 人在牧笛 DM 里发的那一条会话号为空 ⇒ 会话表写不进去 ⇒ 审批卡
+        「认不出会话」既发不出卡片、连纯文本回退也一起失败（线上症状：TASK-0004）。
+        形状认不出的值一律当"没有" —— 绝不发明会话、也绝不把别的语境下的
+        thread id 当会话号（判据单一出处见 `looks_like_conversation_id`）。
+        """
+        if not isinstance(msg, dict):
+            return ""
+        for key in ("unified_conv_id", "conversation_id"):
+            value = msg.get(key)
+            if FluteAdapter._looks_like_conversation_id(value):
+                return str(value)
+        return ""
 
     def _conv_key(self, sender: str, conv_id: Any) -> Optional[tuple]:
         """按会话的索引键 `(sender, conversation_id)`；会话未知 ⇒ None（走旧兜底）。"""
@@ -6218,6 +6246,13 @@ class FluteAdapter(BasePlatformAdapter):
             conv = self._conversation_id_by_sender.get(sender, "")
             if self._looks_like_conversation_id(conv):
                 return str(conv)
+        # 私聊 chat_id 是三段式（`dm:<agent>:<human>`），story 解析认不出；
+        # 逐段去会话表里认（与审批卡同一套兜底）。
+        if chat_id.startswith("dm:"):
+            for part in chat_id.split(":")[1:]:
+                conv = self._conversation_id_by_sender.get(part, "")
+                if self._looks_like_conversation_id(conv):
+                    return str(conv)
         # 兜底：最近一条带会话的入站（工具调用必然发生在某条入站之后；这张表
         # 是 LRU，末尾即最新）。多会话并发时 thread_id 才是判据，这里只兜旧调用方。
         try:
