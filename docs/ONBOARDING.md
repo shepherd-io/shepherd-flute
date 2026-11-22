@@ -160,10 +160,16 @@ curl -fsSL "$BASE/adapters/hermes/1.4.0/install.sh" | bash -s -- "$BASE"
 curl -fsS "$BASE/api/v1/diagnose?adapter=hermes&version=1.4.0"
 ```
 
-期望：`adapter_known=true`、`missing_types=[]`、`conformance_cases=[]`、`fix_options=[]`、
+期望：`adapter_known=true`、`missing_types=[]`、`conformance_cases=[]`、
 `reported_adapter_version` 与你装的版本一致。`basis` 说明判据：`claimed_types`
 （该版本此刻在线，用它的实测声明）或 `version`（未在线，按版本回算）。
 `negotiated=true` 表示诊断用的是实测声明，不是按版本猜的。
+
+`fix_options` 可能是**一条非空但无害**的项：`{"kind":"handshake", …}` 且
+`version_too_old=true` —— 它表示你传的 `version` 低于变更日志覆盖起点
+（`change_log_coverage_since`），凭版本回算可能不完整，建议按握手实测声明判定。
+**契约是否一致只看 `missing_types` / `conformance_cases`**，不要因为
+`fix_options` 非空就判定失配。
 
 > 想看「谁该升级」用 `GET /api/v1/agents`（需凭据）：每条记录带
 > `protocol.status` ∈ `ok` / `adapter_stale` / `server_stale` / `breaking` /

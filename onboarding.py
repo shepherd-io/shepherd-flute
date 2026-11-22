@@ -269,8 +269,10 @@ CHECKS: List[Dict[str, Any]] = [
         "path": "/api/v1/diagnose?adapter={adapter}&version={version}",
         "expect_status": 200,
         "expect_keys": ["adapter_known", "basis", "missing_types", "conformance_cases", "fix_options"],
-        "expect": "adapter_known=true 且 missing_types / conformance_cases / fix_options 均为空 ⇒ 契约一致；"
-                  "非空 ⇒ 按 fix_options 逐条修（升级 / 改白名单 / 兜底）",
+        "expect": "adapter_known=true 且 missing_types / conformance_cases 为空 ⇒ 契约一致；"
+                  "非空 ⇒ 按 fix_options 逐条修（升级 / 改白名单 / 兜底）。"
+                  "fix_options 里可能只有一条 kind=handshake（version_too_old=true：传入版本低于变更日志"
+                  "覆盖起点，建议改按握手实测声明判定）—— 那不算契约不一致",
     },
 ]
 
