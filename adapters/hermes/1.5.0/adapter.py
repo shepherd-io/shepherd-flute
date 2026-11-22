@@ -2352,6 +2352,13 @@ class FluteAdapter(BasePlatformAdapter):
         #   · `(sender, conversation_id) → 值`（v4.7）：会话已知时的**唯一**判据
         inbound_conv = str(msg.get("conversation_id") or "")
         conv_key = self._conv_key(sender, inbound_conv)
+        # 会话表：**任何**入站都记一份，供审批卡 / 进度上报回找会话。
+        # 这两条早于类型分流（chat 走 im_chat 分支时不经过下面的 A2A 记账）。
+        if conv_key:
+            self._conversation_id_by_sender[sender] = inbound_conv
+            channel_id = str(msg.get("channel_id") or "")
+            if channel_id:
+                self._conversation_id_by_sender[channel_id] = inbound_conv
         # ── v4.14 提问-作答原语：本条是不是「我们正在等的那一条 reply」？─────────
         # 判据：类型是作答型（`reply`）**且**本实例登记了匹配的待答。命中 ⇒ 解铃
         # （`_resume_pending_ask`）：答案交还给**挂起的那个回合**、**不派发新回合**。
@@ -6395,6 +6402,15 @@ class FluteAdapter(BasePlatformAdapter):
                 known = self._conversation_id_by_sender.get(part, "")
                 if self._looks_like_conversation_id(known):
                     return str(known)
+        # 会话键里可能带着 thread 维度（v4.7 §①之后 = conversation_id）。
+        for part in str(getattr(prompt, "session_key", "") or "").split(":"):
+            if self._looks_like_conversation_id(part):
+                return part
+        logger.warning(
+            "[flute] 审批卡片会话解析失败 chat_id=%s metadata=%s 近端会话表=%s 最近入站=%s",
+            chat_id, sorted((getattr(prompt, "metadata", None) or {}).keys()),
+            list(self._conversation_id_by_sender.items())[-4:],
+            list(self._inbound_ts_by_conv.keys())[-3:])
         return ""
 
     def _remember_approval(self, approval_id: str, record: Dict[str, str]) -> None:
