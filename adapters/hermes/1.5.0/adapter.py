@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
 import logging
 import os
 import re
@@ -587,6 +588,29 @@ def describe_contract() -> Dict[str, Any]:
 # 契约（服务端认什么）见上面 FluteContract —— 二者刻意分开：一条是「我说我行
 # 什么」，一条是「服务端认什么」，混在一起就再也分不清缺口责任在谁。
 _FLUTE_TYPES = frozenset(BUILTIN_CONTRACT.type_names())
+
+
+
+def _post_progress_in_background(url: str, payload: bytes, headers: dict,
+                                 conversation_id: str, tool_name: str) -> None:
+    """后台线程里投递一条进度（`POST …/progress`）。
+
+    进度是「礼貌」不是「契约」：任何异常都只记 debug，绝不回传给回合。
+    用 urllib 而不是 aiohttp —— 这里没有事件循环，也不需要连接复用。
+    """
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            url, data=payload,
+            headers={"Content-Type": "application/json", **(headers or {})},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            if resp.status in (200, 204):
+                return
+            logger.debug("[flute] 进度上报未写入 HTTP %s conv=%s tool=%s",
+                         resp.status, conversation_id, tool_name)
+    except Exception as exc:   # 网络 / 超时 / 序列化：一律静默
+        logger.debug("[flute] 进度上报失败 conv=%s: %s", conversation_id, exc)
 
 
 def _normalize_type(msg_type: str) -> str:
@@ -6181,7 +6205,7 @@ class FluteAdapter(BasePlatformAdapter):
     #      上下文，A2A 对端还会收到一条「智能体在调工具」的正式消息。
     #   2. **会话取不到就跳过** —— 没有 conversation_id 就没有观众，不发明会话。
     #   3. **失败静默**（只记 debug）—— 丢一条进度无所谓，绝不能影响正式回复。
-    async def report_tool_progress(
+    def report_tool_progress(
         self,
         line: str,
         *,
@@ -6217,21 +6241,16 @@ class FluteAdapter(BasePlatformAdapter):
         url = (f"{self.endpoint}/api/v1/conversations/"
                f"{quote(conversation_id, safe='')}/progress")
         headers = self.identity.auth_headers() if self.identity else {}
-        try:
-            async with aiohttp.ClientSession(
-                    timeout=aiohttp.ClientTimeout(total=5)) as session:
-                async with session.post(url, json=body, headers=headers) as resp:
-                    if resp.status in (200, 204):
-                        return True
-                    # 204 = A2A / 没有真人观众（服务端门禁），属正常；403/404 = 会话
-                    # 不认我。两种都只留 debug：重试无意义，也不该让模型看见。
-                    logger.debug(
-                        "[flute] 进度上报未写入 HTTP %s conv=%s tool=%s",
-                        resp.status, conversation_id, tool_name)
-                    return False
-        except Exception as exc:   # 网络 / 超时 / 序列化：一律静默
-            logger.debug("[flute] 进度上报失败 conv=%s: %s", conversation_id, exc)
-            return False
+        # **同步交棒、后台投递**：网关在 agent 线程上调这个方法（没有事件循环），
+        # 协程版本会被直接 close 掉 —— 线上就是这样「一条进度都没发出去」。
+        # 这里改成开线程自己发：HTTP 在子线程里跑，调用方立刻返回，绝不阻塞回合。
+        payload = json.dumps(body, ensure_ascii=False).encode()
+        threading.Thread(
+            target=_post_progress_in_background,
+            args=(url, payload, dict(headers), conversation_id, tool_name),
+            daemon=True,
+        ).start()
+        return True
 
     def _progress_conversation_id(self, chat_id: str, thread_id: str) -> str:
         """本轮进度该报给哪个会话（取不到 ⇒ 空串，调用方跳过）。
