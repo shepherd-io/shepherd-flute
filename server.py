@@ -139,6 +139,7 @@ from protocol_spec import (
 # 传输面（连接 / 队列 / 会话 / 消息）仍以 agent_id 为键，本期只加身份层。
 import accounts
 import identity
+import adapter_dist
 import agent_progress
 import files
 import im_events
@@ -1290,6 +1291,15 @@ class FluteHandler(BaseHTTPRequestHandler):
     def _send_error(self, status, message):
         self._send_json({"error": message}, status)
 
+    def _send_bytes(self, data: bytes, content_type: str, status=200):
+        """原样发一段字节（适配器分发用：源码文件按 `text/plain` 直出，便于 `curl` 核对）。"""
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def _send_no_content(self):
         """204：**成功且无事可报**（如 A2A 会话的进度上报被门禁挡下）。
 
@@ -1482,6 +1492,13 @@ class FluteHandler(BaseHTTPRequestHandler):
         if self.path == "/" or self.path == "":
             return self._send_json({"error": "not_found"}, status=404)
 
+        # 适配器分发（adapters/<name>/<version>/）—— 只读、无凭据。
+        # 分发对象是我们自己的适配器代码，不含任何实例标识（endpoint / agent_id / token
+        # 都在对端的 profile 配置里）⇒ 不需要凭据；准入判据是**清单白名单**，不是路径拼接。
+        # 必须排在静态文件之前：两者都是根路径下的多段路径。
+        if path_parts and path_parts[0] == "adapters":
+            return self._handle_adapters_get(path_parts[1:])
+
         # Static files
         if len(path_parts) == 1 and path_parts[0] != "api":
             return self._serve_static(path_parts[0])
@@ -1520,6 +1537,27 @@ class FluteHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def _handle_adapters_get(self, parts):
+        """`GET /adapters/index.json` · `GET /adapters/<name>/<version>/<file>`
+
+        版本清单与文件名单都由 `adapter_dist` 现算（真源 = 各版本目录里的
+        `manifest.json`，仓库里不留第二份静态清单）。白名单之外的任何名字 ——
+        包括 `../../server.py` 这类穿越尝试 —— 一律 404：**不做路径拼接**，
+        所以「读到版本目录之外的文件」在结构上就不可能发生。
+        """
+        try:
+            if parts == ["index.json"]:
+                return self._send_json(adapter_dist.index())
+            if len(parts) == 3:
+                data, content_type = adapter_dist.read_file(parts[0], parts[1], parts[2])
+                return self._send_bytes(data, content_type)
+            raise adapter_dist.AdapterNotFound("not found")
+        except adapter_dist.AdapterError as exc:
+            # 404 是常态（探测/未发布版本），不留日志噪音；只有「磁盘清单坏了」(500) 才留痕
+            if exc.status >= 500:
+                _ws_log(f"[flute][ERROR] adapters: {exc}")
+            return self._send_error(exc.status, str(exc))
 
     def _handle_api_get(self, parts, qs):
         """Route API GET requests."""

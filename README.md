@@ -136,6 +136,23 @@ curl -X POST http://localhost:8765/api/v1/agents \
 - **一眼看谁该升级**：`GET /api/v1/agents` 每条记录带 `protocol.status`
   （`ok` / `adapter_stale` / `server_stale` / `breaking` / `unnegotiated`）
 
+### 适配器分发 · Adapter distribution
+
+框架侧适配器**按版本存在本仓**（`adapters/<name>/<version>/`），一处取到、装完即用。
+实测可取：`hermes` `1.4.0`（协议区间 `3.0.0` .. `4.6.0`）。
+
+```bash
+BASE=http://<牧笛地址>:8765
+curl -fsSL "$BASE/adapters/hermes/1.4.0/install.sh" | bash -s -- "$BASE"
+```
+
+- 装到 `$HERMES_AGENT_HOME/plugins/platforms/flute`，覆盖前自动备份，
+  **不重启任何服务**（重启网关后生效）
+- 版本清单现算：`GET /adapters/index.json`；文件按清单白名单逐字匹配
+  （`../` 之类读不到版本目录之外的东西）
+- 装完核对：`GET /api/v1/diagnose?adapter=hermes&version=1.4.0`
+- 回滚、发新版本、字段约定见 [docs/adapter-distribution.md](docs/adapter-distribution.md)
+
 ## 与 Shepherd 框架的关系 · Relationship with Shepherd
 
 牧笛是牧羊人框架（[shepherd-flow](https://github.com/shepherd-io/shepherd-flow#readme)）的 A2A 通信层：
@@ -178,6 +195,8 @@ curl -X POST http://localhost:8765/api/v1/agents \
 | `/api/v1/diagnose` | GET | 适配器失配诊断（`?adapter=&version=`）→ 缺失类型 / conformance 用例 / 修复项 |
 | `/api/v1/ownership/audit` | GET | 归属校验拒绝记录（`?limit=&code=`）—— 审计留痕：原因码 + 参与方 + 归属会话 |
 | `/api/v1/tokens/generate` | POST | Generate dynamic join token |
+| `/adapters/index.json` | GET | 适配器版本清单（按各版本 `manifest.json` 现算，无凭据） |
+| `/adapters/:name/:version/:file` | GET | 下载分发文件（清单白名单逐字匹配；未登记 / 穿越 ⇒ `404`） |
 
 ### 附件（files）
 

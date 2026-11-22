@@ -1,0 +1,17 @@
+{
+  "name": "hermes",
+  "version": "1.4.0",
+  "protocol_min": "3.0.0",
+  "protocol_max": "4.6.0",
+  "files": {
+    "plugin.yaml": "a15ef73b79ea38ddd60985255f61bc4841645ac24b083f2fcbac2c95e2bf2e70",
+    "adapter.py": "ef53b77291671df697a95bbde6b200ba4b2c4ef81eb475d8b52e720f6ef9fae4",
+    "__init__.py": "ceeddb7bc8b18de62e33e061efdc07cf54bf7d0e08122589368ee2591f2fb108",
+    "ask_gateway.py": "617e400dc122503d8365ba7745b101331b671f4db227f4fa17134a6339f4edb6",
+    "identity.py": "1954621b0d2c22429e6203570668b79b1d3a7761f235e503f14c7daf5e497e52",
+    "tools.py": "f2a4d1aff3569b3198ac1c8c30ec4a06f9297310ea4470ecb15a9bd98788fabf"
+  },
+  "install_target": "$HERMES_AGENT_HOME/plugins/platforms/flute",
+  "released_at": "2026-11-22",
+  "notes": "契约驱动自描述：类型/状态机/别名/feedback 上限由入站 hello 派生，出站类型不匹配绝不静默降级。"
+}

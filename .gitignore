@@ -14,6 +14,8 @@ __pycache__/
 *.json
 # …但协议派生产物是「契约的一部分」，必须随仓库分发（生成器 --check 会核对）
 !spec/derived/*.json
+# …适配器分发清单同理：manifest.json 是分发接口的唯一真源，必须入仓
+!adapters/**/manifest.json
 
 # Redline 私有词表（分层设计：通用层随脚本分发，私有层外置不提交）
 scripts/redline-private.patterns
