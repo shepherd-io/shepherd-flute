@@ -1,6 +1,6 @@
 """智能体工具进度事件（`agent_progress`）验收测试
 
-覆盖卡片 TASK-0003 的可自动断言部分：
+覆盖审批卡片那条需求的可自动断言部分：
 
 1. 人 ↔ 智能体会话：上报 3 条 ⇒ `/events` 读到 3 条 `kind='agent_progress'`，
    payload 形状 = `{tool, state, summary, ts, turn_id}`
