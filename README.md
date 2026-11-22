@@ -141,6 +141,14 @@ curl -X POST http://localhost:8765/api/v1/agents \
 框架侧适配器**按版本存在本仓**（`adapters/<name>/<version>/`），一处取到、装完即用。
 实测可取：`hermes` `1.4.0`（协议区间 `3.0.0` .. `4.6.0`）。
 
+**从本仓直接装（推荐，不联网）**：
+
+```bash
+bash adapters/hermes/1.4.0/install.sh
+```
+
+**从已部署的牧笛服务装**（适合没有源码的场景）：
+
 ```bash
 BASE=http://<牧笛地址>:8765
 curl -fsSL "$BASE/adapters/hermes/1.4.0/install.sh" | bash -s -- "$BASE"
@@ -148,6 +156,7 @@ curl -fsSL "$BASE/adapters/hermes/1.4.0/install.sh" | bash -s -- "$BASE"
 
 - 装到 `$HERMES_AGENT_HOME/plugins/platforms/flute`，覆盖前自动备份，
   **不重启任何服务**（重启网关后生效）
+- 两种来源都要过同一套 sha256 清单校验 —— 本地模式不是"跳过校验"的后门
 - 版本清单现算：`GET /adapters/index.json`；文件按清单白名单逐字匹配
   （`../` 之类读不到版本目录之外的东西）
 - 装完核对：`GET /api/v1/diagnose?adapter=hermes&version=1.4.0`

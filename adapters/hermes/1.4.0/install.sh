@@ -8,6 +8,10 @@
 # 也可以用环境变量（脚本里**没有**默认端点，地址必须由调用方给）:
 #   FLUTE_BASE="$BASE" bash install.sh
 #
+# **开源仓里直接装**（不走网络，从本目录读文件 + 校验）:
+#   bash adapters/hermes/1.4.0/install.sh
+#   —— 不给 BASE 且本目录有 manifest.json ⇒ 本地模式
+#
 # 落点: $HERMES_AGENT_HOME/plugins/platforms/flute
 #   默认 HERMES_AGENT_HOME=$HOME/.hermes/hermes-agent（Hermes 官方安装位置）
 #
@@ -28,26 +32,36 @@ die() { printf 'X %s\n' "$1" >&2; exit "${2:-1}"; }
 
 BASE="${1:-${FLUTE_BASE:-}}"
 BASE="${BASE%/}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODE="remote"
 if [ -z "$BASE" ]; then
-  cat >&2 <<'USAGE'
-X 缺少牧笛服务地址（BASE）
+  if [ -f "$SCRIPT_DIR/manifest.json" ]; then
+    MODE="local"                 # 开源仓里直接跑：本目录就是分发源，不联网
+  else
+    cat >&2 <<'USAGE'
+X 缺少牧笛服务地址（BASE），且当前目录没有 manifest.json（本地模式不可用）
 
 用法:
   curl -fsSL "$BASE/adapters/hermes/1.4.0/install.sh" | bash -s -- "$BASE"
+  # 或（在克隆下来的牧笛仓里，不联网）
+  bash adapters/hermes/1.4.0/install.sh
   # 或
   FLUTE_BASE="$BASE" bash install.sh
 
 说明: 地址必须由调用方给（脚本不内置默认端点）；BASE 与下载本脚本时用的地址相同。
 USAGE
-  exit 2
+    exit 2
+  fi
 fi
 
 HERMES_AGENT_HOME="${HERMES_AGENT_HOME:-$HOME/.hermes/hermes-agent}"
 TARGET="$HERMES_AGENT_HOME/plugins/platforms/flute"
 URL="$BASE/adapters/$NAME/$VERSION"
 
-command -v curl >/dev/null 2>&1 || die "需要 curl" 2
 command -v python3 >/dev/null 2>&1 || die "需要 python3（解析清单）" 2
+if [ "$MODE" = "remote" ]; then
+  command -v curl >/dev/null 2>&1 || die "需要 curl" 2
+fi
 
 STAGING="$(mktemp -d "${TMPDIR:-/tmp}/flute-adapter.XXXXXX")"
 cleanup() { rm -rf "$STAGING"; }
@@ -63,9 +77,15 @@ sha_of() {
 
 # ── 1. 清单 ────────────────────────────────────────────────────────────────
 echo "== 牧笛适配器 $NAME $VERSION =="
-echo "-- 清单: $URL/manifest.json"
-curl -fsSL "$URL/manifest.json" -o "$STAGING/manifest.json" \
-  || die "下载清单失败: $URL/manifest.json"
+if [ "$MODE" = "local" ]; then
+  echo "-- 清单: $SCRIPT_DIR/manifest.json（本地模式，不联网）"
+  cp "$SCRIPT_DIR/manifest.json" "$STAGING/manifest.json" \
+    || die "读取本地清单失败: $SCRIPT_DIR/manifest.json"
+else
+  echo "-- 清单: $URL/manifest.json"
+  curl -fsSL "$URL/manifest.json" -o "$STAGING/manifest.json" \
+    || die "下载清单失败: $URL/manifest.json"
+fi
 
 # 输出形如:  VERSION<TAB>1.4.0 / FILE<TAB><sha256><TAB><文件名>
 MANIFEST_TSV="$(python3 -c '
@@ -110,9 +130,15 @@ done <<< "$MANIFEST_TSV"
 DOWNLOADED=0
 while IFS=$'\t' read -r tag digest filename; do
   [ "$tag" = "FILE" ] || continue
-  echo "-- 下载: $filename"
-  curl -fsSL "$URL/$filename" -o "$STAGING/$filename" \
-    || die "下载失败: $URL/$filename（已删掉本次全部临时文件，目标目录未改动）"
+  if [ "$MODE" = "local" ]; then
+    echo "-- 复制: $filename"
+    cp "$SCRIPT_DIR/$filename" "$STAGING/$filename" \
+      || die "读取本地文件失败: $SCRIPT_DIR/$filename"
+  else
+    echo "-- 下载: $filename"
+    curl -fsSL "$URL/$filename" -o "$STAGING/$filename" \
+      || die "下载失败: $URL/$filename（已删掉本次全部临时文件，目标目录未改动）"
+  fi
   DOWNLOADED=$((DOWNLOADED + 1))
 done <<< "$MANIFEST_TSV"
 
