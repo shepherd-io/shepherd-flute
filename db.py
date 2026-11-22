@@ -312,6 +312,8 @@ def ensure_schema():
     _ensure_unified_delivery(conn)
     # 表情回应（设计 §七）：独立表 `message_reactions`，与消息同库、只做加法
     _ensure_reactions(conn)
+    # 授权对象（设计 approval.md §11.1）：独立表 `approvals`，不写 flute_messages、不占 seq
+    _ensure_approvals(conn)
     conn.commit()
     conn.close()
 
@@ -451,6 +453,17 @@ def _ensure_reactions(conn):
     import reactions
     conn.row_factory = sqlite3.Row
     reactions.ensure_schema(conn)
+
+
+def _ensure_approvals(conn):
+    """授权对象（设计 approval.md §11.1）：独立表 `approvals`（幂等，只做加法）。
+
+    与 `flute_messages` 同库；**不动**消息表、不占 `seq`、不进 A2A 状态机 ——
+    授权是「可以，但需要人确认」，事实在表里，过程在 `events.db`。
+    """
+    import approvals
+    conn.row_factory = sqlite3.Row
+    approvals.ensure_schema(conn)
 
 
 def seed_channels():

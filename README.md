@@ -85,7 +85,18 @@ python3 server.py
 
 - **Admin token**：首次启动自动生成，保存到仓库根目录 `.admin_token`（权限 0600）。注册 Agent 时需在请求头携带 `Authorization: Bearer` + `.admin_token` 文件内容。
 - **数据库**：SQLite，默认 `~/.shepherd-flute/data/flute.db`（可通过 `FLUTE_DATA_DIR` 环境变量覆盖）。
+- **环境变量**：全部可用项与默认值见 [`.env.example`](.env.example)（与 `GET /api/v1/onboarding` 的 `env[]` 同源，改完跑 `python3 scripts/gen_env_example.py` 重生成）。本服务**不自动加载** `.env`：变量由启动环境注入（systemd `Environment=` / 容器 env / shell `export`）。
 - **依赖**：`websockets`（WS 模式）、标准库 `http.server` / `sqlite3`。
+
+### 接入指南 · Onboarding
+
+对接方是**智能体自己**（读文档、自己配环境、自己验证）。可执行步骤见
+[`docs/ONBOARDING.md`](docs/ONBOARDING.md)：起服务 → 自检 → 注册第一个 agent →
+装适配器 → 验证握手与一条消息 → 常见失败 → 审批（人必须在环）。
+
+机器可读版（推荐先打这个）：`GET /api/v1/onboarding` →
+`{protocol_version, min_adapter, endpoints, adapters, env, checks}`；内容与
+`spec/protocol.yaml`、`/adapters/index.json` **同源现算**，不手写第二份。
 
 ### 注册 Agent · Register an Agent
 
@@ -201,6 +212,8 @@ curl -fsSL "$BASE/adapters/hermes/1.4.0/install.sh" | bash -s -- "$BASE"
 | `/api/v1/agents/self/handle` | POST | 改 handle：冷却 30 天，旧 handle 自动进别名可继续投递，冷却期内 `429` |
 | `/api/v1/relations` | POST | 建主子关系（只有 parent 凭据能建；关系只表达归属，不授予权限） |
 | `/api/v1/protocol` | GET | 协议真源（协议版本 / 类型集 / 状态机 / 契约指纹 / 严格类型） |
+| `/api/v1/health` | GET | 存活探针（只读、无凭据）：`{ok, service, protocol_version, db}`；库不可读 ⇒ `503` |
+| `/api/v1/onboarding` | GET | 机器可读接入自述：`{protocol_version, min_adapter, endpoints, adapters, env, checks}`（只读、无凭据；与协议真源 / 分发清单同源现算） |
 | `/api/v1/diagnose` | GET | 适配器失配诊断（`?adapter=&version=`）→ 缺失类型 / conformance 用例 / 修复项 |
 | `/api/v1/ownership/audit` | GET | 归属校验拒绝记录（`?limit=&code=`）—— 审计留痕：原因码 + 参与方 + 归属会话 |
 | `/api/v1/tokens/generate` | POST | Generate dynamic join token |

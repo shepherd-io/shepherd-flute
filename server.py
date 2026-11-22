@@ -141,8 +141,10 @@ import accounts
 import identity
 import adapter_dist
 import agent_progress
+import approvals
 import files
 import im_events
+import onboarding
 import reactions
 import unified_delivery
 import unified_messages
@@ -1610,12 +1612,24 @@ class FluteHandler(BaseHTTPRequestHandler):
                 return self._get_conversation_messages(parts[1], qs)
             if len(parts) == 3 and parts[2] == "events":
                 return self._get_conversation_events(parts[1], qs)
+            if len(parts) == 3 and parts[2] == "approvals":
+                return self._list_conversation_approvals(parts[1], qs)
             if len(parts) == 3 and parts[2] == "stream":
                 return self._stream_conversation_events(parts[1], qs)
 
         # /api/v1/messages/sender/:agent_id  (v2.2: query messages by sender for bridge)
         if parts[0] == "messages" and len(parts) >= 3 and parts[1] == "sender":
             return self._get_messages_by_sender(parts[2], qs)
+
+        # ── 接入自述（机器读得到、照着配）─────────────────────────────
+        # GET /api/v1/health      —— 存活探针：进程在 + 库可读（ok=false ⇒ 503）
+        # GET /api/v1/onboarding  —— 协议版本 / 端点 / 适配器 / 环境变量 / 自检项
+        # 两者都**只读、无凭据**：接入前还没有任何 token，拿不到它就没法照着配。
+        if parts[0] == "health" and len(parts) == 1:
+            return self._health()
+
+        if parts[0] == "onboarding" and len(parts) == 1:
+            return self._onboarding()
 
         # /api/v1/protocol  (v4.4: 协议真源 / 指纹 / MCP schema)
         if parts[0] == "protocol":
@@ -1749,6 +1763,14 @@ class FluteHandler(BaseHTTPRequestHandler):
         if (parts[0] == "conversations" and len(parts) == 3
                 and parts[2] == "progress"):
             return self._post_conversation_progress(parts[1], body)
+        # POST /api/v1/conversations/{id}/approvals —— 授权申请（agent 侧；设计 §11.2）
+        if (parts[0] == "conversations" and len(parts) == 3
+                and parts[2] == "approvals"):
+            return self._post_conversation_approval(parts[1], body)
+        # POST /api/v1/conversations/{id}/approvals/{aid}/resolve —— 人工决策（设计 §11.2）
+        if (parts[0] == "conversations" and len(parts) == 5
+                and parts[2] == "approvals" and parts[4] == "resolve"):
+            return self._post_approval_resolve(parts[1], parts[3], body)
 
         # /api/v1/messages/to  (point-to-point)
         if parts[0] == "messages" and len(parts) >= 2 and parts[1] == "to":
@@ -1979,6 +2001,25 @@ class FluteHandler(BaseHTTPRequestHandler):
         account, _reason = accounts.resolve(d.get("agent_id") or "")
         d["uid"] = account["uid"] if account else None
         d["handle"] = account["handle"] if account else None
+
+    # ── v4.4: GET /api/v1/onboarding ───────────────────────
+    def _onboarding(self):
+        """接入自述（机器可读）—— 每次现算，内容与协议真源 / 适配器清单同源。
+
+        不缓存：缓存了就有「改完真源、接口还在报旧值」的窗口，而这正是自述最不能
+        出错的地方（接入方照着它配）。构造成本是几次文件读，可以忽略。
+        """
+        return self._send_json(onboarding.build())
+
+    # ── v4.4: GET /api/v1/health ───────────────────────────
+    def _health(self):
+        """存活探针：进程在 + 库可读。库打不开 ⇒ 503（不是 200 + 一句 error）。
+
+        「进程活着」和「库可用」对调用方是两件事：只报进程在，接入方会把
+        「数据目录权限不对」误判成「服务没问题」，然后卡在注册那一步。
+        """
+        payload = onboarding.health()
+        return self._send_json(payload, 200 if payload.get("ok") else 503)
 
     # ── v4.4: GET /api/v1/protocol ─────────────────────────
     def _get_protocol(self):
@@ -4071,6 +4112,166 @@ class FluteHandler(BaseHTTPRequestHandler):
             "progress": payload,
         })
 
+    # ═══════════════════════════════════════════════════════════
+    #  授权对象（设计 approval.md §11）—— 申请 / 待办 / 决策
+    #
+    #  三条纪律（设计 §11.1）：
+    #    1. 落库在 `approvals` 表 —— **不写 `flute_messages`、不占 `seq`**；
+    #    2. 状态变化只发**新事件**（`approval_request` / `approval_resolved`）；
+    #    3. 决策结果走**控制帧**（`{"type":"approval_result"}`）推给申请方 agent，
+    #       不进消息流、不占 seq（`_mark_delivered` 对无 id / 无会话帧直接跳过）。
+    # ═══════════════════════════════════════════════════════════
+    def _approval_actor(self, conn, conversation_id: str) -> tuple:
+        """凭据 ⇒（账号, 会话行, kind）。非参与者一律 404（会话 id 不做探针）。"""
+        account = self._account_principal(conn)
+        row = unified_messages.require_conversation(conn, conversation_id)
+        if account["uid"] not in unified_messages.participants(row):
+            raise unified_messages.NotFound(
+                f"会话 '{conversation_id}' 不存在", code="conversation_not_found")
+        kind = (account["kind"] or "").strip().lower()
+        return account, row, kind
+
+    def _append_approval_event(self, kind: str, approval: dict) -> None:
+        """（保留为薄包装：事件口径只在模块级 `_append_approval_event` 一处）"""
+        return _append_approval_event(kind, approval)
+
+    def _push_approval_result(self, approval: dict) -> int:
+        """（保留为薄包装：控制帧口径只在模块级 `_push_approval_result` 一处）"""
+        return _push_approval_result(approval)
+
+    # ── POST /api/v1/conversations/{id}/approvals ──────────────
+    def _post_conversation_approval(self, conversation_id, body):
+        return self._unified_request(self._do_post_conversation_approval,
+                                     conversation_id, body)
+
+    def _do_post_conversation_approval(self, conversation_id, body):
+        """agent 申请一次授权 ⇒ `201 {approval_id, expires_at}`。"""
+        conn = get_connection()
+        try:
+            account, _conv, kind = self._approval_actor(conn, conversation_id)
+            if kind != "agent":
+                raise unified_messages.Forbidden(
+                    "只有智能体可以申请授权（人类直接决策）", code="not_agent")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                approval = approvals.create(
+                    conn, conversation_id=conversation_id, agent_uid=account["uid"],
+                    title=body.get("title"), body=body.get("body"),
+                    actions=body.get("actions"))
+                conn.commit()
+            except unified_messages.MessageApiError:
+                conn.rollback()
+                raise
+            except sqlite3.OperationalError as exc:
+                conn.rollback()
+                return self._db_write_conflict(exc, op="approvals:request")
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            conn.close()
+
+        self._append_approval_event("approval_request", approval)
+        return self._send_json({
+            "approval_id": approval["approval_id"],
+            "conversation_id": approval["conversation_id"],
+            "status": approval["status"],
+            "expires_at": approval["expires_at"],
+        }, 201)
+
+    # ── GET /api/v1/conversations/{id}/approvals?status=pending ──
+    def _list_conversation_approvals(self, conversation_id, qs):
+        return self._unified_request(self._do_list_conversation_approvals,
+                                     conversation_id, qs)
+
+    def _do_list_conversation_approvals(self, conversation_id, qs):
+        """参与者（人 / agent 都行）读该会话的授权；`status` 可选过滤。"""
+        status = (qs.get("status") or [""])[0]
+        conn = get_connection()
+        try:
+            account, _conv, _kind = self._approval_actor(conn, conversation_id)
+            items = approvals.list_for_conversation(conn, conversation_id, status)
+        finally:
+            conn.close()
+        return self._send_json({
+            "conversation_id": conversation_id,
+            "viewer_uid": account["uid"],
+            "status": status,
+            "count": len(items),
+            "approvals": items,
+        })
+
+    # ── POST /api/v1/conversations/{id}/approvals/{aid}/resolve ──
+    def _post_approval_resolve(self, conversation_id, approval_id, body):
+        return self._unified_request(self._do_post_approval_resolve,
+                                     conversation_id, approval_id, body)
+
+    def _do_post_approval_resolve(self, conversation_id, approval_id, body):
+        """human 决策 ⇒ `200`；重复决策 409；已过期 410 且落 `status=expired`。
+
+        🔴 过期是**要落库的状态变化**（＋一条事件 ＋一帧控制消息），所以先写库
+        提交、再按 `outcome` 决定响应 —— 先抛再回滚会让这次过期白判。
+        """
+        conn = get_connection()
+        try:
+            account, _conv, kind = self._approval_actor(conn, conversation_id)
+            if kind != "human":
+                raise unified_messages.Forbidden(
+                    "只有人类参与者可以决策授权（智能体只能申请）", code="not_human")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                result = approvals.resolve(
+                    conn, conversation_id=conversation_id,
+                    approval_id=approval_id, uid=account["uid"],
+                    choice=body.get("choice"))
+                conn.commit()
+            except sqlite3.OperationalError as exc:
+                conn.rollback()
+                return self._db_write_conflict(exc, op="approvals:resolve")
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            conn.close()
+
+        outcome = result["outcome"]
+        approval = result["approval"]
+        if outcome == "not_found":
+            raise unified_messages.NotFound(
+                f"授权 '{approval_id}' 不存在", code="approval_not_found")
+        if outcome == "conflict":
+            raise unified_messages.Conflict(
+                f"授权已决策（status={approval['status']}），不可重复决策",
+                code="already_decided",
+                extra={"status": approval["status"],
+                       "choice": approval["choice"],
+                       "decided_by": approval["decided_by"]})
+        if outcome == "invalid_choice":
+            raise unified_messages.BadRequest(
+                f"choice 不在申请时的 actions 里（可选："
+                f"{' / '.join(result.get('allowed') or [])}）",
+                code="invalid_choice",
+                extra={"allowed": result.get("allowed") or []})
+        if outcome == "expired":
+            if result.get("changed"):
+                self._append_approval_event("approval_resolved", approval)
+                self._push_approval_result(approval)
+            raise approvals.Gone(
+                "授权已过期（fail-closed：超时按拒绝处理）",
+                extra={"approval_id": approval["approval_id"],
+                       "status": approval["status"]})
+
+        self._append_approval_event("approval_resolved", approval)
+        self._push_approval_result(approval)
+        return self._send_json({
+            "approval_id": approval["approval_id"],
+            "conversation_id": approval["conversation_id"],
+            "status": approval["status"],
+            "choice": approval["choice"],
+            "decided_by": approval["decided_by"],
+            "decided_at": approval["decided_at"],
+        })
+
     # ── GET /api/v1/conversations/{id}/events?after_id=&limit= ──
     def _get_conversation_events(self, conversation_id, qs):
         return self._unified_request(self._do_get_conversation_events,
@@ -4830,6 +5031,40 @@ def _append_reaction_events(items) -> None:
                      f"action={item.get('action')}")
 
 
+def _append_approval_event(kind: str, approval: dict) -> None:
+    """写一条 `approval_request` / `approval_resolved`（**commit 之后**调用）。
+
+    失败只降级（一行 WARN）：授权事实已经在 `approvals` 表里，事件账本是过程面，
+    不能因为记过程失败就把「授权已落库 / 已决策」的结果改口成失败。
+    """
+    if not approval:
+        return
+    try:
+        event_id = im_events.append_event(
+            approval["conversation_id"], kind,
+            approvals.event_payload(approval, kind=kind))
+    except Exception as exc:                       # noqa: BLE001 - 过程面降级
+        _ws_log(f"[flute][WARN] approval event append failed: "
+                f"kind={kind} approval={approval.get('approval_id')} "
+                f"{type(exc).__name__}: {exc}")
+        return
+    _flute_debug(f"[flute][debug] im event: id={event_id} kind={kind} "
+                 f"approval={approval.get('approval_id')} "
+                 f"status={approval.get('status')}")
+
+
+def _push_approval_result(approval: dict) -> int:
+    """把决策结果作为**控制帧**推给申请方 agent 的所有设备（不进消息流、不占 seq）。
+
+    没有在线设备时静默返回 0 —— 真源在 `approvals` 表 + 事件账本，适配器重连后
+    可以 `GET …/approvals?status=pending` 对账；控制帧只是「更快知道」的通道。
+    """
+    uid = (approval or {}).get("agent_uid") or ""
+    if not uid:
+        return 0
+    return _ws_push_event(uid, approvals.result_frame(approval))
+
+
 def _start_reaction_ttl_thread(interval: float = 30.0) -> threading.Thread:
     """守护线程：每 `interval` 秒撤掉超过 TTL 的 `system 👀`（设计 §7.4 兜底）。
 
@@ -4856,6 +5091,46 @@ def _start_reaction_ttl_thread(interval: float = 30.0) -> threading.Thread:
                         f"{type(exc).__name__}: {exc}")
 
     thread = threading.Thread(target=_loop, name="flute-reaction-ttl", daemon=True)
+    thread.start()
+    return thread
+
+
+def _start_approval_sweep_thread(interval: "float | None" = None) -> threading.Thread:
+    """守护线程：把到期未决策的授权推进到 `expired`（设计 approval.md §11.2）。
+
+    fail-closed 的服务端落地（设计 §4.1）：超时 = 拒绝，**不默认放行**。
+    每轮做三件事，顺序固定：先落库（`approvals.expire_due`），再写事件
+    `approval_resolved(status=expired)`，最后推控制帧 `approval_result(status=expired)`
+    给申请方 agent —— 与「人类决策」走同一条回传通道，适配器不需要两套逻辑。
+
+    只播报**本轮真正推进**的行（`expire_due` 按 rowcount 过滤）：重启 / 重复巡检
+    不会重复写事件、重复推帧。
+    """
+    span = approvals.sweep_interval_seconds() if interval is None else float(interval)
+
+    def _loop() -> None:
+        while True:
+            time.sleep(max(1.0, float(span)))
+            try:
+                conn = get_connection()
+                try:
+                    expired = approvals.expire_due(conn)
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as exc:               # noqa: BLE001 - 巡检不得拖垮服务
+                _ws_log(f"[flute][WARN] approval sweep failed: "
+                        f"{type(exc).__name__}: {exc}")
+                continue
+            for approval in expired:
+                _flute_debug(f"[flute][debug] approval expired: "
+                             f"{approval['approval_id']}")
+                _append_approval_event("approval_resolved", approval)
+                _push_approval_result(approval)
+            if expired:
+                _ws_out(f"[flute] approval sweep: expired={len(expired)}")
+
+    thread = threading.Thread(target=_loop, name="flute-approval-sweep", daemon=True)
     thread.start()
     return thread
 
@@ -6383,6 +6658,8 @@ def main():
     im_events.start_prune_thread()
     # 表情回执 TTL 兜底（设计 §7.4）：每 30 秒撤掉超过 10 分钟仍挂着的 👀
     _start_reaction_ttl_thread()
+    # 授权到期巡检（设计 approval.md §11.2）：到期未决策 ⇒ expired（fail-closed）
+    _start_approval_sweep_thread()
 
     # Generate or read admin token
     admin_file = os.path.join(os.path.dirname(__file__), ".admin_token")
