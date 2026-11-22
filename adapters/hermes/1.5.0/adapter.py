@@ -6387,6 +6387,14 @@ class FluteAdapter(BasePlatformAdapter):
             known = self._conversation_id_by_sender.get(sender, "")
             if self._looks_like_conversation_id(known):
                 return str(known)
+        # 私聊的 chat_id 是 `dm:<本端>:<对端>`（v4.7 之前是五段），
+        # `_resolve_target_for_story` 认不出三段形状 ⇒ 上一步落空。
+        # 入站时这张表按**对端 uid** 记账，所以把 chat_id 里的每一段都试一遍。
+        if chat_id.startswith("dm:"):
+            for part in chat_id.split(":")[1:]:
+                known = self._conversation_id_by_sender.get(part, "")
+                if self._looks_like_conversation_id(known):
+                    return str(known)
         return ""
 
     def _remember_approval(self, approval_id: str, record: Dict[str, str]) -> None:
