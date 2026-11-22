@@ -1,0 +1,17 @@
+{
+  "name": "hermes",
+  "version": "1.5.0",
+  "protocol_min": "3.0.0",
+  "protocol_max": "4.6.0",
+  "files": {
+    "plugin.yaml": "2c12273bca4499979ab37d56d09087109aadcc873fc76b3044ae19c00abc1a43",
+    "adapter.py": "bb8f9214540275914284c603499e1afd00c7ffa5f76135438605f978335b43f3",
+    "__init__.py": "ceeddb7bc8b18de62e33e061efdc07cf54bf7d0e08122589368ee2591f2fb108",
+    "ask_gateway.py": "617e400dc122503d8365ba7745b101331b671f4db227f4fa17134a6339f4edb6",
+    "identity.py": "1954621b0d2c22429e6203570668b79b1d3a7761f235e503f14c7daf5e497e52",
+    "tools.py": "f2a4d1aff3569b3198ac1c8c30ec4a06f9297310ea4470ecb15a9bd98788fabf"
+  },
+  "install_target": "$HERMES_AGENT_HOME/plugins/platforms/flute",
+  "released_at": "2026-11-22",
+  "notes": "授权卡片：内核的审批提示发成本会话的授权对象（`POST …/approvals`），人的决策经 `approval_result` 控帧交回内核解铃。"
+}
