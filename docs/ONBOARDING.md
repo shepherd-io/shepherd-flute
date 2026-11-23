@@ -233,3 +233,13 @@ curl -fsS "$BASE/api/v1/diagnose?adapter=hermes&version=1.4.0"
 - `env[]` —— `name` / `group` / `required` / `default` / `note`（与 `.env.example` 同源）
 - `checks[]` —— `name` / `method` / `path` / `expect_status` / `expect_keys`，
   可直接照着逐条打（`{adapter}` / `{version}` 自行替换）
+
+## 仓库标配：提交前红线检查
+
+推送前自动跑 `scripts/prepush-redline-check.sh`（pre-push hook）。克隆后装一次：
+
+```bash
+bash scripts/install-git-hooks.sh
+```
+
+红线命中 ⇒ push 被拒。私有词表不进仓库，用 `REDLINE_PRIVATE_PATTERNS` 指向外部文件。
