@@ -1,0 +1,18 @@
+{
+  "name": "hermes",
+  "version": "1.6.0",
+  "protocol_min": "3.0.0",
+  "protocol_max": "4.6.0",
+  "files": {
+    "plugin.yaml": "9ef4f5b696210f39ec23b402079582ef582e270ae3726ebf2381249482bd5441",
+    "adapter.py": "d3881e1c49841bd20012c8d939fd8cc2a0f04cb9957e2ede2b0e9dabd124d4d1",
+    "__init__.py": "d2a125e4b58e5a8aaae1e434b56201d1e21672740fa9da64d9a6453fc841bcbf",
+    "ask_gateway.py": "617e400dc122503d8365ba7745b101331b671f4db227f4fa17134a6339f4edb6",
+    "identity.py": "1954621b0d2c22429e6203570668b79b1d3a7761f235e503f14c7daf5e497e52",
+    "tools.py": "7364cbace9019a981ca8576ad805c5b8a5b64a64704f037ff659d25fba7a39b0",
+    "target_ref.py": "64b0f1354e26bcd5957f87e2123ac1feff58a48a7ebdbb269462179b41fe0d6c"
+  },
+  "install_target": "$HERMES_AGENT_HOME/plugins/platforms/flute",
+  "released_at": "2026-11-24",
+  "notes": "原生目标解析契约（`flute:<framework>:<agent>` 冷启动可解析，parser 与路由同源）+ 安装备份落点变更（移出插件扫描树，`$HOME/.hermes/plugin-backups/flute`，回滚路径变了）。"
+}

@@ -101,13 +101,25 @@ curl -fsSL "$BASE/adapters/hermes/1.4.0/install.sh" | bash -s -- "$BASE"
 
 ## 回滚
 
-安装器会把备份路径打出来（`.../flute.bak.<时间戳>`），回滚 = 换回上一个版本目录：
+**1.6.0 起**：安装器把备份落在**插件扫描树之外**，路径会打印出来
+（`$HOME/.hermes/plugin-backups/flute/flute.<时间戳>`，可用 `FLUTE_BACKUP_ROOT` 覆盖）。
+回滚 = 换回上一个版本目录：
 
 ```bash
 TARGET="$HERMES_AGENT_HOME/plugins/platforms/flute"
+BACKUP="$HOME/.hermes/plugin-backups/flute/flute.<时间戳>"
 rm -rf "$TARGET"
-mv "$TARGET.bak.<时间戳>" "$TARGET"
+cp -a "$BACKUP" "$TARGET"
 ```
+
+**为什么换位置**：Hermes 按目录递归收 `plugin.yaml`，而 `PlatformRegistry.register` 是
+last-writer-wins —— 备份若留在 `plugins/platforms/flute.bak.<ts>`，它会作为第二个 `flute`
+平台在正式目录**之后**注册，于是**实际加载的是备份里的旧代码**（「改了正式目录不生效」
+的成因）。所以 1.6.0 的安装器在装之前会先把存量的 `$TARGET.bak.*` **搬**进备份根
+（只搬不删、逐条打印），运维按新路径找旧快照即可。
+
+⚠ 1.5.0 及更早版本的安装器仍把备份留在扫描树里（`.../flute.bak.<时间戳>`）；用它们的
+`install.sh` 回滚后，务必手工把那个备份目录移出 `plugins/` 树，否则下一次启动仍会加载旧代码。
 
 也可以直接装上一个发布的版本（版本目录不覆盖，老版本的 `install.sh` 一直可取）：
 

@@ -52,6 +52,8 @@ ADAPTER_FILES = (
     "ask_gateway.py",
     "identity.py",
     "tools.py",
+    # 1.6.0：原生目标解析（parser / validator）。缺它 ⇒ 冷启动目标解析又退回「只查目录」。
+    "target_ref.py",
 )
 
 #: 格式升级（WS 传输面）出现的协议版本 ⇒ 本适配器能对接的最老协议

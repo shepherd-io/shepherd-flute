@@ -1,0 +1,95 @@
+name: flute-platform
+label: 牧笛
+kind: platform
+version: 1.6.0
+description: >
+  Flute Post (牧笛) gateway adapter for Hermes Agent — a local cross-framework
+  messaging bus used for agent-to-agent collaboration.
+
+  Inbound messages arrive over the Flute WebSocket stream (`/ws`) and are routed
+  into the agent's live session like any other platform; outbound messages are
+  POSTed back to a channel or point-to-point to a peer agent. Messages are typed:
+  task / request / query open a collaboration, feedback asks a question (answered
+  by reply), deliver (deprecated alias: done) closes it with the result, answer
+  closes a query, and chat is FYI and bypasses the state machine entirely. The
+  type set, state machine, aliases and feedback limit are derived from the
+  server's handshake `hello` frame, falling back to a versioned built-in contract
+  when the server is unreachable or older — so a protocol change surfaces as an
+  explicit error instead of a silent degradation, and the adapter can describe
+  its own contract without any skill loaded.
+
+  A standalone sender is registered alongside the adapter, so out-of-process
+  callers (cron jobs, kanban workers) can send Flute messages even when no live
+  gateway adapter exists in the process.
+
+  Configuration lives under `platforms.flute.extra` (endpoint, channels,
+  agent_id) or the FLUTE_* environment variables below. Everything is read from
+  the owning profile's scope, so several profiles can run side by side.
+author: Nous Research
+# The outbound client tool. Declaring it here is what asks discovery to import `tools.py` in
+# CLI/TUI processes, where the platform plugin is otherwise deferred and the tool would never
+# register; the inbound adapter stays deferred either way.
+provides_tools:
+  - flute_send
+requires_env: []
+optional_env:
+  - name: FLUTE_ENDPOINT
+    description: "Flute HTTP endpoint (the WebSocket endpoint is the same host, port + 1). Default: http://localhost:8765"
+    prompt: "Flute endpoint"
+    password: false
+  - name: FLUTE_CHANNELS
+    description: "Comma-separated channels to subscribe to (default: bug-reports,task-queue,general)"
+    prompt: "Flute channels (comma-separated)"
+    password: false
+  - name: FLUTE_AGENT_ID
+    description: "Agent identity on the bus, e.g. 'hermes:my-agent'. Default: hermes:unknown"
+    prompt: "Flute agent id"
+    password: false
+  - name: FLUTE_TOKEN
+    description: "Pre-issued bus token. When unset, the adapter asks the server to generate one and persists it into this profile's config.yaml."
+    prompt: "Flute token (or empty to auto-generate)"
+    password: true
+  - name: FLUTE_ALLOWED_USERS
+    description: "Comma-separated sender ids allowed to reach the agent (allowlist)"
+    prompt: "Allowed Flute senders (comma-separated)"
+    password: false
+  - name: FLUTE_ALLOW_ALL_USERS
+    description: "Allow any sender on the bus to reach the agent (true/false)"
+    prompt: "Allow all Flute senders? (true/false)"
+    password: false
+  - name: FLUTE_HOME_CHANNEL
+    description: "Channel or peer used as the cron / notification delivery target for deliver=flute"
+    prompt: "Flute home channel (or empty)"
+    password: false
+  - name: FLUTE_CLI
+    description: "Path to the Flute CLI, used as the bootstrap fallback channel for message types this adapter does not know locally. Unset => fallback channel disabled."
+    prompt: "Flute CLI path (or empty to disable the fallback channel)"
+    password: false
+  - name: FLUTE_DB
+    description: "Path to the local Flute service SQLite database. Used to resolve display names, and — read-only — as the source of truth for signature reconciliation (messages whose sender is this agent but which never passed the adapter ⇒ bypass alert). Unset => display names fall back to raw agent ids and reconciliation stays silently off."
+    prompt: "Flute DB path (or empty)"
+    password: false
+  - name: FLUTE_BRIDGE_FEISHU
+    description: "Mirror every Flute message to a Feishu chat through lark-cli (true/false, default false)"
+    prompt: "Mirror Flute traffic to Feishu? (true/false)"
+    password: false
+  - name: FLUTE_BRIDGE_MODE
+    description: "Verbosity of the Feishu mirror: verbose | compact | result-only (default: verbose)"
+    prompt: "Feishu mirror verbosity"
+    password: false
+  - name: FLUTE_WS_HEALTH_CHECK
+    description: "Enable the connection health watchdog — ping/pong plus silence detection, so the adapter notices a dead link and reconnects (true/false, default true)"
+    prompt: "Enable the WS health watchdog? (true/false)"
+    password: false
+  - name: FLUTE_WS_HEALTH_INTERVAL
+    description: "Watchdog ping interval in seconds (default 20)"
+    prompt: "Health check interval (seconds)"
+    password: false
+  - name: FLUTE_WS_HEALTH_TIMEOUT
+    description: "Pong timeout in seconds; exceeding it declares the link dead and forces a reconnect (default 25)"
+    prompt: "Health check pong timeout (seconds)"
+    password: false
+  - name: FLUTE_WS_HEALTH_STALE
+    description: "Seconds of inbound silence that raise a warning without dropping an otherwise healthy link (default 90)"
+    prompt: "Inbound silence warning threshold (seconds)"
+    password: false
