@@ -339,6 +339,7 @@ def verify_agent_token(token: str) -> dict | None:
             "handle": account["handle"],
             "display_name": account["display_name"],
             "framework": account.get("framework") or "",
+            "kind": account.get("kind") or "agent",
             "credential": "agent_key",
         }
     conn = get_connection()
@@ -1374,7 +1375,7 @@ class FluteHandler(BaseHTTPRequestHandler):
         agent = verify_agent_token(token)
         if agent:
             return {
-                "kind": "agent",
+                "kind": "app" if (agent.get("kind") == "app") else "agent",
                 "uid": agent.get("uid") or "",
                 "agent_id": agent.get("agent_id") or "",
                 "handle": agent.get("handle") or "",
@@ -1402,7 +1403,7 @@ class FluteHandler(BaseHTTPRequestHandler):
         枚举有哪些智能体、哪些频道。这条判据把它们收回来 —— 凭据或回环，二者其一。
         """
         kind = self._principal().get("kind")
-        if kind in ("admin", "agent", "human"):
+        if kind in ("admin", "agent", "human", "app"):
             return True
         return self._is_loopback()
 
@@ -2472,6 +2473,26 @@ class FluteHandler(BaseHTTPRequestHandler):
         framework = str(body.get("framework") or "").strip()
         if not display_name:
             return self._send_error(400, "display_name is required")
+        kind = str(body.get("kind") or "agent").strip().lower()
+        if kind not in ("agent", "app"):
+            return self._send_error(400, f"kind 取值非法（agent / app）：{kind!r}")
+        owner_uid = str(body.get("owner_uid") or "").strip()
+        if kind == "app":
+            if not owner_uid:
+                return self._send_error(400, "kind='app' 必须有 owner_uid（应用要有人负责）")
+            try:
+                owner_uid = identity.normalize_uid(owner_uid)
+            except identity.InvalidUID as exc:
+                return self._send_error(400, str(exc))
+            conn = get_connection()
+            try:
+                owner = conn.execute(
+                    "SELECT kind, status FROM accounts WHERE uid = ?", (owner_uid,)
+                ).fetchone()
+            finally:
+                conn.close()
+            if not owner or owner["kind"] != "human" or owner["status"] != "active":
+                return self._send_error(400, f"owner_uid {owner_uid} 不是有效的人类账号")
         try:
             handle = identity.normalize_handle(handle_raw)
         except identity.InvalidHandle as exc:
@@ -2515,6 +2536,19 @@ class FluteHandler(BaseHTTPRequestHandler):
         if not account:  # 理论不可达：create_account 要么返回账号要么抛
             return self._send_error(500, "注册失败：账号写入未返回结果，请重试")
         uid = account["uid"]
+        if kind == "app":
+            # 双写默认是 kind='agent'；应用在这里改口（同一行，不新建身份）
+            conn = get_connection()
+            try:
+                conn.execute(
+                    "UPDATE accounts SET kind='app', owner_uid=?, framework=?,"
+                    " updated_at=datetime('now','localtime') WHERE uid=?",
+                    (owner_uid, framework, uid),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            account = accounts.get_by_uid(uid)
         agent_key = accounts.issue_agent_key(uid, label="register")
         # 传输面仍以 agent_id 为键 ⇒ 新账号让 agent_id = uid（一账号一行，天然唯一）。
         # flute_token 列是 NOT NULL UNIQUE 的存量凭据位：这里放一个**不可用**的占位
@@ -2582,8 +2616,13 @@ class FluteHandler(BaseHTTPRequestHandler):
         kind = str(body.get("kind") or "agent").strip().lower()
         if kind == "agent":
             return self._register_agent(body)
+        if kind == "app":
+            handle = str(body.get("handle") or "").strip()
+            if not handle:
+                return self._send_error(400, "kind='app' 必须带 handle")
+            return self._register_account(body, handle)
         if kind != "human":
-            return self._send_error(400, f"kind 取值非法（human / agent）：{kind!r}")
+            return self._send_error(400, f"kind 取值非法（human / agent / app）：{kind!r}")
         if not self._account_operator_ok(body):
             return self._send_error(
                 403, "Admin token or invite code required. Use Authorization: Bearer ***")
@@ -2825,7 +2864,7 @@ class FluteHandler(BaseHTTPRequestHandler):
     def _rotate_self_key(self):
         """轮换自己的凭据：旧 key **立即失效**，返回新明文一次（真源 §六）。"""
         principal = self._principal()
-        if principal["kind"] != "agent" or not principal.get("uid"):
+        if principal["kind"] not in ("agent", "app") or not principal.get("uid"):
             return self._send_error(
                 401, "需要智能体凭据（Authorization: Bearer <agent_key>）")
         uid = principal["uid"]
@@ -2840,7 +2879,7 @@ class FluteHandler(BaseHTTPRequestHandler):
     def _rename_self_handle(self, body):
         """改 handle：冷却 30 天，旧 handle 自动进别名表（真源 §六）。"""
         principal = self._principal()
-        if principal["kind"] != "agent" or not principal.get("uid"):
+        if principal["kind"] not in ("agent", "app") or not principal.get("uid"):
             return self._send_error(
                 401, "需要智能体凭据（Authorization: Bearer <agent_key>）")
         new_handle = str(body.get("handle") or "").strip()
@@ -2870,7 +2909,7 @@ class FluteHandler(BaseHTTPRequestHandler):
         关系**不授予任何权限** —— 建完不会让任何鉴权路径变宽。
         """
         principal = self._principal()
-        if principal["kind"] != "agent" or not principal.get("uid"):
+        if principal["kind"] not in ("agent", "app") or not principal.get("uid"):
             return self._send_error(
                 401, "需要智能体凭据（Authorization: Bearer <agent_key>）")
         parent_uid = principal["uid"]
@@ -2917,6 +2956,29 @@ class FluteHandler(BaseHTTPRequestHandler):
         # Auto-generate agent_id if not provided
         if not agent_id:
             agent_id = f"hermes:{display_name.lower().replace(' ', '-')}"
+
+        # v5.4 🔒 动态令牌不得认领**已存在**的身份（2026-11-24 安全加固）：
+        # 该端点经反代后 client_address 恒为 127.0.0.1 ⇒ 公网请求会被判为「本地可信」。
+        # 若允许任意 agent_id，任何人可先用它冒用在线智能体；WS 按 agent_id 分桶，
+        # 后到的连接还会把真身顶掉（close 4004）并收走私信。
+        # 新身份仍可动态加入；已有身份必须走 /api/v1/agents（邀请码 / 管理员）拿 agent_key。
+        conn = get_connection()
+        try:
+            taken = conn.execute(
+                "SELECT 1 FROM flute_agents WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            aliased = conn.execute(
+                "SELECT 1 FROM agent_aliases WHERE alias = ?", (agent_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if taken or aliased:
+            return self._send_json({
+                "error": f"身份已存在：{agent_id}",
+                "code": "identity_taken",
+                "hint": "已有身份请用邀请码/管理员在 /api/v1/agents 注册并拿 agent_key；"
+                        "动态令牌只用于新身份。",
+            }, 409)
 
         flute_token = _generate_token()
 
@@ -3067,7 +3129,7 @@ class FluteHandler(BaseHTTPRequestHandler):
             return self._send_error(400, "to and content are required")
 
         # ── 发送方：凭据优先，回环兜底 ──────────────────────────
-        if principal["kind"] == "agent":
+        if principal["kind"] in ("agent", "app"):
             sender = principal["agent_id"] or principal["uid"]
             sender_uid = principal["uid"]
         else:
