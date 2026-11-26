@@ -84,7 +84,7 @@
 #   FLUTE_UV_SHA256         该下载物的期望 SHA256（默认取 pin 表）
 #   FLUTE_UV_MIRROR         镜像基址：主源不可达时改用 <MIRROR>/<sha256>/<产物名>
 #   FLUTE_PYTHON            指定解释器（必须自报 Python 3.14.7；不符即报错退出）
-#   FLUTE_BUNDLE            指定牧笛内置包路径（默认找安装器旁的 dist/）
+#   FLUTE_BUNDLE            指定牧笛内置包路径（默认：安装器旁 dist/ → 检出 dist/ → 发布地址）
 #   SHEPHERD_HOME           牧羊人产地根（默认 $HOME/.shepherd）—— 只读它的 install.json
 #   FLUTE_DEPS_ONLINE=1     显式改走联网装依赖（默认先试本地 uv cache；
 #                           cache 不满足时**告知后**自动改走联网，不静默下载）
@@ -143,6 +143,8 @@ BUNDLE_UPSTREAM_TARGET="x86_64-unknown-linux-gnu"
 FLUTE_VERSION="0.1.0"
 #: 牧笛自身内置包的**发布摘要**（`scripts/bundle/bundle.sha256`；空 ⇒ 未发布 ⇒ 只做产物级校验）
 FLUTE_BUNDLE_PIN_SHA256=""
+# 发布地址（与内核的 https://shepherd-flow.io/dist 同一目录，文件名带 shepherd-flute- 前缀）
+FLUTE_BUNDLE_URL_BASE="${FLUTE_BUNDLE_URL_BASE:-https://shepherd-flow.io/dist}"
 #: 依赖装不上离线解析时**显式**改走联网（默认关：宁可失败，也不静默联网）
 FLUTE_DEPS_ONLINE="${FLUTE_DEPS_ONLINE:-0}"
 
@@ -487,7 +489,45 @@ flute_bundle_pin() {  # → 发布摘要（显式变量 > scripts/bundle/bundle.
   return 0
 }
 
-flute_bundle_candidate() {  # → 打印内置包路径（显式 > 安装器旁 dist/ > 检出 dist/）
+flute_bundle_remote() {  # 发布包：下载 + 摘要闸门；成功打印本地路径
+  local _name="shepherd-flute-bundle-${FLUTE_VERSION}-${BUNDLE_TARGET}.tar.zst"
+  local _url="${FLUTE_BUNDLE_URL_BASE%/}/$_name" _want="" _got="" _dst="" _r=""
+  _want="$(flute_bundle_pin)"
+  if [ -z "$_want" ]; then
+    printf '   ⚠️  发布地址的牧笛内置包没有 pinned 摘要 ⇒ 拒绝下载（不校验的产物不装）\n' >&2
+    printf '      ➜ 离线部署：在联网机 bash scripts/bundle/build.sh --pin，把产物与 .sha256 一起带过去\n' >&2
+    return 1
+  fi
+  if [ "${DRY_RUN:-0}" -eq 1 ]; then
+    printf '   ℹ️  [dry-run] 将下载牧笛内置包（pinned 摘要）: %s\n' "$_url" >&2
+    return 1
+  fi
+  mkdir -p "$FLUTE_HOME/tools/downloads" || return 1
+  _dst="$FLUTE_HOME/tools/downloads/$_name"
+  if [ -f "$_dst" ] && [ "$(uv_sha256 "$_dst")" = "$_want" ]; then
+    printf '%s\n' "$_dst"
+    return 0
+  fi
+  printf '   ⏳ 下载牧笛内置包（%s）… ' "$_url" >&2
+  if ! curl -LsSf "$_url" -o "$_dst.part" 2>>"$LOG"; then
+    rm -f "$_dst.part"
+    printf '✗\n' >&2
+    printf '   ➜ 下载失败：离线 / 内网环境请用 FLUTE_BUNDLE=<本地文件> 显式给出\n' >&2
+    return 1
+  fi
+  _got="$(uv_sha256 "$_dst.part")"
+  if [ "$_got" != "$_want" ]; then
+    rm -f "$_dst.part"
+    printf '✗\n' >&2
+    printf '   ⛔ 牧笛内置包摘要不符：实得 %s，pin 期望 %s\n' "${_got:-空}" "$_want" >&2
+    return 1
+  fi
+  mv -f "$_dst.part" "$_dst"
+  printf '✅\n' >&2
+  printf '%s\n' "$_dst"
+}
+
+flute_bundle_candidate() {  # → 打印内置包路径（显式 > 安装器旁 dist/ > 检出 dist/ > 发布地址）
   local _c="" _d=""
   if [ -n "${FLUTE_BUNDLE:-}" ]; then
     if [ -f "$FLUTE_BUNDLE" ]; then
@@ -499,9 +539,11 @@ flute_bundle_candidate() {  # → 打印内置包路径（显式 > 安装器旁 
   fi
   for _d in "$SCRIPT_DIR/dist" "$SCRIPT_DIR/../dist" "$SCRIPT_REPO/dist"; do
     [ -n "$_d" ] && [ -d "$_d" ] || continue
-    _c="$(ls -1t "$_d"/shepherd-flute-bundle-*-"$BUNDLE_TARGET".tar.zst 2>/dev/null | head -n 1)"
+    _c="$(ls -1t "$_d"/shepherd-flute-bundle-*"-$BUNDLE_TARGET".tar.zst 2>/dev/null | head -n 1)"
     if [ -n "$_c" ]; then printf '%s\n' "$_c"; return 0; fi
   done
+  # ④ 发布地址（与内核同构：必须有 pinned 摘要才下载）
+  _c="$(flute_bundle_remote)" && { printf '%s\n' "$_c"; return 0; }
   return 0
 }
 
