@@ -86,7 +86,8 @@
 #   FLUTE_PYTHON            指定解释器（必须自报 Python 3.14.7；不符即报错退出）
 #   FLUTE_BUNDLE            指定牧笛内置包路径（默认找安装器旁的 dist/）
 #   SHEPHERD_HOME           牧羊人产地根（默认 $HOME/.shepherd）—— 只读它的 install.json
-#   FLUTE_DEPS_ONLINE=1     显式改走联网装依赖（默认只用本地 uv cache 且 --offline）
+#   FLUTE_DEPS_ONLINE=1     显式改走联网装依赖（默认先试本地 uv cache；
+#                           cache 不满足时**告知后**自动改走联网，不静默下载）
 #   FLUTE_INSTALL_VERBOSE=1 不折叠子进程输出（CI / 排障）
 #
 # 退出码: 0 = 成功（doctor：无 FAIL）; 1 = 安装失败 / doctor 有 FAIL;
@@ -1473,10 +1474,23 @@ stage_dependencies() {
       fi
       printf '↷ cache 不满足，换下一个\n'
     done
+    if [ "$_ok" -ne 1 ] && [ "$FLUTE_DEPS_ONLINE" != "1" ]; then
+      # 离线优先是本意，但「cache 里没有这个版本」在首次安装时很常见（牧羊人的 cache
+      # 只为内核依赖预热过）。这里**明确告知后**改走联网，不是静默下载。
+      printf '   ⚠️  本地 uv cache 不满足 %s（首次安装常见）⇒ 自动改走联网安装\n' "$req" >&2
+      printf '   ⏳ 联网装依赖… '
+      if run_in_dir "$APP_DIR" "uv pip install -r requirements.txt" \
+          "$UV_CMD" pip install --quiet --python "$VENV_PY" -r "$req"; then
+        printf '✅\n'
+        _ok=1
+      else
+        printf '✗\n'
+      fi
+    fi
     if [ "$_ok" -ne 1 ]; then
-      printf '⛔ 离线依赖解析失败：%s 在可用的 uv cache 下装不上 —— 这是**刻意**失败（不静默联网）\n' "$req" >&2
-      printf '   ➜ 常见原因：cache 与 requirements.txt 漂移（改了依赖没重建内置包）\n' >&2
-      printf '   ➜ 修复：bash scripts/bundle/build.sh --pin 重建内置包；或显式联网：FLUTE_DEPS_ONLINE=1 重跑\n' >&2
+      printf '⛔ 离线依赖解析失败：%s 在可用的 uv cache 下装不上，联网也没成\n' "$req" >&2
+      printf '   ➜ 先确认网络可达 pypi.org；或显式联网重跑：FLUTE_DEPS_ONLINE=1\n' >&2
+      printf '   ➜ 离线部署：在联网机跑 bash scripts/bundle/build.sh --pin 重建内置包，再把 bundle 一起带过去\n' >&2
       printf '   日志: %s\n' "$LOG" >&2
       return 1
     fi
