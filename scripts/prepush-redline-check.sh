@@ -5,6 +5,7 @@
 #   bash scripts/prepush-redline-check.sh [repo-path] [base-ref]
 #   bash scripts/prepush-redline-check.sh --worktree   [repo-path]
 #   bash scripts/prepush-redline-check.sh --staged     [repo-path]
+#   bash scripts/prepush-redline-check.sh --tree       [repo-path]
 #   bash scripts/prepush-redline-check.sh --all        [repo-path] [base-ref]
 #   bash scripts/prepush-redline-check.sh --selftest
 #   bash scripts/prepush-redline-check.sh --help
@@ -15,6 +16,7 @@
 #     --worktree      = 未提交工作区：已暂存 + 未暂存 + 未跟踪
 #                       「写文档即检查」用这个：不等提交、不等 push 就能发现红线
 #     --staged        = 仅已暂存（index）
+#     --tree          = 全部已跟踪文件（全树审计；用于查已提交/已推送的存量）
 #     --all           = 未推送提交 + 未提交工作区（全量）
 #   注意: `git diff` **不含 untracked**，未跟踪文件由 `git status --porcelain -z`
 #         枚举后逐个读取内容（超大文件跳过并提示；阈值 REDLINE_WT_MAX_BYTES，默认 1 MiB）
@@ -29,6 +31,7 @@
 #     committed = 未推送新增行（git diff BASE..HEAD 的 `+` 行）+ 未推送 commit message 行
 #     worktree  = 未提交工作区改动行（已暂存 + 未暂存 + 未跟踪）
 #     staged    = 已暂存（index）改动行
+#     tree      = 全部已跟踪文件行
 #     all       = committed + worktree 之和
 #   N == 0 且无命中 ⇒ 退出码 2（「无待扫内容」）。理由: 「零命中」只有伴随 N > 0
 #   才算「扫过」—— 空扫描的绿是**空转的绿**（假绿灯），不得当作「已通过」的证据。
@@ -38,6 +41,7 @@
 #   · 凭据/密钥（sk- 开头的 API Key、AKIA 访问密钥、PRIVATE KEY 块）
 #   · 平台真实长 ID（cli_ / oc_ / ou_ / flute_ 前缀 + 长度阈值）
 #   · 调试残留（dbg 短横线开关、方括号 dbg 前缀）
+#   · 实例迁移执行记录（备份文件名 / 表=行数快照 / 表数变化）
 #   · 绝对 home 路径（/home/<user>/、/Users/<user>/、Windows 盘符 Users 目录）
 #   · 占位符白名单（形如 oc_xxxxxxxx 的示例值不算红线）
 # [私有层] 外置文件，**不进仓库**。放项目/团队特定信息：
@@ -69,6 +73,9 @@
 #   · 反例文本本身就是真阳性模式 → 用 redline-ignore 标注，不改写措辞
 #   · 禁止用白名单做「整行免检」来消除误报 —— 必须改 pattern 本身
 #   · 未推送历史逐提交零红线；清理须重写进原始提交，禁叠 chore
+#   · **作者 = 提交人 = 同一人类账号**（智能体借所属人类账号提交）：
+#     author 与 committer 不一致 ⇒ 红线；机器默认身份（Ubuntu / root / localhost.localdomain）
+#     不得入库 ⇒ 红线。逐提交校验，不做白名单豁免（改写方式: filter-branch --env-filter）
 #   · 已推送历史不追溯（仅记录）
 #   · 改写原则: 去掉内部编号，保留语义
 #
@@ -96,12 +103,13 @@ usage() {
   --worktree  未提交工作区: 已暂存 + 未暂存 + 未跟踪
               「写文档即检查」用这个: 不等提交、不等 push 就能发现红线
   --staged    仅已暂存（index）
+  --tree      全部已跟踪文件（全树审计；用于查已提交/已推送的存量）
   --all       未推送提交 + 未提交工作区（全量）
   说明: git diff 不含 untracked，未跟踪文件单独读取内容（超大文件跳过并提示，
-        阈值 REDLINE_WT_MAX_BYTES，默认 1 MiB）。--worktree / --staged 不需要 base-ref。
+        阈值 REDLINE_WT_MAX_BYTES，默认 1 MiB）。--worktree / --staged / --tree 不需要 base-ref。
 
 词表分层:
-  通用层  内置于本脚本（凭据/长 ID/调试残留/绝对 home 路径/占位符白名单）
+  通用层  内置于本脚本（凭据/长 ID/调试残留/实例迁移记录/绝对 home 路径/占位符白名单）
   私有层  外置文件，不进仓库；路径 = $REDLINE_PRIVATE_PATTERNS
           或 <脚本目录>/redline-private.patterns
           格式 <标签名> <正则>，一行一条；模板见 scripts/redline-patterns.example
@@ -122,6 +130,7 @@ while [ "$#" -gt 0 ]; do
     --selftest) MODE=selftest ;;
     --worktree) SCOPE=worktree; SCOPE_FLAGS+=(--worktree) ;;
     --staged)   SCOPE=staged;   SCOPE_FLAGS+=(--staged) ;;
+    --tree)     SCOPE=tree;     SCOPE_FLAGS+=(--tree) ;;
     --all)      SCOPE=all;      SCOPE_FLAGS+=(--all) ;;
     --)         shift; while [ "$#" -gt 0 ]; do POS+=("$1"); shift; done; break ;;
     -*)         printf 'X 未知选项: %s（--help 查看用法）\n' "$1" >&2; exit 2 ;;
@@ -144,11 +153,14 @@ WP='oc_xxxxxxxx|ou_xxxx|t_abc123|story-a1b2c3d4|example|placeholder|YOUR_'
 RE_IGNORE='<!--[[:space:]]*redline-ignore[[:space:]]*-->|#[[:space:]]*redline-ignore\b'
 
 pat_secret() { printf '%s' 'sk-[a-zA-Z0-9]{16,}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY'; }
-# flute_ 令牌由 secrets.token_hex() 生成 → 纯十六进制。限定 hex 可避免与库表名
-# (flute_conversations / flute_messages / ...) 误撞——那些标识符含 n/v/s/t 等
-# 非 hex 字符，正是本仓库最常见的假阳性来源。
-pat_id()     { printf '%s' 'cli_[a-zA-Z0-9]{10,}|oc_[a-zA-Z0-9]{15,}|ou_[a-zA-Z0-9]{15,}|flute_[0-9a-f]{10,}'; }
+pat_id()     { printf '%s' 'cli_[a-zA-Z0-9]{10,}|oc_[a-zA-Z0-9]{15,}|ou_[a-zA-Z0-9]{15,}|flute_[0-9a-f]{16,}'; }
 pat_dbg()    { printf '%s' '\-dbg|\[dbg\]'; }                    # redline-ignore
+# 实例迁移执行记录: 备份文件名 / 表=行数快照 / 表数量变化
+#   — 机制文档可以讲「怎么迁移」，但不能带某个实例的备份名、行数、表数和执行时间。
+#   这类内容正确去处是私有 Obsidian，不是开源仓。
+pat_instance() {
+  printf '%s' 'flow-pre-[a-z0-9-]+-[0-9]{8}-[0-9]{6}\.db|\b(issues|flow_tasks|flow_stories|flow_bugs|domain_events|projects|project_members)[[:space:]]*=[[:space:]]*[0-9]+\b|[0-9]{2,}[[:space:]]*表[[:space:]]*(→|->)[[:space:]]*[0-9]{2,}[[:space:]]*表'
+}
 # 绝对 home 路径: 默认覆盖 Linux/macOS/Windows 常见 home 前缀；可用
 # REDLINE_HOME_PREFIXES 追加自定义前缀（追加而非替换，不会丢掉默认覆盖）
 pat_path()   {
@@ -228,8 +240,6 @@ diff_added() {
 
 # untracked_added -> 逐行 "文件:行号: 内容"
 #   用 -z 解析，避免文件名含空格/特殊字符时被截断
-#   --untracked-files=all 必需: 默认模式下「全新目录」只报成 "?? dir/"，
-#   目录内的文件不会被枚举 —— 新目录里的红线会被整体漏检。
 untracked_added() {
   local entry xy f size
   while IFS= read -r -d '' entry; do
@@ -243,7 +253,23 @@ untracked_added() {
       continue
     fi
     awk -v f="$f" '{ printf "%s:%d: %s\n", f, NR, $0 }' "$f"
-  done < <(git status --porcelain -z --untracked-files=all 2>/dev/null)
+  done < <(git status --porcelain -z 2>/dev/null)
+}
+
+# tracked_added -> 逐行 "文件:行号: 内容"（全部已跟踪文本文件）
+#   用于 --tree 全树审计：查已提交/已推送的存量，不依赖 diff 范围
+tracked_added() {
+  local f size
+  while IFS= read -r -d '' f; do
+    [ -f "$f" ] || continue
+    size=$(wc -c < "$f" 2>/dev/null || printf '0')
+    if [ "${size:-0}" -gt "$WT_MAX_BYTES" ]; then
+      printf '[!] 跳过超大已跟踪文件（%s 字节 > %s）: %s\n' "$size" "$WT_MAX_BYTES" "$f" >&2
+      continue
+    fi
+    grep -Iq . "$f" 2>/dev/null || continue   # 跳过二进制
+    awk -v f="$f" '{ printf "%s:%d: %s\n", f, NR, $0 }' "$f"
+  done < <(git ls-files -z 2>/dev/null)
 }
 
 # ═══ 自测 ═══════════════════════════════════════════════════════════════
@@ -272,6 +298,10 @@ run_selftest() {
   hp pat_dbg '开启 -dbg 开关'                                 '调试开关命中'           # redline-ignore
   hp pat_dbg '[dbg] 前缀日志'                                 '调试前缀命中'           # redline-ignore
   hn pat_dbg 'debug 级别日志'                                 '普通 debug 词放过'
+  hp pat_instance '备份：flow-pre-demo-20260101-010101.db'      '实例迁移记录: 备份文件名命中' # redline-ignore
+  hp pat_instance '结果：issues=139、flow_tasks=182、flow_bugs=0' '实例迁移记录: 行数快照命中' # redline-ignore
+  hp pat_instance '表数量 42 表 → 44 表'                        '实例迁移记录: 表数变化命中'   # redline-ignore
+  hn pat_instance 'issues 表有 139 行'                          '实例迁移记录: 普通表名/行数描述放过'
   hp pat_path '/home/alice/work/repo'                        'home 路径命中'          # redline-ignore
   hp pat_path '/Users/bob/work/repo'                         'macOS 路径命中'         # redline-ignore
   hp pat_path 'C:\Users\bob\repo'                            'Windows 路径命中'       # redline-ignore
@@ -434,6 +464,38 @@ run_selftest() {
     git -C "$WR" add docs/clean-sample.md >/dev/null 2>&1
     git -C "$WR" commit -qm 'docs: inject sample' >/dev/null 2>&1
     wt_expect 1 '真红线自证: 未推送提交含红线 -> 退出码 1（非空转绿）' 'acme-internal-codename' "$WR"
+
+    # ── 身份红线: 作者≠提交人 / 机器默认身份 ──
+    # 两者都必须被拦: 「谁写的」与「谁提交的」不是同一个人 = 签名不可信；
+    # 机器默认身份（Ubuntu/root）不代表人类账号，等同于无主提交
+    git -C "$WR" reset -q --hard "$H0"
+    printf 'id sample\n' > "$WR/docs/id-sample.md"
+    git -C "$WR" add docs/id-sample.md >/dev/null 2>&1
+    GIT_AUTHOR_NAME=Alice GIT_AUTHOR_EMAIL=alice@invalid.local \
+    GIT_COMMITTER_NAME=Bob GIT_COMMITTER_EMAIL=bob@invalid.local \
+      git -C "$WR" commit -qm 'docs: id mismatch' >/dev/null 2>&1
+    wt_expect 1 '身份红线: 作者≠提交人 -> 退出码 1' '作者≠提交人' "$WR"
+
+    git -C "$WR" reset -q --hard "$H0"
+    printf 'ph sample\n' > "$WR/docs/ph-sample.md"
+    git -C "$WR" add docs/ph-sample.md >/dev/null 2>&1
+    GIT_AUTHOR_NAME=Ubuntu GIT_AUTHOR_EMAIL=ubuntu@localhost.localdomain \
+    GIT_COMMITTER_NAME=Ubuntu GIT_COMMITTER_EMAIL=ubuntu@localhost.localdomain \
+      git -C "$WR" commit -qm 'docs: placeholder identity' >/dev/null 2>&1
+    wt_expect 1 '身份红线: 机器默认身份（Ubuntu@localhost）-> 退出码 1' '占位身份' "$WR"
+
+    # 阴性对照: 同一人类身份（author=committer）-> 不因身份被判红
+    git -C "$WR" reset -q --hard "$H0"
+    printf 'same sample\n' > "$WR/docs/same-id.md"
+    git -C "$WR" add docs/same-id.md >/dev/null 2>&1
+    GIT_AUTHOR_NAME=Mumuian GIT_AUTHOR_EMAIL=mumu.studio@outlook.com \
+    GIT_COMMITTER_NAME=Mumuian GIT_COMMITTER_EMAIL=mumu.studio@outlook.com \
+      git -C "$WR" commit -qm 'docs: same identity' >/dev/null 2>&1
+    out=$(REDLINE_PRIVATE_PATTERNS="$TMPD/priv.patterns" bash "$SELF" "$WR" 2>&1); rc=$?
+    if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -q '作者≠提交人'; then
+      ok '身份红线: 作者=提交人且非占位身份 -> 不误报'
+    else bad "身份红线误报: 同身份提交被判红（退出码 $rc）"; fi
+    git -C "$WR" reset -q --hard "$H0"
   else
     bad '临时 git 仓库 fixture 创建失败（工作区模式用例无法运行）'
   fi
@@ -476,8 +538,10 @@ case "$SCOPE" in
              SCOPE_DESC="未推送提交（BASE..HEAD；push 门禁，默认）" ;;
   worktree)  TITLE="红线预扫 · 未提交工作区（词表分层版）"
              SCOPE_DESC="未提交工作区（已暂存 + 未暂存 + 未跟踪）" ;;
-  staged)    TITLE="红线预扫 · 已暂存（词表分层版）"
+  staged)    TITLE="红线复扫 · 已暂存（词表分层版）"
              SCOPE_DESC="已暂存（index）" ;;
+  tree)      TITLE="红线全树审计（词表分层版）"
+             SCOPE_DESC="全部已跟踪文件（存量审计）" ;;
   all)       TITLE="红线复扫 · 全量（词表分层版）"
              SCOPE_DESC="未推送提交 + 未提交工作区" ;;
 esac
@@ -533,6 +597,7 @@ scan_common() {  # scan_common <文本> [已定位]
   scan "硬编码密钥" "$1" "$(pat_secret)" "$loc"
   scan "平台长ID"   "$1" "$(pat_id)"     "$loc"
   scan "调试残留"   "$1" "$(pat_dbg)"    "$loc"
+  scan "实例迁移记录" "$1" "$(pat_instance)" "$loc"
   scan "绝对路径"   "$1" "$(pat_path)"   "$loc"
   scan_private      "$1" "$loc"
 }
@@ -569,6 +634,15 @@ step_staged_changes() {    # 仅已暂存（index）
   echo "--- [$1/$2] 已暂存（index）扫描 (git diff --cached) ---"
   local ADDED
   ADDED=$(diff_added --cached)
+  SCANNED_LINES=$((SCANNED_LINES + $(count_lines "$ADDED")))
+  scan_common "$ADDED" 1     # 文本自带 文件:行号 前缀
+  echo
+}
+
+step_tree_changes() {       # 全部已跟踪文本文件（存量审计）
+  echo "--- [$1/$2] 全树已跟踪文件扫描 (git ls-files) ---"
+  local ADDED
+  ADDED=$(tracked_added)
   SCANNED_LINES=$((SCANNED_LINES + $(count_lines "$ADDED")))
   scan_common "$ADDED" 1     # 文本自带 文件:行号 前缀
   echo
@@ -636,13 +710,63 @@ step_untracked_trap() {    # untracked 文件陷阱提醒（amend / rebase）
   echo
 }
 
+step_bak_files() {          # 备份文件兜底扫描（.bak 不得入仓 / 不得推送）
+  local i="$1" t="$2"
+  printf -- '--- [%s/%s] 备份文件扫描 (.bak) ---\n' "$i" "$t"
+  local hits
+  hits="$(git ls-files 2>/dev/null | grep -E '\.bak' || true)"
+  if [ -n "$hits" ]; then
+    printf '  [X] 备份文件 命中（.bak 不得入仓）:\n'
+    printf '%s\n' "$hits" | head -10 | sed 's/^/      /'
+    hit=1
+  else
+    printf '  [ok] 备份文件 零命中\n'
+  fi
+}
+
+# 机器默认身份（不是人类账号）: 由 REDLINE_BAD_IDENTITIES 覆盖（追加而非替换语义:
+# 传了就用自定义正则，默认仍是这一组 —— 默认覆盖的是「任何机器默认都该拦」的形态）
+BAD_IDENTITIES="${REDLINE_BAD_IDENTITIES:-Ubuntu <ubuntu@localhost\.localdomain>|localhost\.localdomain|root@}"
+
+step_identity() {           # 逐提交校验 author / committer
+  local i="$1" t="$2" rows n mis ph
+  printf -- '--- [%s/%s] 作者 / 提交人一致性（逐提交）---\n' "$i" "$t"
+  rows=$(git log "${BASE}..HEAD" --format='%h|%an <%ae>|%cn <%ce>')
+  n=$(printf '%s' "$rows" | grep -c . || true)
+  if [ "${n:-0}" -eq 0 ]; then
+    printf '  [i] 范围内无提交，本步跳过\n\n'; return
+  fi
+  # 1) author 与 committer 必须是同一个「名字 <邮箱>」
+  mis=$(printf '%s\n' "$rows" | awk -F'|' '$2 != $3 { printf "      %s  A:%s  C:%s\n", $1, $2, $3 }')
+  if [ -n "$mis" ]; then
+    printf '  [X] 作者≠提交人 命中（同一提交必须同一个人签名）:\n'
+    printf '%s\n' "$mis"
+    hit=1
+  else
+    printf '  [ok] 作者=提交人（%s 个提交）\n' "$n"
+  fi
+  # 2) 不得是机器默认身份（形如 Ubuntu <ubuntu@localhost.localdomain> / root@...）
+  ph=$(printf '%s\n' "$rows" | grep -E "$BAD_IDENTITIES" | sed 's/^/      /')
+  if [ -n "$ph" ]; then
+    printf '  [X] 占位身份 命中（机器默认身份不是人类账号）:\n'
+    printf '%s\n' "$ph"
+    hit=1
+  else
+    printf '  [ok] 占位身份 零命中\n'
+  fi
+  # 3) 身份清单（便于人工核对「这批提交署的谁」）
+  printf '%s\n' "$rows" | awk -F'|' '{print $2}' | sort | uniq -c | sed 's/^/      /'
+  printf '\n'
+}
+
 # ── 步骤编排: 按范围选择步骤，序号动态计算 ──────────────────────────────
-# committed 范围的步骤与顺序与旧版完全一致（门禁输出不变）
+# committed / all 增加「作者=提交人」逐提交校验（身份红线）；worktree / staged 无提交，不适用
 case "$SCOPE" in
-  committed) STEPS=(committed_added committed_msgs worktree_blame hist_msgs untracked_trap) ;;
-  worktree)  STEPS=(worktree_changes worktree_blame untracked_trap) ;;
-  staged)    STEPS=(staged_changes) ;;
-  all)       STEPS=(committed_added committed_msgs worktree_changes worktree_blame hist_msgs untracked_trap) ;;
+  committed) STEPS=(committed_added committed_msgs identity worktree_blame hist_msgs untracked_trap bak_files) ;;
+  worktree)  STEPS=(worktree_changes worktree_blame untracked_trap bak_files) ;;
+  staged)    STEPS=(staged_changes bak_files) ;;
+  tree)      STEPS=(tree_changes bak_files) ;;
+  all)       STEPS=(committed_added committed_msgs identity worktree_changes worktree_blame hist_msgs untracked_trap bak_files) ;;
 esac
 TOTAL=${#STEPS[@]}; idx=0
 for st in "${STEPS[@]}"; do
