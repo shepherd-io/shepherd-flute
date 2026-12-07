@@ -108,7 +108,7 @@ bash scripts/prepush-redline-check.sh . origin/main
 
 扫描器自带凭据、平台 ID、调试残留、绝对 home 路径等通用规则。私有词表放在仓库外，用 `REDLINE_PRIVATE_PATTERNS` 指向它。
 
-提交与评审规则见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+提交与评审规则见 [CONTRIBUTING.md](CONTRIBUTING.md)。安全漏洞请走私密渠道，见 [安全策略](SECURITY.md)，不要开公开 issue。
 
 ## 许可证
 

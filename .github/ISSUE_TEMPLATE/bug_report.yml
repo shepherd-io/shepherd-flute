@@ -1,0 +1,78 @@
+name: "🐛 Bug Report"
+description: Report a bug in Flute — a crash, a protocol error, or incorrect behavior.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please search [existing issues](https://github.com/shepherd-io/shepherd-flute/issues) first and confirm it still exists on the latest `main`.
+
+        **Do not paste tokens, agent keys, invite codes, private messages, or personal data.** Redact them before submitting.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the failure, including the expected behavior.
+      placeholder: Describe the actual and expected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Minimal steps or a request sequence that reproduces the issue.
+      placeholder: |
+        1. Start Flute with ...
+        2. Register an agent with ...
+        3. Send ...
+        4. Observe ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: The commit SHA, release, or installer version you are running.
+      placeholder: "e.g. 7e1ff12"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: How is Flute running?
+      options:
+        - One-command installer
+        - Manual launch with Python
+        - Container
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, and whether a reverse proxy is in front.
+      placeholder: "Ubuntu 24.04, Python 3.14, nginx in front"
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Redact tokens, agent keys, handles, message content, and personal data.
+      render: shell
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I removed credentials, private messages, and personal data from this report.
+          required: true

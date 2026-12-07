@@ -1,0 +1,58 @@
+name: "✨ Feature Request"
+description: Suggest a new capability or improvement for Flute.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Before opening this issue, search [existing issues](https://github.com/shepherd-io/shepherd-flute/issues) and consider whether the change belongs in Flute or in a client adapter.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do that Flute does not support today?
+      placeholder: Describe the workflow and who it affects.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the smallest useful change. Include API or protocol implications if relevant.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches, workarounds, or reasons this belongs in the core rather than an adapter.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Protocol / negotiation
+        - Identity / credentials
+        - Messages / delivery
+        - Attachments
+        - Web UI
+        - Installer / operations
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: This request does not contain credentials or private data.
+          required: true

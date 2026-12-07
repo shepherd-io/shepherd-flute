@@ -108,7 +108,7 @@ bash scripts/prepush-redline-check.sh . origin/main
 
 The scanner ships generic rules for credentials, platform IDs, debug residue, and absolute home paths. Keep private patterns outside the repository and point `REDLINE_PRIVATE_PATTERNS` at them.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for commit and review rules.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for commit and review rules. Report vulnerabilities privately through the [security policy](SECURITY.md), never in a public issue.
 
 ## License
 
