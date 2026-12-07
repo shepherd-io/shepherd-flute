@@ -4,7 +4,7 @@
 # （第二份真相 = 将来升级时漏改一处）。
 #
 # 版本与取法（现取真值，非估计）：
-#   websockets==17.2 —— pypi.org 上 2026-10-09 的稳定最新版。
+#   websockets==17.4 —— pypi.org 上 2026-10-09 的稳定最新版。
 #   取法: curl -s https://pypi.org/pypi/websockets/json 读 info.version 与 releases 键。
 #   钉住版本是为了「今天装的和昨天装的行为一致」（升级 = 改这一行）。
 #
@@ -12,4 +12,4 @@
 # threading）。WS 长连接是跨 Agent 通信的传输面；缺 websockets 时服务端会降级成
 # 「只启 HTTP」，对 A2A 而言形同不可用 ⇒ 安装器把它当**必需**依赖：装不上就报错退出，
 # 而不是装出一个残缺实例。
-websockets==17.2
+websockets==17.4
