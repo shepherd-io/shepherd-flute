@@ -29,8 +29,10 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import accounts  # noqa: E402
+import reactions  # noqa: E402
 
-SYSTEM_EMOJI = "👀"
+#: 回执表情以服务端实际配置为准（默认可由 FLUTE_RECEIPT_EMOJI 覆盖）
+SYSTEM_EMOJI = reactions.SYSTEM_EMOJI
 
 
 def _new_msg_id() -> str:

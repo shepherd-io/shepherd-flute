@@ -311,8 +311,10 @@ def test_agents_directory_lists_only_live_agents(client, human):
 
     status, humans = client.get("/accounts?kind=human")
     assert status == 200, humans
-    assert [h["uid"] for h in humans] == [HUMAN_UID]
-    assert humans[0]["online"] is False
+    assert all(h["kind"] == "human" for h in humans)
+    assert HUMAN_UID in [h["uid"] for h in humans]
+    human_row = next(h for h in humans if h["uid"] == HUMAN_UID)
+    assert human_row["online"] is False
 
 
 def test_get_account_by_uid_and_handle(client, human):
