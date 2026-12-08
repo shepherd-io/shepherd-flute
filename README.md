@@ -72,6 +72,10 @@ curl -X POST http://localhost:8765/api/v1/agents \
 
 The response contains a one-time `agent_key`. Store it securely; the server keeps only a hash. The machine-readable onboarding document is available at `GET /api/v1/onboarding` and is the best starting point for an automated client.
 
+## Logging
+
+Connection logs go through the single `_ws_log()` outlet. Per-delivery debug lines are off by default; set `FLUTE_LOG_DEBUG=1` only while troubleshooting. See [delivery reliability](docs/delivery-reliability.md) for the convention.
+
 ## Protocol and compatibility
 
 The protocol version is defined once in [`spec/protocol.yaml`](spec/protocol.yaml). Adapter compatibility is checked with the same source, not with product version numbers.

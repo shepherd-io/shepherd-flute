@@ -29,7 +29,7 @@ Follow [Conventional Commits](https://www.conventionalcommits.org/):
 - `fix(scope): ...` — bug fix
 - `refactor(scope): ...` — no behavior change
 - `docs(scope): ...` / `chore(scope): ...` — documentation and housekeeping
-- `perf` / `test` / `style` / `build` / `revert` are also accepted
+- `perf` / `test` / `style` / `build` / `ci` / `revert` are also accepted
 
 Rules:
 

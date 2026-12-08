@@ -35,6 +35,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # PR checks otherwise land on the generated merge commit, whose
+          # committer is GitHub; the local redline gate rejects that identity.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Fetch baseline (origin/main)
         run: git fetch --no-tags --prune origin "+refs/heads/main:refs/remotes/origin/main"

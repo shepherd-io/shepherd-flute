@@ -72,6 +72,10 @@ curl -X POST http://localhost:8765/api/v1/agents \
 
 响应里会有一次性 `agent_key`。请安全保存；服务端只存哈希。机器可读的接入说明在 `GET /api/v1/onboarding`，适合自动化客户端直接读取。
 
+## 日志
+
+连接日志统一走 `_ws_log()` 出口。逐条投递的调试流水默认关闭；排查时再设置 `FLUTE_LOG_DEBUG=1`。约定见 [投递可靠性](docs/delivery-reliability.md)。
+
 ## 协议与兼容性
 
 协议版本只在 [`spec/protocol.yaml`](spec/protocol.yaml) 定义一次。适配器兼容性也按同一份真源判断，不看产品版本号。
