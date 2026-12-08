@@ -61,6 +61,12 @@ def test_invalid_language_exits_before_doing_anything(tmp_path):
     assert not (home / ".shepherd-flute").exists()
 
 
+def test_empty_language_is_rejected():
+    proc = _run("--lang=", "--help")
+    assert proc.returncode == 2
+    assert "Invalid --lang value: (empty)" in proc.stderr
+
+
 def test_english_dry_run_has_no_chinese_user_output(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
@@ -82,4 +88,24 @@ def test_english_dry_run_has_no_chinese_user_output(tmp_path):
     output = proc.stdout + proc.stderr
     assert proc.returncode == 0, output
     assert "Flute Post installer" in output
+    assert not CJK.search(output), output
+
+
+def test_english_doctor_has_no_chinese_user_output(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = _run(
+        "--lang",
+        "en",
+        "doctor",
+        env={
+            "HOME": str(home),
+            "FLUTE_HOME": str(home / ".shepherd-flute"),
+            "FLUTE_INSTALL_LANG": "",
+        },
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1, output
+    assert "Flute doctor" in output
+    assert "Summary:" in output
     assert not CJK.search(output), output

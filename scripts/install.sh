@@ -594,7 +594,7 @@ json_top_field() {  # <file> <key> → 顶层字符串值（缺失 ⇒ 空）
 # SHEPHERD_CACHE；失败 ⇒ 1，把**原因**留在 SHEPHERD_WHY（后续日志如实说明，不静默跳过）。
 SHEPHERD_PY=""; SHEPHERD_UV=""; SHEPHERD_CACHE=""; SHEPHERD_WHY=""; SHEPHERD_WHY_EN=""
 shepherd_probe() {
-  SHEPHERD_PY=""; SHEPHERD_UV=""; SHEPHERD_CACHE=""; SHEPHERD_WHY=""; SHEPHERD_WHY_EN=""; SHEPHERD_WHY_EN=""
+  SHEPHERD_PY=""; SHEPHERD_UV=""; SHEPHERD_CACHE=""; SHEPHERD_WHY=""; SHEPHERD_WHY_EN=""
   if [ ! -f "$SHEPHERD_INSTALL_JSON" ]; then
     SHEPHERD_WHY="$SHEPHERD_INSTALL_JSON 不存在"
     SHEPHERD_WHY_EN="$SHEPHERD_INSTALL_JSON does not exist"
@@ -935,7 +935,14 @@ lang_default() { INSTALL_LANG="zh"; }
 
 lang_validate() {
   case "${INSTALL_LANG:-}" in
-    ''|zh|en) return 0 ;;
+    '')
+      if [ "${INSTALL_LANG_EXPLICIT:-0}" -eq 1 ]; then
+        printf 'Invalid --lang value: (empty) (expected zh or en)\n' >&2
+        exit 2
+      fi
+      return 0
+      ;;
+    zh|en) return 0 ;;
     *) printf 'Invalid --lang value: %s (expected zh or en)\n' "$INSTALL_LANG" >&2; exit 2 ;;
   esac
 }
@@ -1298,80 +1305,112 @@ DOCTOR_WARNS=0
 #: active 时缺席才算 FAIL —— 否则同一段输出会自相矛盾（[skip] 运行态检查 + [FAIL] 服务在跑却缺令牌）。
 DOCTOR_LIVE=1
 
-doctor_ok()   { printf '[OK]   %s — %s\n' "$1" "$2"; }
+doctor_ok() {
+  local zh_label="$1" zh_detail="$2" en_label="${3:-}" en_detail="${4:-}"
+  if [ "${INSTALL_LANG:-zh}" = "en" ]; then
+    printf '[OK]   %s — %s\n' "${en_label:-$zh_label}" "${en_detail:-$zh_detail}"
+  else
+    printf '[OK]   %s — %s\n' "$zh_label" "$zh_detail"
+  fi
+}
 doctor_warn() {
   DOCTOR_WARNS=$((DOCTOR_WARNS + 1))
-  printf '[WARN] %s — %s\n' "$1" "$2"
-  [ -n "${3:-}" ] && printf '       修复: %s\n' "$3"
+  local zh_label="$1" zh_detail="$2" fix="${3:-}" en_label="${4:-}" en_detail="${5:-}"
+  if [ "${INSTALL_LANG:-zh}" = "en" ]; then
+    printf '[WARN] %s — %s\n' "${en_label:-$zh_label}" "${en_detail:-$zh_detail}"
+    [ -n "$fix" ] && printf '       Fix: %s\n' "$fix"
+  else
+    printf '[WARN] %s — %s\n' "$zh_label" "$zh_detail"
+    [ -n "$fix" ] && printf '       修复: %s\n' "$fix"
+  fi
   return 0
 }
 doctor_fail() {
   DOCTOR_FAILS=$((DOCTOR_FAILS + 1))
-  printf '[FAIL] %s — %s\n' "$1" "$2"
-  [ -n "${3:-}" ] && printf '       修复: %s\n' "$3"
+  local zh_label="$1" zh_detail="$2" fix="${3:-}" en_label="${4:-}" en_detail="${5:-}"
+  if [ "${INSTALL_LANG:-zh}" = "en" ]; then
+    printf '[FAIL] %s — %s\n' "${en_label:-$zh_label}" "${en_detail:-$zh_detail}"
+    [ -n "$fix" ] && printf '       Fix: %s\n' "$fix"
+  else
+    printf '[FAIL] %s — %s\n' "$zh_label" "$zh_detail"
+    [ -n "$fix" ] && printf '       修复: %s\n' "$fix"
+  fi
   return 0
 }
 
 check_checkout() {
   if [ -f "$APP_DIR/server.py" ] && [ -f "$APP_DIR/db.py" ]; then
-    doctor_ok "检出" "$APP_DIR（server.py + db.py 在位）"
+    doctor_ok "检出" "$APP_DIR（server.py + db.py 在位）" \
+      "checkout" "$APP_DIR (server.py + db.py present)"
   else
     doctor_fail "检出" "缺 server.py / db.py: $APP_DIR" \
-      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'"
+      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'" \
+      "checkout" "missing server.py / db.py: $APP_DIR"
   fi
 }
 
 check_interpreter() {
   if [ ! -x "$VENV_PY" ]; then
     doctor_fail "解释器" "不可执行: $VENV_PY" \
-      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'"
+      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'" \
+      "interpreter" "not executable: $VENV_PY"
     return 0
   fi
   local _v=""
   _v="$(py_pin_version_of "$VENV_PY")"
   if [ "$_v" = "$PY_PIN_VERSION" ]; then
-    doctor_ok "解释器" "$VENV_PY（Python $_v）"
+    doctor_ok "解释器" "$VENV_PY（Python $_v）" \
+      "interpreter" "$VENV_PY (Python $_v)"
   else
     doctor_fail "解释器" "自报「${_v:-取不到版本}」≠ pin Python $PY_PIN_VERSION（实例与声明不符）" \
-      "rm -rf '$APP_DIR/.venv' 后重跑 bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'"
+      "rm -rf '$APP_DIR/.venv' 后重跑 bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'" \
+      "interpreter" "reports \"${_v:-unknown}\" != pinned Python $PY_PIN_VERSION (instance does not match declaration)"
   fi
 }
 
 check_deps() {
   if [ ! -x "$VENV_PY" ]; then
     doctor_fail "运行期依赖" "解释器缺失 ⇒ 无法判断 websockets" \
-      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'"
+      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'" \
+      "runtime deps" "interpreter missing => cannot inspect websockets"
     return 0
   fi
   local ver=""
   ver="$("$VENV_PY" -c 'import websockets; print(websockets.__version__)' 2>/dev/null || true)"
   if [ -n "$ver" ]; then
-    doctor_ok "运行期依赖" "websockets $ver（WS 长连接可用）"
+    doctor_ok "运行期依赖" "websockets $ver（WS 长连接可用）" \
+      "runtime deps" "websockets $ver (WS long connection available)"
   else
     doctor_fail "运行期依赖" "解释器里 import websockets 失败 —— 服务端会降级成「只启 HTTP」" \
-      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'"
+      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'" \
+      "runtime deps" "import websockets failed; the server will degrade to HTTP only"
   fi
 }
 
 check_data() {
   if [ ! -d "$DATA_DIR" ]; then
     doctor_fail "数据目录" "不存在: $DATA_DIR" \
-      "bash '$SCRIPT_DIR/install.sh' --data-dir '$DATA_DIR'"
+      "bash '$SCRIPT_DIR/install.sh' --data-dir '$DATA_DIR'" \
+      "data dir" "does not exist: $DATA_DIR"
     return 0
   fi
   if [ ! -w "$DATA_DIR" ]; then
-    doctor_fail "数据目录" "不可写: $DATA_DIR" "chmod u+w '$DATA_DIR'"
+    doctor_fail "数据目录" "不可写: $DATA_DIR" "chmod u+w '$DATA_DIR'" \
+      "data dir" "not writable: $DATA_DIR"
     return 0
   fi
   if [ -f "$DATA_DIR/flute.db" ]; then
     if [ -w "$DATA_DIR/flute.db" ]; then
-      doctor_ok "数据目录" "$DATA_DIR（flute.db 在位且可写）"
+      doctor_ok "数据目录" "$DATA_DIR（flute.db 在位且可写）" \
+        "data dir" "$DATA_DIR (flute.db present and writable)"
     else
-      doctor_fail "数据目录" "flute.db 可写位缺失: $DATA_DIR/flute.db" "chmod u+w '$DATA_DIR/flute.db'"
+      doctor_fail "数据目录" "flute.db 可写位缺失: $DATA_DIR/flute.db" "chmod u+w '$DATA_DIR/flute.db'" \
+        "data dir" "flute.db is not writable: $DATA_DIR/flute.db"
     fi
   else
     doctor_warn "数据目录" "$DATA_DIR 可写，但尚无 flute.db（服务端首次启动时创建）" \
-      "systemctl --user start $UNIT_NAME.service"
+      "systemctl --user start $UNIT_NAME.service" \
+      "data dir" "$DATA_DIR is writable, but flute.db is absent (created on first server start)"
   fi
 }
 
@@ -1382,29 +1421,38 @@ check_token() {
     # 不是独立缺陷。判据（缺一不可）：运行态检查**确实执行** 且 本单元 active，
     # 缺席才算 FAIL；本轮不跑运行态检查 ⇒ skip，「还没起过」⇒ WARN，都不报 FAIL。
     if [ "$DOCTOR_LIVE" -eq 0 ]; then
-      printf '[skip] 管理令牌 — 缺 %s（本轮未启动服务：--no-enable ⇒ 服务端首启时生成）\n' "$f"
+      if [ "${INSTALL_LANG:-zh}" = "en" ]; then
+        printf '[skip] admin token — missing %s (service not started this run: --no-enable; generated on first server start)\n' "$f"
+      else
+        printf '[skip] 管理令牌 — 缺 %s（本轮未启动服务：--no-enable ⇒ 服务端首启时生成）\n' "$f"
+      fi
     elif unit_is_active; then
       doctor_fail "管理令牌" "服务在跑却缺 $f（服务端启动时该生成它）" \
-        "journalctl --user -u $UNIT_NAME.service -n 50 --no-pager"
+        "journalctl --user -u $UNIT_NAME.service -n 50 --no-pager" \
+        "admin token" "service is running but $f is missing (the server should create it on startup)"
     else
       doctor_warn "管理令牌" "缺 $f（服务端**首次启动**时生成；本实例还没起过）" \
-        "systemctl --user start $UNIT_NAME.service"
+        "systemctl --user start $UNIT_NAME.service" \
+        "admin token" "missing $f (created on the server's first start; this instance has not started yet)"
     fi
     return 0
   fi
   local mode=""
   mode="$(stat -c '%a' "$f" 2>/dev/null || stat -f '%Lp' "$f" 2>/dev/null || true)"
   if [ "$mode" = "600" ]; then
-    doctor_ok "管理令牌" ".admin_token 在位，权限 0600（内容不打印）"
+    doctor_ok "管理令牌" ".admin_token 在位，权限 0600（内容不打印）" \
+      "admin token" ".admin_token present, mode 0600 (contents not printed)"
   else
-    doctor_warn "管理令牌" ".admin_token 在位但权限为 ${mode:-未知}（期望 600）" "chmod 600 '$f'"
+    doctor_warn "管理令牌" ".admin_token 在位但权限为 ${mode:-未知}（期望 600）" "chmod 600 '$f'" \
+      "admin token" ".admin_token present but mode is ${mode:-unknown} (expected 600)"
   fi
 }
 
 check_unit() {
   if [ ! -f "$UNIT_FILE" ]; then
     doctor_fail "服务单元" "缺 $UNIT_FILE" \
-      "bash '$SCRIPT_DIR/install.sh' --unit-name '$UNIT_NAME' --unit-dir '$UNIT_DIR'"
+      "bash '$SCRIPT_DIR/install.sh' --unit-name '$UNIT_NAME' --unit-dir '$UNIT_DIR'" \
+      "service unit" "missing $UNIT_FILE"
     return 0
   fi
   if command -v systemd-analyze >/dev/null 2>&1; then
@@ -1412,24 +1460,29 @@ check_unit() {
     bad="$(systemd-analyze verify "$UNIT_FILE" 2>&1 | grep -F "$UNIT_FILE" || true)"
     if [ -n "$bad" ]; then
       doctor_fail "服务单元" "systemd-analyze 对本单元有告警" \
-        "systemd-analyze verify '$UNIT_FILE'"
+        "systemd-analyze verify '$UNIT_FILE'" \
+        "service unit" "systemd-analyze reported warnings for this unit"
       return 0
     fi
   fi
-  doctor_ok "服务单元" "$UNIT_FILE（systemd 静态校验无本单元告警）"
+  doctor_ok "服务单元" "$UNIT_FILE（systemd 静态校验无本单元告警）" \
+    "service unit" "$UNIT_FILE (systemd static check reports no warnings for this unit)"
 }
 
 check_service() {
   if ! systemctl_available; then
     doctor_warn "服务状态" "无用户级 systemd ⇒ 服务不会常驻（其余可用）" \
-      "在有用户级 systemd 的机器上重跑安装器"
+      "在有用户级 systemd 的机器上重跑安装器" \
+      "service" "no user-level systemd => the service will not persist (the rest works)"
     return 0
   fi
   if unit_is_active; then
-    doctor_ok "服务状态" "$UNIT_NAME.service = active"
+    doctor_ok "服务状态" "$UNIT_NAME.service = active" \
+      "service" "$UNIT_NAME.service = active"
   else
     doctor_fail "服务状态" "$UNIT_NAME.service 未在跑" \
-      "systemctl --user start $UNIT_NAME.service"
+      "systemctl --user start $UNIT_NAME.service" \
+      "service" "$UNIT_NAME.service is not running"
   fi
 }
 
@@ -1437,10 +1490,12 @@ check_port() {
   local ph=""
   ph="$(probe_host "$HOST")"
   if tcp_probe "$ph" "$PORT"; then
-    doctor_ok "端口连通" "$ph:$PORT（HTTP；WS 期望 $WS_PORT）"
+    doctor_ok "端口连通" "$ph:$PORT（HTTP；WS 期望 $WS_PORT）" \
+      "port" "$ph:$PORT (HTTP; WS expected on $WS_PORT)"
   else
     doctor_fail "端口连通" "$ph:$PORT 连不上" \
-      "journalctl --user -u $UNIT_NAME.service -n 50 --no-pager"
+      "journalctl --user -u $UNIT_NAME.service -n 50 --no-pager" \
+      "port" "$ph:$PORT is unreachable"
   fi
 }
 
@@ -1448,10 +1503,12 @@ check_api() {
   local ph=""
   ph="$(probe_host "$HOST")"
   if api_probe "$ph" "$PORT"; then
-    doctor_ok "API 探活" "GET /api/v1/protocol → 200"
+    doctor_ok "API 探活" "GET /api/v1/protocol → 200" \
+      "API probe" "GET /api/v1/protocol -> 200"
   else
     doctor_fail "API 探活" "GET /api/v1/protocol 未返回 200" \
-      "journalctl --user -u $UNIT_NAME.service -n 50 --no-pager"
+      "journalctl --user -u $UNIT_NAME.service -n 50 --no-pager" \
+      "API probe" "GET /api/v1/protocol did not return 200"
   fi
 }
 
@@ -1460,19 +1517,29 @@ check_linger() {
   local linger=""
   linger="$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)"
   if [ "$linger" = "yes" ]; then
-    doctor_ok "linger" "已开（注销后用户级服务继续常驻）"
+    doctor_ok "linger" "已开（注销后用户级服务继续常驻）" \
+      "linger" "enabled (the user service survives logout)"
   else
     doctor_warn "linger" "未开 ⇒ 注销后用户级服务会随之停止" \
-      "sudo loginctl enable-linger $(id -un)"
+      "sudo loginctl enable-linger $(id -un)" \
+      "linger" "disabled => the user service stops at logout"
   fi
 }
 
 doctor_header() {
-  printf '\n🩺 牧笛 doctor · 自检（只读 · 不自动修）\n'
-  printf '   检出: %s\n' "$APP_DIR"
-  printf '   数据: %s\n' "$DATA_DIR"
-  printf '   单元: %s\n' "$UNIT_FILE"
-  printf '   监听: %s:%s（WS %s）\n\n' "$HOST" "$PORT" "$WS_PORT"
+  if lang_is_en; then
+    printf '\n🩺 Flute doctor · self-check (read-only; no auto-fix)\n'
+    printf '   Checkout: %s\n' "$APP_DIR"
+    printf '   Data: %s\n' "$DATA_DIR"
+    printf '   Unit: %s\n' "$UNIT_FILE"
+    printf '   Listen: %s:%s (WS %s)\n\n' "$HOST" "$PORT" "$WS_PORT"
+  else
+    printf '\n🩺 牧笛 doctor · 自检（只读 · 不自动修）\n'
+    printf '   检出: %s\n' "$APP_DIR"
+    printf '   数据: %s\n' "$DATA_DIR"
+    printf '   单元: %s\n' "$UNIT_FILE"
+    printf '   监听: %s:%s（WS %s）\n\n' "$HOST" "$PORT" "$WS_PORT"
+  fi
 }
 
 # 静态面（免运行态即可判读；--no-enable 时也要跑）
@@ -1494,6 +1561,15 @@ doctor_running() {
 
 doctor_tail() {
   check_linger
+  if lang_is_en; then
+    printf '\nSummary: %s FAIL / %s WARN\n' "$DOCTOR_FAILS" "$DOCTOR_WARNS"
+    if [ "$DOCTOR_FAILS" -eq 0 ]; then
+      printf 'Result: no FAIL => exit 0\n'
+      return 0
+    fi
+    printf 'Result: FAIL present => exit 1 (every FAIL above includes a fix command)\n'
+    return 1
+  fi
   printf '\n小计: %s 项 FAIL / %s 项 WARN\n' "$DOCTOR_FAILS" "$DOCTOR_WARNS"
   if [ "$DOCTOR_FAILS" -eq 0 ]; then
     printf '结论: 无 FAIL ⇒ 退出码 0\n'
