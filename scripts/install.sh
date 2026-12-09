@@ -951,7 +951,7 @@ lang_validate() {
 # 保持“不提问、不挂起”。显式 --lang / FLUTE_INSTALL_LANG 永远优先。
 lang_select() {
   [ "$INSTALL_LANG_EXPLICIT" -eq 1 ] && return 0
-  if [ "$DOCTOR" -eq 0 ] && [ "$UNINSTALL" -eq 0 ] && [ -t 0 ] && [ -r /dev/tty ]; then
+  if [ "$DOCTOR" -eq 0 ] && [ "$UNINSTALL" -eq 0 ] && [ -r /dev/tty ]; then
     local _reply=""
     printf '\n🌐 Language / 语言: 1) 中文  2) English [2]: ' >&2
     IFS= read -r _reply </dev/tty || _reply=""
@@ -1007,7 +1007,7 @@ while [ $# -gt 0 ]; do
     --purge)       PURGE=1; shift ;;
     --force)       FORCE=1; shift ;;
     --yes)         ASSUME_YES=1; shift ;;
-    --lang)        INSTALL_LANG="${2:-}"; INSTALL_LANG_EXPLICIT=1; shift 2 ;;
+    --lang)        [ $# -ge 2 ] || { printf 'Invalid --lang value: (missing) (expected zh or en)\n' >&2; exit 2; }; INSTALL_LANG="$2"; INSTALL_LANG_EXPLICIT=1; shift 2 ;;
     --lang=*)      INSTALL_LANG="${1#--lang=}"; INSTALL_LANG_EXPLICIT=1; shift ;;
     -h|--help)     lang_validate; usage; exit 0 ;;
     *)             printf '未知参数: %s（-h 看用法）\n' "$1" >&2; exit 2 ;;
@@ -1593,15 +1593,25 @@ uninstall_main() {
   printf '\n▶ 卸载牧笛（单元 %s）\n' "$UNIT_NAME.service"
   local what="停服务 + 删单元；**数据保留**"
   [ "$PURGE" -eq 1 ] && what="停服务 + 删单元 + **删数据目录** $DATA_DIR"
+  if lang_is_en; then
+    what="stop the service + remove the unit; **data kept**"
+    [ "$PURGE" -eq 1 ] && what="stop the service + remove the unit + **delete the data directory** $DATA_DIR"
+  fi
   if [ "$ASSUME_YES" -eq 0 ] && attach_input; then
-    if ! confirm "   确认：$what？y/N" "N"; then
+    local _confirm_prompt="   确认：$what？y/N"
+    lang_is_en && _confirm_prompt="   Confirm: $what? y/N"
+    if ! confirm "$_confirm_prompt" "N"; then
       printf '   已取消（未做任何改动）\n'
       return 0
     fi
   fi
   if systemctl_available; then
     if [ -f "$UNIT_FILE" ] || unit_is_active; then
-      run "停服务并取消开机自启" systemctl --user disable --now "$UNIT_NAME.service" || true
+      if lang_is_en; then
+        run "Disabling and stopping the service" systemctl --user disable --now "$UNIT_NAME.service" || true
+      else
+        run "停服务并取消开机自启" systemctl --user disable --now "$UNIT_NAME.service" || true
+      fi
     else
       printf '   ℹ️  %s.service 未注册 ⇒ 无服务可停\n' "$UNIT_NAME"
     fi
