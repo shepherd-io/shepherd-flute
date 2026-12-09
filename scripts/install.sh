@@ -67,6 +67,7 @@
 #   --purge          与 --uninstall 同用：连数据目录一起删（需显式给出）
 #   --force          单元内容与既有不同时覆盖（默认只告警、不覆盖）
 #   --yes            对确认类提问直答「是」
+#   --lang zh|en     安装提示语言（默认 en；也可用 FLUTE_INSTALL_LANG）
 #   -h | --help
 #
 # doctor（只读 · 不自动修）
@@ -115,6 +116,155 @@ PURGE=0
 FORCE=0
 ASSUME_YES=0
 VERBOSE="${FLUTE_INSTALL_VERBOSE:-0}"
+INSTALL_LANG="${FLUTE_INSTALL_LANG:-}"
+INSTALL_LANG_EXPLICIT=0
+[ -n "$INSTALL_LANG" ] && INSTALL_LANG_EXPLICIT=1
+
+# Generated English message catalog for exact installer format strings.
+declare -A FLUTE_I18N_EN=(
+  ["⛔ 自取 uv 失败：%s\\n"]="⛔ Failed to fetch uv: %s\\n"
+  ["   ✅ 复用 pinned uv（%s）→ %s\\n"]="   ✅ Reusing pinned uv (%s) → %s\\n"
+  ["   ℹ️  复用本机 uv: %s（%s）\\n"]="   ℹ️  Reusing system uv: %s (%s)\\n"
+  ["   ✅ 自取 uv %s（%s）→ %s\\n"]="   ✅ Fetched uv %s (%s) → %s\\n"
+  ["⛔ 自取 Python %s 失败：uv 下载托管解释器未成功（网络不可达 / 托管目录不可写）\\n"]="⛔ Failed to fetch Python %s: uv could not download the managed interpreter (network unreachable / managed directory not writable)\\n"
+  ["⛔ 自取 Python %s 失败：解析不到可执行的解释器\\n"]="⛔ Failed to fetch Python %s: no executable interpreter found\\n"
+  ["   ⚠️  发布地址的牧笛内置包没有 pinned 摘要 ⇒ 拒绝下载（不校验的产物不装）\\n"]="   ⚠️  Published Flute bundle has no pinned digest ⇒ refusing download (unverified artifacts are not installed)\\n"
+  ["      ➜ 离线部署：在联网机 bash scripts/bundle/build.sh --pin，把产物与 .sha256 一起带过去\\n"]="      ➜ Offline deployment: on a networked machine run bash scripts/bundle/build.sh --pin, then carry the artifact and .sha256\\n"
+  ["   ℹ️  [dry-run] 将下载牧笛内置包（pinned 摘要）: %s\\n"]="   ℹ️  [dry-run] Will download the Flute bundle (pinned digest): %s\\n"
+  ["   ⏳ 下载牧笛内置包（%s）… "]="   ⏳ Downloading Flute bundle (%s)… "
+  ["   ➜ 下载失败：离线 / 内网环境请用 FLUTE_BUNDLE=<本地文件> 显式给出\\n"]="   ➜ Download failed: use FLUTE_BUNDLE=<local file> for offline / intranet installs\\n"
+  ["   ⛔ 牧笛内置包摘要不符：实得 %s，pin 期望 %s\\n"]="   ⛔ Flute bundle digest mismatch: got %s, pin expected %s\\n"
+  ["⛔ FLUTE_BUNDLE 指向的文件不存在：%s\\n"]="⛔ FLUTE_BUNDLE points to a missing file: %s\\n"
+  ["⛔ 校验失败：本机既无 sha256sum 也无 shasum，无法校验内置包完整性\\n"]="⛔ Verification failed: neither sha256sum nor shasum is available to verify the bundle\\n"
+  ["⛔ 内置包摘要不符：%s 实得 %s，pin 期望 %s —— 产物被截断或篡改，拒绝解压\\n"]="⛔ Bundle digest mismatch: %s got %s, pin expected %s — artifact truncated or tampered with; refusing to extract\\n"
+  ["   ℹ️  内置运行时已在位（不重新解压）: %s\\n"]="   ℹ️  Bundled runtime already in place (not re-extracting): %s\\n"
+  ["   ⚠️  内置包无发布 pin（bundle.sha256 为空）⇒ 仅做产物级 sha256 校验\\n"]="   ⚠️  Bundle has no release pin (bundle.sha256 is empty) ⇒ only artifact-level sha256 verification\\n"
+  ["⛔ 解压内置包需要 zstd（Ubuntu/Debian: apt-get install zstd；macOS: brew install zstd）\\n"]="⛔ Extracting the bundle requires zstd (Ubuntu/Debian: apt-get install zstd; macOS: brew install zstd)\\n"
+  ["⛔ 解压失败：归档损坏（此时才允许说「包坏了」）—— %s\\n"]="⛔ Extraction failed: archive is corrupt (only now is it fair to say \"bad package\") — %s\\n"
+  ["⛔ 内置包不完整：dist/ 里缺 uv 的原始产物\\n"]="⛔ Incomplete bundle: dist/ is missing the uv artifact\\n"
+  ["⛔ 内置包不完整：dist/ 里缺 Python 的原始产物\\n"]="⛔ Incomplete bundle: dist/ is missing the Python artifact\\n"
+  ["⛔ 产物摘要不符：Python 压缩包与 pin 不一致（期望 %s）—— 产物与本安装器 pin 不匹配\\n"]="⛔ Artifact digest mismatch: Python archive does not match the pin (expected %s) — artifact and installer pin disagree\\n"
+  ["⛔ 产物摘要不符：uv 压缩包与 pin 不一致（期望 %s）\\n"]="⛔ Artifact digest mismatch: uv archive does not match the pin (expected %s)\\n"
+  ["⛔ 解压失败：uv 归档损坏\\n"]="⛔ Extraction failed: uv archive is corrupt\\n"
+  ["⛔ 解压失败：Python 归档损坏\\n"]="⛔ Extraction failed: Python archive is corrupt\\n"
+  ["⛔ 内置解释器自证不符：自报「%s」，pin 要求 Python %s\\n"]="⛔ Bundled interpreter self-check failed: reports \"%s\", pin requires Python %s\\n"
+  ["   ✅ 内置运行时已落地：Python %s → %s · uv → %s\\n"]="   ✅ Bundled runtime installed: Python %s → %s · uv → %s\\n"
+  ["   ✅ 内置 uv 与离线 cache 已落地：%s（解释器仍用牧羊人的）\\n"]="   ✅ Bundled uv and offline cache installed: %s (using Shepherd's interpreter)\\n"
+  ["⛔ FLUTE_PYTHON 指向的解释器不存在 / 不可执行：%s\\n"]="⛔ FLUTE_PYTHON interpreter does not exist / is not executable: %s\\n"
+  ["   显式指定必须可用 —— 改指向 3.14.7 的解释器，或去掉 FLUTE_PYTHON 让安装器自行发现。\\n"]="   An explicit interpreter must be usable — point it to Python 3.14.7, or unset FLUTE_PYTHON to let the installer discover one.\\n"
+  ["⛔ FLUTE_PYTHON 版本不符：%s 自报「%s」，本安装器要求 Python %s\\n"]="⛔ FLUTE_PYTHON version mismatch: %s reports \"%s\", this installer requires Python %s\\n"
+  ["   版本必须与安装器的 pin 一致（否则装出来的实例与声明不符）；\\n"]="   The version must match the installer pin (otherwise the installed instance differs from its declaration);\\n"
+  ["   改指向 3.14.7 的解释器，或去掉 FLUTE_PYTHON 让安装器自行发现（牧羊人 → 内置包 → 自取）。\\n"]="   point it to Python 3.14.7, or unset FLUTE_PYTHON (Shepherd → bundle → self-fetch).\\n"
+  ["   ℹ️  解释器来源：FLUTE_PYTHON 显式指定（Python %s）→ %s\\n"]="   ℹ️  Interpreter source: FLUTE_PYTHON (Python %s) → %s\\n"
+  ["   ✅ 复用牧羊人解释器 %s（%s）\\n"]="   ✅ Reusing Shepherd interpreter %s (%s)\\n"
+  ["      只借解释器：venv / websockets / data 全部由牧笛自己在 %s 下创建\\n"]="      Interpreter only: venv / websockets / data are created by Flute under %s\\n"
+  ["   ℹ️  未发现可复用的牧羊人：%s\\n"]="   ℹ️  No reusable Shepherd found: %s\\n"
+  ["   ℹ️  解释器来源：牧笛自有 tools/（%s）\\n"]="   ℹ️  Interpreter source: Flute's own tools/ (%s)\\n"
+  ["   ℹ️  解释器来源：牧笛内置包 %s（解压 → %s）\\n"]="   ℹ️  Interpreter source: Flute bundle %s (extract → %s)\\n"
+  ["   ⚠️  无牧羊人、无内置包 ⇒ 回落到「自取 uv + uv python install %s」（需要网络）\\n"]="   ⚠️  No Shepherd and no bundle ⇒ falling back to \"fetch uv + uv python install %s\" (requires network)\\n"
+  ["\\n🌐 Language / 语言: 1) 中文  2) English [2]: "]="\\n🌐 Language / 语言: 1) 中文  2) English [2]: "
+  ["未知参数: %s（-h 看用法）\\n"]="Unknown option: %s (see -h for usage)\\n"
+  ["⛔ --port 必须是数字（得到 \"%s\"）\\n"]="⛔ --port must be numeric (got \"%s\")\\n"
+  ["⛔ --ws-port 必须是数字（得到 \"%s\"）\\n"]="⛔ --ws-port must be numeric (got \"%s\")\\n"
+  ["⛔ --port 超出端口范围（1-65535）: %s\\n"]="⛔ --port is out of range (1-65535): %s\\n"
+  ["⛔ --ws-port 超出端口范围（1-65535）: %s\\n"]="⛔ --ws-port is out of range (1-65535): %s\\n"
+  ["⛔ --port 与 --ws-port 不能相同（%s）—— HTTP 与 WS 是两个监听口\\n"]="⛔ --port and --ws-port must differ (%s) — HTTP and WS are separate listeners\\n"
+  ["⛔ --host 不能为空\\n"]="⛔ --host must not be empty\\n"
+  ["⛔ --unit-name 必须是非空、不含 \"/\" 的单元名（得到 \"%s\"）\\n"]="⛔ --unit-name must be non-empty and must not contain \"/\" (got \"%s\")\\n"
+  ["⛔ --purge 只能与 --uninstall 同用（它决定「数据留不留」，不是独立动作）\\n"]="⛔ --purge can only be used with --uninstall (it decides whether data is kept, not an action by itself)\\n"
+  ["   用法错误（exit 2）。\\n"]="   Usage error (exit 2).\\n"
+  ["⛔ --uninstall 与 --dry-run 不能同用（卸载要么真做、要么别调）\\n"]="⛔ --uninstall and --dry-run cannot be combined (uninstall is either real or not attempted)\\n"
+  ["   ℹ️  [dry-run] 将 %s\\n"]="   ℹ️  [dry-run] Will %s\\n"
+  ["❌ (rc=%s，详见 %s)\\n"]="❌ (rc=%s; see %s)\\n"
+  ["⚠️  \$HOME 与登录 home 不一致：systemd 用户管理器只搜「登录 home」下的单元目录\\n"]="⚠️  \$HOME differs from the login home: the systemd user manager only searches unit directories under the login home\\n"
+  ["     登录 home = %s\\n"]="     Login home = %s\\n"
+  ["     单元将落到 = %s\\n"]="     Unit will be written to = %s\\n"
+  ["     ⇒ systemd 搜不到该目录 ⇒ systemctl --user enable --now 会在最后阶段失败（rc=1）\\n"]="     ⇒ systemd cannot find that directory ⇒ systemctl --user enable --now will fail at the final stage (rc=1)\\n"
+  ["     修正（默认语义不变，显式指定落点）：\\n"]="     Fix (default semantics unchanged; pass an explicit location):\\n"
+  ["     （本机亦无用户级 systemd ⇒ 服务不会常驻，其余可用）\\n"]="     (No user systemd here either ⇒ the service will not persist; everything else works)\\n"
+  ["       修复: %s\\n"]="       Fix: %s\\n"
+  ["[skip] 管理令牌 — 缺 %s（本轮未启动服务：--no-enable ⇒ 服务端首启时生成）\\n"]="[skip] Admin token — missing %s (service not started this run: --no-enable ⇒ generated on first server start)\\n"
+  ["\\n🩺 牧笛 doctor · 自检（只读 · 不自动修）\\n"]="\\n🩺 Flute doctor · self-check (read-only · no automatic fixes)\\n"
+  ["   检出: %s\\n"]="   Checkout: %s\\n"
+  ["   数据: %s\\n"]="   Data: %s\\n"
+  ["   单元: %s\\n"]="   Unit: %s\\n"
+  ["   监听: %s:%s（WS %s）\\n\\n"]="   Listen: %s:%s (WS %s)\\n\\n"
+  ["\\n小计: %s 项 FAIL / %s 项 WARN\\n"]="\\nTotal: %s FAIL / %s WARN\\n"
+  ["结论: 无 FAIL ⇒ 退出码 0\\n"]="Result: no FAIL ⇒ exit 0\\n"
+  ["结论: 有 FAIL ⇒ 退出码 1（上面每条 FAIL 都附了一条修复命令）\\n"]="Result: FAIL present ⇒ exit 1 (each FAIL above includes a repair command)\\n"
+  ["\\n▶ 卸载牧笛（单元 %s）\\n"]="\\n▶ Uninstalling Flute (unit %s)\\n"
+  ["   已取消（未做任何改动）\\n"]="   Cancelled (no changes made)\\n"
+  ["   ℹ️  %s.service 未注册 ⇒ 无服务可停\\n"]="   ℹ️  %s.service is not registered ⇒ no service to stop\\n"
+  ["   ℹ️  无用户级 systemd ⇒ 跳过停服务（只删单元文件）\\n"]="   ℹ️  No user systemd ⇒ skipping service stop (removing unit file only)\\n"
+  ["   ✅ 已删除单元: %s\\n"]="   ✅ Removed unit: %s\\n"
+  ["   ℹ️  单元文件不存在: %s\\n"]="   ℹ️  Unit file does not exist: %s\\n"
+  ["   ✅ 已删除数据目录: %s\\n"]="   ✅ Removed data directory: %s\\n"
+  ["   ℹ️  数据保留在: %s（要连数据一起删 ⇒ 加 --purge）\\n"]="   ℹ️  Data kept at: %s (add --purge to remove it too)\\n"
+  ["   ℹ️  数据目录本就不存在: %s\\n"]="   ℹ️  Data directory already absent: %s\\n"
+  ["   检出保留在: %s（含 .admin_token；需要时自行删除）\\n"]="   Checkout kept at: %s (contains .admin_token; remove it yourself if needed)\\n"
+  ["\\n✅ 卸载完成\\n"]="\\n✅ Uninstall complete\\n"
+  ["   ℹ️  已改用 127.0.0.1（要对外监听：重跑并答 y，或加 --yes）\\n"]="   ℹ️  Switched to 127.0.0.1 (to listen publicly: re-run and answer y, or add --yes)\\n"
+  ["   ℹ️  非交互且未加 --yes ⇒ 按给定地址 %s 继续（对外监听请自行确认网络边界）\\n"]="   ℹ️  Non-interactive without --yes ⇒ continuing with %s (verify your network boundary before exposing it)\\n"
+  ["⛔ 缺少必需前提（一次列全）：\\n"]="⛔ Missing required prerequisites (all listed):\\n"
+  ["⚠️  降级项（不阻断安装）：\\n"]="⚠️  Degraded items (do not block installation):\\n"
+  ["⛔ 端口 %s 已被占用，且持有者不是 %s.service\\n"]="⛔ Port %s is in use, and the owner is not %s.service\\n"
+  ["   换端口：--port <空闲端口>；或先停掉占用者\\n"]="   Change port: --port <free port>; or stop the current owner\\n"
+  ["   ⚠️  linger 未开：注销后用户级服务会随之停止。需要时自行执行（本脚本不静默提权）：\\n"]="   ⚠️  linger is off: user services stop at logout. Run this yourself if needed (this script never escalates silently):\\n"
+  ["   ✅ 前提检查通过（git；uv 与 Python 由安装器自取或复用本机）\\n"]="   ✅ Prerequisites OK (git; uv and Python are fetched or reused by the installer)\\n"
+  ["⛔ 未指定仓库来源：请用 --repo-url 或设 FLUTE_REPO_URL（本脚本不在 git 检出内）\\n"]="⛔ No repository source: use --repo-url or set FLUTE_REPO_URL (script is not inside a git checkout)\\n"
+  ["⛔ %s 已存在且不是 git 检出 —— 拒绝覆盖（换个 --dir，或自行处理该目录）\\n"]="⛔ %s exists and is not a git checkout — refusing to overwrite (use another --dir or handle that directory yourself)\\n"
+  ["   ℹ️  复用既有检出（不重新 clone、不动任何本地改动）: %s\\n"]="   ℹ️  Reusing existing checkout (no re-clone, no local changes touched): %s\\n"
+  ["   ℹ️  从 %s 取代码 → %s\\n"]="   ℹ️  Fetching code from %s → %s\\n"
+  ["⛔ 仓库拉取失败：%s 取不下来（网络不可达 / 地址错误 / 无权限）\\n"]="⛔ Repository fetch failed: cannot fetch %s (network unreachable / wrong URL / no permission)\\n"
+  ["⛔ 拉下来的检出里没有 server.py —— 仓库地址不对？\\n"]="⛔ The fetched checkout has no server.py — wrong repository URL?\\n"
+  ["⛔ 既有解释器版本不符：%s 自报「%s」，pin 要求 Python %s\\n"]="⛔ Existing interpreter version mismatch: %s reports \"%s\", pin requires Python %s\\n"
+  ["   ➜ 重建：rm -rf %s 后重跑本安装器\\n"]="   ➜ Rebuild: rm -rf %s, then re-run this installer\\n"
+  ["   ℹ️  复用既有解释器: %s（Python %s）\\n"]="   ℹ️  Reusing existing interpreter: %s (Python %s)\\n"
+  ["   ➜ 修复: %s\\n"]="   ➜ Fix: %s\\n"
+  ["⛔ venv 解释器自证不符：%s 自报「%s」，pin 要求 Python %s\\n"]="⛔ venv interpreter self-check failed: %s reports \"%s\", pin requires Python %s\\n"
+  ["   ✅ 解释器就绪：%s（Python %s · 来源 %s）\\n"]="   ✅ Interpreter ready: %s (Python %s · source %s)\\n"
+  ["Ubuntu/Debian: sudo apt-get install -y python3-venv；或改用 uv（curl -LsSf https://astral.sh/uv/install.sh | sh）后重跑"]="Ubuntu/Debian: sudo apt-get install -y python3-venv; or install uv (curl -LsSf https://astral.sh/uv/install.sh | sh) and re-run"
+  ["⛔ 检出里缺 requirements.txt: %s\\n"]="⛔ Checkout is missing requirements.txt: %s\\n"
+  ["   ℹ️  FLUTE_DEPS_ONLINE=1 ⇒ 显式改走联网安装（不使用 uv cache）\\n"]="   ℹ️  FLUTE_DEPS_ONLINE=1 ⇒ explicitly using online installation (not uv cache)\\n"
+  ["   ⏳ 离线装依赖（--offline · cache=%s）… "]="   ⏳ Installing dependencies offline (--offline · cache=%s)… "
+  ["   ℹ️  依赖全部来自本地 uv cache（零网络请求）\\n"]="   ℹ️  All dependencies came from the local uv cache (zero network requests)\\n"
+  ["↷ cache 不满足，换下一个\\n"]="↷ cache miss, trying the next one\\n"
+  ["   ⚠️  本地 uv cache 不满足 %s（首次安装常见）⇒ 自动改走联网安装\\n"]="   ⚠️  Local uv cache cannot satisfy %s (common on first install) ⇒ switching to online installation\\n"
+  ["   ⏳ 联网装依赖… "]="   ⏳ Installing dependencies online… "
+  ["⛔ 离线依赖解析失败：%s 在可用的 uv cache 下装不上，联网也没成\\n"]="⛔ Offline dependency resolution failed: %s could not be installed from the available uv cache, and online installation also failed\\n"
+  ["   ➜ 先确认网络可达 pypi.org；或显式联网重跑：FLUTE_DEPS_ONLINE=1\\n"]="   ➜ Check that pypi.org is reachable; or re-run explicitly online: FLUTE_DEPS_ONLINE=1\\n"
+  ["   ➜ 离线部署：在联网机跑 bash scripts/bundle/build.sh --pin 重建内置包，再把 bundle 一起带过去\\n"]="   ➜ Offline deployment: run bash scripts/bundle/build.sh --pin on a networked machine and carry the bundle over\\n"
+  ["   日志: %s\\n"]="   Log: %s\\n"
+  ["   ℹ️  无可用 uv cache ⇒ 联网装依赖（uv pip install）\\n"]="   ℹ️  No usable uv cache ⇒ installing dependencies online (uv pip install)\\n"
+  ["⛔ 依赖安装失败：uv pip install 未通过（日志: %s）\\n"]="⛔ Dependency installation failed: uv pip install failed (log: %s)\\n"
+  ["⛔ 依赖安装失败：pip install 未通过（日志: %s）\\n"]="⛔ Dependency installation failed: pip install failed (log: %s)\\n"
+  ["⛔ 解释器里 import websockets 失败 —— WS 长连接是 A2A 传输面，残缺实例不如不装\\n"]="⛔ Cannot import websockets in the interpreter — WS long connections are the A2A transport; a broken instance is worse than none\\n"
+  ["   ✅ 依赖装齐（websockets %s）\\n"]="   ✅ Dependencies complete (websockets %s)\\n"
+  ["   ℹ️  单元内容与本次渲染一致 ⇒ 不重写: %s\\n"]="   ℹ️  Unit content matches this render ⇒ not rewriting: %s\\n"
+  ["   ✅ 已按 --force 覆盖单元: %s\\n"]="   ✅ Unit overwritten due to --force: %s\\n"
+  ["   ⚠️  单元内容与本次渲染不同 ⇒ **不覆盖**（可能是你改过的）: %s\\n"]="   ⚠️  Unit content differs from this render ⇒ **not overwriting** (you may have edited it): %s\\n"
+  ["       要按本次参数重写 ⇒ 加 --force；只看本次会渲染成什么 ⇒ bash %s doctor（静态面）/ 直接读上面三行参数\\n"]="       To rewrite from this run ⇒ add --force; to see what would be rendered ⇒ bash %s doctor (static checks) / read the three parameters above\\n"
+  ["   ✅ 已落单元: %s\\n"]="   ✅ Unit written: %s\\n"
+  ["   ℹ️  --no-enable：不启动。要启动：systemctl --user enable --now %s.service\\n"]="   ℹ️  --no-enable: not starting. To start: systemctl --user enable --now %s.service\\n"
+  ["   ⚠️  无用户级 systemd ⇒ 单元已落盘但不启动。手动起：%s %s/server.py --host %s --port %s\\n"]="   ⚠️  No user systemd ⇒ unit written but not started. Start manually: %s %s/server.py --host %s --port %s\\n"
+  ["⛔ 服务启动失败：systemctl --user enable --now %s.service 未通过\\n"]="⛔ Service start failed: systemctl --user enable --now %s.service failed\\n"
+  ["   诊断: systemctl --user status %s.service；journalctl --user -u %s.service -n 50 --no-pager\\n"]="   Diagnose: systemctl --user status %s.service; journalctl --user -u %s.service -n 50 --no-pager\\n"
+  ["   ⏳ 等服务监听 %s:%s …"]="   ⏳ Waiting for the service to listen on %s:%s …"
+  ["⛔ 服务未在 20s 内监听 %s:%s —— 安装失败（单元与数据都留着，便于诊断）\\n"]="⛔ Service did not listen on %s:%s within 20s — installation failed (unit and data kept for diagnosis)\\n"
+  ["[skip] 运行态检查（本次未启动服务：--no-enable 或无用户级 systemd）\\n"]="[skip] Runtime checks (service not started this run: --no-enable or no user systemd)\\n"
+  ["⛔ 验收未通过：见上面 FAIL 行\\n"]="⛔ Verification failed: see FAIL lines above\\n"
+)
+
+# Translate exact printf format strings in English mode. Unknown formats pass through
+# unchanged, so machine-readable output and internal printf calls are unaffected.
+printf() {
+  local _fmt="${1:-}"
+  if [ "${INSTALL_LANG:-en}" = "en" ] && [ -n "$_fmt" ] && [[ -v "FLUTE_I18N_EN[$_fmt]" ]]; then
+    _fmt="${FLUTE_I18N_EN[$_fmt]}"
+  fi
+  builtin printf "$_fmt" "${@:2}"
+}
+
 
 # ══ 运行时 pin · Runtime pins ══════════════════════════════════════════════
 # 单一真源：uv / Python 的版本与摘要**只在本块出现**；各处引用这些变量，不另抄一份。
@@ -442,27 +592,31 @@ json_top_field() {  # <file> <key> → 顶层字符串值（缺失 ⇒ 空）
 
 # 牧羊人的安装标记能不能复用（只读，不落盘）。成功 ⇒ 0，并设 SHEPHERD_PY / SHEPHERD_UV /
 # SHEPHERD_CACHE；失败 ⇒ 1，把**原因**留在 SHEPHERD_WHY（后续日志如实说明，不静默跳过）。
-SHEPHERD_PY=""; SHEPHERD_UV=""; SHEPHERD_CACHE=""; SHEPHERD_WHY=""
+SHEPHERD_PY=""; SHEPHERD_UV=""; SHEPHERD_CACHE=""; SHEPHERD_WHY=""; SHEPHERD_WHY_EN=""
 shepherd_probe() {
-  SHEPHERD_PY=""; SHEPHERD_UV=""; SHEPHERD_CACHE=""; SHEPHERD_WHY=""
+  SHEPHERD_PY=""; SHEPHERD_UV=""; SHEPHERD_CACHE=""; SHEPHERD_WHY=""; SHEPHERD_WHY_EN=""
   if [ ! -f "$SHEPHERD_INSTALL_JSON" ]; then
     SHEPHERD_WHY="$SHEPHERD_INSTALL_JSON 不存在"
+    SHEPHERD_WHY_EN="$SHEPHERD_INSTALL_JSON does not exist"
     return 1
   fi
   local _rt="" _py="" _uv="" _cache="" _real=""
   _rt="$(json_top_field "$SHEPHERD_INSTALL_JSON" runtime)"
   if [ -n "$_rt" ] && [ "$_rt" != "bundled" ]; then
     SHEPHERD_WHY="install.json 的 runtime=$_rt（不是内置运行时 ⇒ 解释器版本不受 pin 约束）"
+    SHEPHERD_WHY_EN="install.json runtime=$_rt (not the bundled runtime ⇒ interpreter version is not pin-constrained)"
     return 1
   fi
   _py="$(json_block_field "$SHEPHERD_INSTALL_JSON" python path)"
   if [ -z "$_py" ] || [ ! -x "$_py" ]; then
     SHEPHERD_WHY="install.json 的 python.path 不存在 / 不可执行（${_py:-空}）"
+    SHEPHERD_WHY_EN="install.json python.path is missing / not executable (${_py:-empty})"
     return 1
   fi
   _real="$(py_pin_version_of "$_py")"
   if [ "$_real" != "$PY_PIN_VERSION" ]; then
     SHEPHERD_WHY="牧羊人的解释器自报 ${_real:-（取不到版本）}，本安装器要求 $PY_PIN_VERSION"
+    SHEPHERD_WHY_EN="Shepherd interpreter reports ${_real:-unknown}, this installer requires $PY_PIN_VERSION"
     return 1
   fi
   _uv="$(json_block_field "$SHEPHERD_INSTALL_JSON" uv path)"
@@ -690,7 +844,11 @@ resolve_interpreter() {
     printf '      只借解释器：venv / websockets / data 全部由牧笛自己在 %s 下创建\n' "$FLUTE_HOME"
     return 0
   fi
-  printf '   ℹ️  未发现可复用的牧羊人：%s\n' "${SHEPHERD_WHY:-未知原因}"
+  if lang_is_en; then
+    printf '   ℹ️  No reusable Shepherd found: %s\n' "${SHEPHERD_WHY_EN:-unknown reason}"
+  else
+    printf '   ℹ️  未发现可复用的牧羊人：%s\n' "${SHEPHERD_WHY:-未知原因}"
+  fi
   # ③ 自己的内置包（已落地的 tools/ 优先，其次 bundle 文件）
   if [ -x "$FLUTE_HOME/tools/$PY_ENTRY/bin/python3" ] && py_matches_pin "$FLUTE_HOME/tools/$PY_ENTRY/bin/python3"; then
     FLUTE_PY_SOURCE="own-tools"; FLUTE_PY_PATH="$FLUTE_HOME/tools/$PY_ENTRY/bin/python3"
@@ -721,7 +879,116 @@ uv_cache_candidates() {
 }
 
 # help = 脚本头部那段连续注释（`#` 开头），从第 2 行到第一行非注释为止。
-usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
+usage() {
+  if lang_is_en; then
+    usage_en
+    return 0
+  fi
+  awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"
+}
+
+usage_en() {
+  cat <<'EOF'
+install.sh — Flute Post one-command installer (six stages)
+
+  bash scripts/install.sh
+  bash scripts/install.sh --host 0.0.0.0
+  bash scripts/install.sh --dir D --port N --no-enable
+  bash scripts/install.sh doctor
+  bash scripts/install.sh --uninstall [--purge] [--yes]
+
+Options
+  --dir DIR         checkout directory (default $FLUTE_HOME/app)
+  --data-dir DIR    data directory (default $FLUTE_HOME/data)
+  --host HOST       bind address (default 127.0.0.1)
+  --port N          HTTP port (default 8765)
+  --ws-port N       WS port (default HTTP port + 1)
+  --unit-name NAME  user systemd unit name (default shepherd-flute)
+  --unit-dir DIR    unit directory (default $HOME/.config/systemd/user)
+  --repo-url URL    repository source (default $FLUTE_REPO_URL)
+  --no-enable       write the unit but do not start it
+  --dry-run         show the plan without writing
+  --uninstall       stop the service and remove the unit (keep data)
+  --purge           with --uninstall: also remove the data directory
+  --force           overwrite an existing unit with different content
+  --yes             answer confirmation prompts with yes
+  --lang zh|en      installer language (default en; or FLUTE_INSTALL_LANG)
+  -h, --help        show this help
+
+Environment
+  FLUTE_HOME, FLUTE_DATA_DIR, FLUTE_REPO_URL, FLUTE_PYTHON,
+  FLUTE_BUNDLE, FLUTE_INSTALL_LANG, FLUTE_INSTALL_VERBOSE
+
+Doctor checks
+  checkout, interpreter, runtime dependency, data directory, admin token,
+  service unit, service state, port, API probe.
+  Exit 0 when there is no FAIL; exit 1 when any FAIL is present.
+EOF
+}
+
+# ── 安装语言 · Installer language ────────────────────────────────────
+lang_is_en() { [ "${INSTALL_LANG:-en}" = "en" ]; }
+
+# 默认英文（未显式选择语言时英文优先）。中文由 --lang zh /
+# FLUTE_INSTALL_LANG=zh 显式选择；交互安装另有首问。
+lang_default() { INSTALL_LANG="en"; }
+
+lang_validate() {
+  case "${INSTALL_LANG:-}" in
+    '')
+      if [ "${INSTALL_LANG_EXPLICIT:-0}" -eq 1 ]; then
+        printf 'Invalid --lang value: (empty) (expected zh or en)\n' >&2
+        exit 2
+      fi
+      return 0
+      ;;
+    zh|en) return 0 ;;
+    *) printf 'Invalid --lang value: %s (expected zh or en)\n' "$INSTALL_LANG" >&2; exit 2 ;;
+  esac
+}
+
+# 语言选择只发生在**普通安装**且确有终端时；doctor / uninstall / 非交互路径
+# 保持“不提问、不挂起”。显式 --lang / FLUTE_INSTALL_LANG 永远优先。
+lang_select() {
+  [ "$INSTALL_LANG_EXPLICIT" -eq 1 ] && return 0
+  if [ "$DOCTOR" -eq 0 ] && [ "$UNINSTALL" -eq 0 ] && [ -r /dev/tty ]; then
+    local _reply=""
+    printf '\n🌐 Language / 语言: 1) 中文  2) English [2]: ' >&2
+    IFS= read -r _reply </dev/tty || _reply=""
+    case "$_reply" in
+      1|zh|ZH|中文)             INSTALL_LANG="zh" ;;
+      2|en|EN|English|english|"") INSTALL_LANG="en" ;;
+      *)                        INSTALL_LANG="en" ;;
+    esac
+    [ -z "$INSTALL_LANG" ] && lang_default
+    return 0
+  fi
+  lang_default
+}
+
+say() {  # say <中文> <English>
+  if lang_is_en; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi
+}
+
+sayf() {  # sayf <中文格式> <English格式> [参数...]
+  local _zh="$1" _en="$2"; shift 2
+  if lang_is_en; then printf "$_en" "$@"; else printf "$_zh" "$@"; fi
+}
+
+# 参数解析之前先取显式语言，保证 `--help --lang en` 与错误提示也走对语言。
+for ((_i = 1; _i <= $#; _i++)); do
+  _arg="${!_i}"
+  if [ "$_arg" = "--lang" ]; then
+    _j=$((_i + 1))
+    [ "$_j" -le $# ] && INSTALL_LANG="${!_j}" && INSTALL_LANG_EXPLICIT=1
+  else
+    case "$_arg" in
+      --lang=*) INSTALL_LANG="${_arg#--lang=}"; INSTALL_LANG_EXPLICIT=1 ;;
+    esac
+  fi
+done
+lang_validate
+[ -z "$INSTALL_LANG" ] && lang_default
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -740,10 +1007,13 @@ while [ $# -gt 0 ]; do
     --purge)       PURGE=1; shift ;;
     --force)       FORCE=1; shift ;;
     --yes)         ASSUME_YES=1; shift ;;
-    -h|--help)     usage; exit 0 ;;
-    *) printf '未知参数: %s（-h 看用法）\n' "$1" >&2; exit 2 ;;
+    --lang)        [ $# -ge 2 ] || { printf 'Invalid --lang value: (missing) (expected zh or en)\n' >&2; exit 2; }; INSTALL_LANG="$2"; INSTALL_LANG_EXPLICIT=1; shift 2 ;;
+    --lang=*)      INSTALL_LANG="${1#--lang=}"; INSTALL_LANG_EXPLICIT=1; shift ;;
+    -h|--help)     lang_validate; usage; exit 0 ;;
+    *)             printf '未知参数: %s（-h 看用法）\n' "$1" >&2; exit 2 ;;
   esac
 done
+lang_validate
 
 # ── 路径归一 ──────────────────────────────────────────────────────────
 abspath() {  # 相对路径按 $PWD 归一（系统单元里的路径必须是绝对的）
@@ -809,7 +1079,13 @@ step() { printf '\n▶ %s\n' "$1"; }
 
 # --dry-run：只印计划，不改系统（阶段 1 前提检查仍真跑 —— 它本来就只读）。
 # 判据：dry-run 跑完，FLUTE_HOME / UNIT_DIR 里不新增任何东西。
-dry_skip() { printf '   ℹ️  [dry-run] 将 %s\n' "$1"; }
+dry_skip() {  # dry_skip <中文计划> <English plan>
+  if lang_is_en; then
+    printf '   ℹ️  [dry-run] Will %s\n' "$2"
+  else
+    printf '   ℹ️  [dry-run] 将 %s\n' "$1"
+  fi
+}
 
 # 日志**惰性创建**：dry-run 一个字节都不落（LOG 只在第一次 run 时存在）。
 LOG_READY=0
@@ -1029,80 +1305,112 @@ DOCTOR_WARNS=0
 #: active 时缺席才算 FAIL —— 否则同一段输出会自相矛盾（[skip] 运行态检查 + [FAIL] 服务在跑却缺令牌）。
 DOCTOR_LIVE=1
 
-doctor_ok()   { printf '[OK]   %s — %s\n' "$1" "$2"; }
+doctor_ok() {
+  local zh_label="$1" zh_detail="$2" en_label="${3:-}" en_detail="${4:-}"
+  if [ "${INSTALL_LANG:-en}" = "en" ]; then
+    printf '[OK]   %s — %s\n' "${en_label:-$zh_label}" "${en_detail:-$zh_detail}"
+  else
+    printf '[OK]   %s — %s\n' "$zh_label" "$zh_detail"
+  fi
+}
 doctor_warn() {
   DOCTOR_WARNS=$((DOCTOR_WARNS + 1))
-  printf '[WARN] %s — %s\n' "$1" "$2"
-  [ -n "${3:-}" ] && printf '       修复: %s\n' "$3"
+  local zh_label="$1" zh_detail="$2" fix="${3:-}" en_label="${4:-}" en_detail="${5:-}"
+  if [ "${INSTALL_LANG:-en}" = "en" ]; then
+    printf '[WARN] %s — %s\n' "${en_label:-$zh_label}" "${en_detail:-$zh_detail}"
+    [ -n "$fix" ] && printf '       Fix: %s\n' "$fix"
+  else
+    printf '[WARN] %s — %s\n' "$zh_label" "$zh_detail"
+    [ -n "$fix" ] && printf '       修复: %s\n' "$fix"
+  fi
   return 0
 }
 doctor_fail() {
   DOCTOR_FAILS=$((DOCTOR_FAILS + 1))
-  printf '[FAIL] %s — %s\n' "$1" "$2"
-  [ -n "${3:-}" ] && printf '       修复: %s\n' "$3"
+  local zh_label="$1" zh_detail="$2" fix="${3:-}" en_label="${4:-}" en_detail="${5:-}"
+  if [ "${INSTALL_LANG:-en}" = "en" ]; then
+    printf '[FAIL] %s — %s\n' "${en_label:-$zh_label}" "${en_detail:-$zh_detail}"
+    [ -n "$fix" ] && printf '       Fix: %s\n' "$fix"
+  else
+    printf '[FAIL] %s — %s\n' "$zh_label" "$zh_detail"
+    [ -n "$fix" ] && printf '       修复: %s\n' "$fix"
+  fi
   return 0
 }
 
 check_checkout() {
   if [ -f "$APP_DIR/server.py" ] && [ -f "$APP_DIR/db.py" ]; then
-    doctor_ok "检出" "$APP_DIR（server.py + db.py 在位）"
+    doctor_ok "检出" "$APP_DIR（server.py + db.py 在位）" \
+      "checkout" "$APP_DIR (server.py + db.py present)"
   else
     doctor_fail "检出" "缺 server.py / db.py: $APP_DIR" \
-      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'"
+      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'" \
+      "checkout" "missing server.py / db.py: $APP_DIR"
   fi
 }
 
 check_interpreter() {
   if [ ! -x "$VENV_PY" ]; then
     doctor_fail "解释器" "不可执行: $VENV_PY" \
-      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'"
+      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'" \
+      "interpreter" "not executable: $VENV_PY"
     return 0
   fi
   local _v=""
   _v="$(py_pin_version_of "$VENV_PY")"
   if [ "$_v" = "$PY_PIN_VERSION" ]; then
-    doctor_ok "解释器" "$VENV_PY（Python $_v）"
+    doctor_ok "解释器" "$VENV_PY（Python $_v）" \
+      "interpreter" "$VENV_PY (Python $_v)"
   else
     doctor_fail "解释器" "自报「${_v:-取不到版本}」≠ pin Python $PY_PIN_VERSION（实例与声明不符）" \
-      "rm -rf '$APP_DIR/.venv' 后重跑 bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'"
+      "rm -rf '$APP_DIR/.venv' 后重跑 bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'" \
+      "interpreter" "reports \"${_v:-unknown}\" != pinned Python $PY_PIN_VERSION (instance does not match declaration)"
   fi
 }
 
 check_deps() {
   if [ ! -x "$VENV_PY" ]; then
     doctor_fail "运行期依赖" "解释器缺失 ⇒ 无法判断 websockets" \
-      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'"
+      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'" \
+      "runtime deps" "interpreter missing => cannot inspect websockets"
     return 0
   fi
   local ver=""
   ver="$("$VENV_PY" -c 'import websockets; print(websockets.__version__)' 2>/dev/null || true)"
   if [ -n "$ver" ]; then
-    doctor_ok "运行期依赖" "websockets $ver（WS 长连接可用）"
+    doctor_ok "运行期依赖" "websockets $ver（WS 长连接可用）" \
+      "runtime deps" "websockets $ver (WS long connection available)"
   else
     doctor_fail "运行期依赖" "解释器里 import websockets 失败 —— 服务端会降级成「只启 HTTP」" \
-      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'"
+      "bash '$SCRIPT_DIR/install.sh' --dir '$APP_DIR'" \
+      "runtime deps" "import websockets failed; the server will degrade to HTTP only"
   fi
 }
 
 check_data() {
   if [ ! -d "$DATA_DIR" ]; then
     doctor_fail "数据目录" "不存在: $DATA_DIR" \
-      "bash '$SCRIPT_DIR/install.sh' --data-dir '$DATA_DIR'"
+      "bash '$SCRIPT_DIR/install.sh' --data-dir '$DATA_DIR'" \
+      "data dir" "does not exist: $DATA_DIR"
     return 0
   fi
   if [ ! -w "$DATA_DIR" ]; then
-    doctor_fail "数据目录" "不可写: $DATA_DIR" "chmod u+w '$DATA_DIR'"
+    doctor_fail "数据目录" "不可写: $DATA_DIR" "chmod u+w '$DATA_DIR'" \
+      "data dir" "not writable: $DATA_DIR"
     return 0
   fi
   if [ -f "$DATA_DIR/flute.db" ]; then
     if [ -w "$DATA_DIR/flute.db" ]; then
-      doctor_ok "数据目录" "$DATA_DIR（flute.db 在位且可写）"
+      doctor_ok "数据目录" "$DATA_DIR（flute.db 在位且可写）" \
+        "data dir" "$DATA_DIR (flute.db present and writable)"
     else
-      doctor_fail "数据目录" "flute.db 可写位缺失: $DATA_DIR/flute.db" "chmod u+w '$DATA_DIR/flute.db'"
+      doctor_fail "数据目录" "flute.db 可写位缺失: $DATA_DIR/flute.db" "chmod u+w '$DATA_DIR/flute.db'" \
+        "data dir" "flute.db is not writable: $DATA_DIR/flute.db"
     fi
   else
     doctor_warn "数据目录" "$DATA_DIR 可写，但尚无 flute.db（服务端首次启动时创建）" \
-      "systemctl --user start $UNIT_NAME.service"
+      "systemctl --user start $UNIT_NAME.service" \
+      "data dir" "$DATA_DIR is writable, but flute.db is absent (created on first server start)"
   fi
 }
 
@@ -1113,29 +1421,38 @@ check_token() {
     # 不是独立缺陷。判据（缺一不可）：运行态检查**确实执行** 且 本单元 active，
     # 缺席才算 FAIL；本轮不跑运行态检查 ⇒ skip，「还没起过」⇒ WARN，都不报 FAIL。
     if [ "$DOCTOR_LIVE" -eq 0 ]; then
-      printf '[skip] 管理令牌 — 缺 %s（本轮未启动服务：--no-enable ⇒ 服务端首启时生成）\n' "$f"
+      if [ "${INSTALL_LANG:-en}" = "en" ]; then
+        printf '[skip] admin token — missing %s (service not started this run: --no-enable; generated on first server start)\n' "$f"
+      else
+        printf '[skip] 管理令牌 — 缺 %s（本轮未启动服务：--no-enable ⇒ 服务端首启时生成）\n' "$f"
+      fi
     elif unit_is_active; then
       doctor_fail "管理令牌" "服务在跑却缺 $f（服务端启动时该生成它）" \
-        "journalctl --user -u $UNIT_NAME.service -n 50 --no-pager"
+        "journalctl --user -u $UNIT_NAME.service -n 50 --no-pager" \
+        "admin token" "service is running but $f is missing (the server should create it on startup)"
     else
       doctor_warn "管理令牌" "缺 $f（服务端**首次启动**时生成；本实例还没起过）" \
-        "systemctl --user start $UNIT_NAME.service"
+        "systemctl --user start $UNIT_NAME.service" \
+        "admin token" "missing $f (created on the server's first start; this instance has not started yet)"
     fi
     return 0
   fi
   local mode=""
   mode="$(stat -c '%a' "$f" 2>/dev/null || stat -f '%Lp' "$f" 2>/dev/null || true)"
   if [ "$mode" = "600" ]; then
-    doctor_ok "管理令牌" ".admin_token 在位，权限 0600（内容不打印）"
+    doctor_ok "管理令牌" ".admin_token 在位，权限 0600（内容不打印）" \
+      "admin token" ".admin_token present, mode 0600 (contents not printed)"
   else
-    doctor_warn "管理令牌" ".admin_token 在位但权限为 ${mode:-未知}（期望 600）" "chmod 600 '$f'"
+    doctor_warn "管理令牌" ".admin_token 在位但权限为 ${mode:-未知}（期望 600）" "chmod 600 '$f'" \
+      "admin token" ".admin_token present but mode is ${mode:-unknown} (expected 600)"
   fi
 }
 
 check_unit() {
   if [ ! -f "$UNIT_FILE" ]; then
     doctor_fail "服务单元" "缺 $UNIT_FILE" \
-      "bash '$SCRIPT_DIR/install.sh' --unit-name '$UNIT_NAME' --unit-dir '$UNIT_DIR'"
+      "bash '$SCRIPT_DIR/install.sh' --unit-name '$UNIT_NAME' --unit-dir '$UNIT_DIR'" \
+      "service unit" "missing $UNIT_FILE"
     return 0
   fi
   if command -v systemd-analyze >/dev/null 2>&1; then
@@ -1143,24 +1460,29 @@ check_unit() {
     bad="$(systemd-analyze verify "$UNIT_FILE" 2>&1 | grep -F "$UNIT_FILE" || true)"
     if [ -n "$bad" ]; then
       doctor_fail "服务单元" "systemd-analyze 对本单元有告警" \
-        "systemd-analyze verify '$UNIT_FILE'"
+        "systemd-analyze verify '$UNIT_FILE'" \
+        "service unit" "systemd-analyze reported warnings for this unit"
       return 0
     fi
   fi
-  doctor_ok "服务单元" "$UNIT_FILE（systemd 静态校验无本单元告警）"
+  doctor_ok "服务单元" "$UNIT_FILE（systemd 静态校验无本单元告警）" \
+    "service unit" "$UNIT_FILE (systemd static check reports no warnings for this unit)"
 }
 
 check_service() {
   if ! systemctl_available; then
     doctor_warn "服务状态" "无用户级 systemd ⇒ 服务不会常驻（其余可用）" \
-      "在有用户级 systemd 的机器上重跑安装器"
+      "在有用户级 systemd 的机器上重跑安装器" \
+      "service" "no user-level systemd => the service will not persist (the rest works)"
     return 0
   fi
   if unit_is_active; then
-    doctor_ok "服务状态" "$UNIT_NAME.service = active"
+    doctor_ok "服务状态" "$UNIT_NAME.service = active" \
+      "service" "$UNIT_NAME.service = active"
   else
     doctor_fail "服务状态" "$UNIT_NAME.service 未在跑" \
-      "systemctl --user start $UNIT_NAME.service"
+      "systemctl --user start $UNIT_NAME.service" \
+      "service" "$UNIT_NAME.service is not running"
   fi
 }
 
@@ -1168,10 +1490,12 @@ check_port() {
   local ph=""
   ph="$(probe_host "$HOST")"
   if tcp_probe "$ph" "$PORT"; then
-    doctor_ok "端口连通" "$ph:$PORT（HTTP；WS 期望 $WS_PORT）"
+    doctor_ok "端口连通" "$ph:$PORT（HTTP；WS 期望 $WS_PORT）" \
+      "port" "$ph:$PORT (HTTP; WS expected on $WS_PORT)"
   else
     doctor_fail "端口连通" "$ph:$PORT 连不上" \
-      "journalctl --user -u $UNIT_NAME.service -n 50 --no-pager"
+      "journalctl --user -u $UNIT_NAME.service -n 50 --no-pager" \
+      "port" "$ph:$PORT is unreachable"
   fi
 }
 
@@ -1179,10 +1503,12 @@ check_api() {
   local ph=""
   ph="$(probe_host "$HOST")"
   if api_probe "$ph" "$PORT"; then
-    doctor_ok "API 探活" "GET /api/v1/protocol → 200"
+    doctor_ok "API 探活" "GET /api/v1/protocol → 200" \
+      "API probe" "GET /api/v1/protocol -> 200"
   else
     doctor_fail "API 探活" "GET /api/v1/protocol 未返回 200" \
-      "journalctl --user -u $UNIT_NAME.service -n 50 --no-pager"
+      "journalctl --user -u $UNIT_NAME.service -n 50 --no-pager" \
+      "API probe" "GET /api/v1/protocol did not return 200"
   fi
 }
 
@@ -1191,19 +1517,29 @@ check_linger() {
   local linger=""
   linger="$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)"
   if [ "$linger" = "yes" ]; then
-    doctor_ok "linger" "已开（注销后用户级服务继续常驻）"
+    doctor_ok "linger" "已开（注销后用户级服务继续常驻）" \
+      "linger" "enabled (the user service survives logout)"
   else
     doctor_warn "linger" "未开 ⇒ 注销后用户级服务会随之停止" \
-      "sudo loginctl enable-linger $(id -un)"
+      "sudo loginctl enable-linger $(id -un)" \
+      "linger" "disabled => the user service stops at logout"
   fi
 }
 
 doctor_header() {
-  printf '\n🩺 牧笛 doctor · 自检（只读 · 不自动修）\n'
-  printf '   检出: %s\n' "$APP_DIR"
-  printf '   数据: %s\n' "$DATA_DIR"
-  printf '   单元: %s\n' "$UNIT_FILE"
-  printf '   监听: %s:%s（WS %s）\n\n' "$HOST" "$PORT" "$WS_PORT"
+  if lang_is_en; then
+    printf '\n🩺 Flute doctor · self-check (read-only; no auto-fix)\n'
+    printf '   Checkout: %s\n' "$APP_DIR"
+    printf '   Data: %s\n' "$DATA_DIR"
+    printf '   Unit: %s\n' "$UNIT_FILE"
+    printf '   Listen: %s:%s (WS %s)\n\n' "$HOST" "$PORT" "$WS_PORT"
+  else
+    printf '\n🩺 牧笛 doctor · 自检（只读 · 不自动修）\n'
+    printf '   检出: %s\n' "$APP_DIR"
+    printf '   数据: %s\n' "$DATA_DIR"
+    printf '   单元: %s\n' "$UNIT_FILE"
+    printf '   监听: %s:%s（WS %s）\n\n' "$HOST" "$PORT" "$WS_PORT"
+  fi
 }
 
 # 静态面（免运行态即可判读；--no-enable 时也要跑）
@@ -1225,6 +1561,15 @@ doctor_running() {
 
 doctor_tail() {
   check_linger
+  if lang_is_en; then
+    printf '\nSummary: %s FAIL / %s WARN\n' "$DOCTOR_FAILS" "$DOCTOR_WARNS"
+    if [ "$DOCTOR_FAILS" -eq 0 ]; then
+      printf 'Result: no FAIL => exit 0\n'
+      return 0
+    fi
+    printf 'Result: FAIL present => exit 1 (every FAIL above includes a fix command)\n'
+    return 1
+  fi
   printf '\n小计: %s 项 FAIL / %s 项 WARN\n' "$DOCTOR_FAILS" "$DOCTOR_WARNS"
   if [ "$DOCTOR_FAILS" -eq 0 ]; then
     printf '结论: 无 FAIL ⇒ 退出码 0\n'
@@ -1248,15 +1593,25 @@ uninstall_main() {
   printf '\n▶ 卸载牧笛（单元 %s）\n' "$UNIT_NAME.service"
   local what="停服务 + 删单元；**数据保留**"
   [ "$PURGE" -eq 1 ] && what="停服务 + 删单元 + **删数据目录** $DATA_DIR"
+  if lang_is_en; then
+    what="stop the service + remove the unit; **data kept**"
+    [ "$PURGE" -eq 1 ] && what="stop the service + remove the unit + **delete the data directory** $DATA_DIR"
+  fi
   if [ "$ASSUME_YES" -eq 0 ] && attach_input; then
-    if ! confirm "   确认：$what？y/N" "N"; then
+    local _confirm_prompt="   确认：$what？y/N"
+    lang_is_en && _confirm_prompt="   Confirm: $what? y/N"
+    if ! confirm "$_confirm_prompt" "N"; then
       printf '   已取消（未做任何改动）\n'
       return 0
     fi
   fi
   if systemctl_available; then
     if [ -f "$UNIT_FILE" ] || unit_is_active; then
-      run "停服务并取消开机自启" systemctl --user disable --now "$UNIT_NAME.service" || true
+      if lang_is_en; then
+        run "Disabling and stopping the service" systemctl --user disable --now "$UNIT_NAME.service" || true
+      else
+        run "停服务并取消开机自启" systemctl --user disable --now "$UNIT_NAME.service" || true
+      fi
     else
       printf '   ℹ️  %s.service 未注册 ⇒ 无服务可停\n' "$UNIT_NAME"
     fi
@@ -1318,19 +1673,39 @@ confirm_remote_bind() {
 # ── 1 prerequisites ───────────────────────────────────────────────────
 stage_prerequisites() {
   local -a missing=() degraded=()
-  command -v git >/dev/null 2>&1 || missing+=("git（必需）")
+  if lang_is_en; then
+    command -v git >/dev/null 2>&1 || missing+=("git (required)")
+  else
+    command -v git >/dev/null 2>&1 || missing+=("git（必需）")
+  fi
   if ! command -v uv >/dev/null 2>&1; then
     if uv_self_fetch_available; then
-      degraded+=("无 uv —— 安装时将自取 uv $UV_PIN_VERSION（免 sudo · SHA256 校验）")
+      if lang_is_en; then
+        degraded+=("uv not found — the installer will fetch uv $UV_PIN_VERSION (no sudo; SHA256 verified)")
+      else
+        degraded+=("无 uv —— 安装时将自取 uv $UV_PIN_VERSION（免 sudo · SHA256 校验）")
+      fi
     else
-      degraded+=("无 uv 且不能自取（平台无对应产物 / 无 curl 与 wget）⇒ 将回退 python3 -m venv")
+      if lang_is_en; then
+        degraded+=("uv not found and cannot be fetched (no artifact for this platform / no curl or wget) ⇒ falling back to python3 -m venv")
+      else
+        degraded+=("无 uv 且不能自取（平台无对应产物 / 无 curl 与 wget）⇒ 将回退 python3 -m venv")
+      fi
     fi
   fi
   if ! command -v python3 >/dev/null 2>&1; then
-    degraded+=("无系统 python3 —— 将自取 Python $PY_PIN（uv 托管，免 sudo）")
+    if lang_is_en; then
+      degraded+=("system python3 not found — the installer will fetch Python $PY_PIN (uv-managed; no sudo)")
+    else
+      degraded+=("无系统 python3 —— 将自取 Python $PY_PIN（uv 托管，免 sudo）")
+    fi
   fi
-  systemctl_available || degraded+=("无用户级 systemd —— 服务不会常驻，其余可用")
-  command -v loginctl >/dev/null 2>&1 || degraded+=("loginctl —— 无法检查 linger")
+  if ! systemctl_available; then
+    if lang_is_en; then degraded+=("no user systemd — the service will not persist; everything else works"); else degraded+=("无用户级 systemd —— 服务不会常驻，其余可用"); fi
+  fi
+  if ! command -v loginctl >/dev/null 2>&1; then
+    if lang_is_en; then degraded+=("loginctl — linger cannot be checked"); else degraded+=("loginctl —— 无法检查 linger"); fi
+  fi
   if [ "${#missing[@]}" -gt 0 ]; then
     printf '⛔ 缺少必需前提（一次列全）：\n' >&2
     local m; for m in "${missing[@]}"; do printf '   - %s\n' "$m" >&2; done
@@ -1374,7 +1749,7 @@ resolve_repo_url() {
 }
 
 stage_repository() {
-  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "取代码到 $APP_DIR（已存在则复用，不重新 clone）"; return 0; fi
+  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "取代码到 $APP_DIR（已存在则复用，不重新 clone）" "check out $APP_DIR (reuse if present, no re-clone)"; return 0; fi
   if [ -e "$APP_DIR" ]; then
     if [ ! -d "$APP_DIR/.git" ]; then
       printf '⛔ %s 已存在且不是 git 检出 —— 拒绝覆盖（换个 --dir，或自行处理该目录）\n' "$APP_DIR" >&2
@@ -1419,7 +1794,7 @@ stage_interpreter() {
   if [ "$_rc" -eq 2 ]; then return 1; fi     # 显式指定但不可用 ⇒ 已报错，必须失败
   if [ "$_rc" -eq 1 ]; then                  # ④ 回落：自取 uv + uv python install
     if [ "$DRY_RUN" -eq 1 ]; then
-      dry_skip "在 $APP_DIR/.venv 建解释器（自取 uv + uv python install $PY_PIN；需网络）"
+      dry_skip "在 $APP_DIR/.venv 建解释器（自取 uv + uv python install $PY_PIN；需网络）" "create the interpreter at $APP_DIR/.venv (fetch uv + uv python install $PY_PIN; network required)"
       return 0
     fi
     mkdir -p "$FLUTE_HOME"
@@ -1431,7 +1806,7 @@ stage_interpreter() {
     return 0
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
-    dry_skip "用 $FLUTE_PY_SOURCE 的解释器建 $APP_DIR/.venv（Python $PY_PIN_VERSION）"
+    dry_skip "用 $FLUTE_PY_SOURCE 的解释器建 $APP_DIR/.venv（Python $PY_PIN_VERSION）" "create $APP_DIR/.venv with the $FLUTE_PY_SOURCE interpreter (Python $PY_PIN_VERSION)"
     return 0
   fi
   mkdir -p "$FLUTE_HOME"
@@ -1486,7 +1861,7 @@ venv_fix_hint() {
 # `FLUTE_DEPS_ONLINE=1`。
 stage_dependencies() {
   local req="$APP_DIR/requirements.txt"
-  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "按 $req 装依赖（websockets；有 uv cache 则 --offline）"; return 0; fi
+  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "按 $req 装依赖（websockets；有 uv cache 则 --offline）" "install dependencies from $req (websockets; use --offline when a uv cache exists)"; return 0; fi
   if [ ! -f "$req" ]; then
     printf '⛔ 检出里缺 requirements.txt: %s\n' "$req" >&2
     return 1
@@ -1564,8 +1939,8 @@ stage_service() {
   local rendered=""
   rendered="$(render_unit)"
   if [ "$DRY_RUN" -eq 1 ]; then
-    dry_skip "渲染并安装用户级单元 → $UNIT_FILE"
-    [ "$ENABLE" -eq 1 ] && dry_skip "systemctl --user enable --now $UNIT_NAME.service" || true
+    dry_skip "渲染并安装用户级单元 → $UNIT_FILE" "render and install the user unit → $UNIT_FILE"
+    [ "$ENABLE" -eq 1 ] && dry_skip "systemctl --user enable --now $UNIT_NAME.service" "systemctl --user enable --now $UNIT_NAME.service" || true
     return 0
   fi
   mkdir -p "$UNIT_DIR" "$DATA_DIR"
@@ -1613,7 +1988,7 @@ stage_service() {
 # ── 6 verify ──────────────────────────────────────────────────────────
 # 安装即验收：端口通 + API 200 + 令牌在位（运行态）；静态面始终验。
 stage_verify() {
-  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "验收（静态面 + 运行态：端口通 / API 200）"; return 0; fi
+  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "验收（静态面 + 运行态：端口通 / API 200）" "verify (static checks + runtime: port reachable / API 200)"; return 0; fi
   local ph="" i=0
   ph="$(probe_host "$HOST")"
   if [ "$ENABLE" -eq 1 ]; then
@@ -1652,7 +2027,8 @@ stage_verify() {
 main() {
   confirm_remote_bind
   warn_unit_dir_home_mismatch
-  printf '🎵 牧笛一键安装 · dir=%s · data=%s · 监听=%s:%s（WS %s）· 单元=%s%s\n' \
+  sayf '🎵 牧笛一键安装 · dir=%s · data=%s · 监听=%s:%s（WS %s）· 单元=%s%s\n' \
+       '🎵 Flute Post installer · dir=%s · data=%s · listen=%s:%s (WS %s) · unit=%s%s\n' \
     "$APP_DIR" "$DATA_DIR" "$HOST" "$PORT" "$WS_PORT" "$UNIT_NAME" \
     "$([ "$DRY_RUN" -eq 1 ] && printf ' · DRY-RUN')"
   step "1/6 prerequisites";  stage_prerequisites || return 1
@@ -1665,19 +2041,23 @@ main() {
 }
 
 stage_complete() {
-  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "打印收尾指引"; return 0; fi
-  printf '\n✅ 安装完成\n'
-  printf '   检出:  %s\n' "$APP_DIR"
-  printf '   数据:  %s（flute.db）\n' "$DATA_DIR"
-  printf '   监听:  http://%s:%s（WS ws://%s:%s/ws）\n' "$(probe_host "$HOST")" "$PORT" "$(probe_host "$HOST")" "$WS_PORT"
-  printf '   单元:  %s.service（%s）\n' "$UNIT_NAME" "$UNIT_DIR"
-  printf '   令牌:  %s/.admin_token（0600；内容不打印，注册 Agent 时用）\n' "$APP_DIR"
-  printf '   下一步:\n'
-  printf '     · 自检:      bash %s doctor\n' "$SCRIPT_DIR/install.sh"
-  printf '     · 看日志:    journalctl --user -u %s.service -n 50 --no-pager\n' "$UNIT_NAME"
-  printf '     · 卸载:      bash %s --uninstall [--purge]\n' "$SCRIPT_DIR/install.sh"
-  printf '   重跑本脚本 = 幂等补差（不重建检出 / 不重写你改过的单元）\n'
+  if [ "$DRY_RUN" -eq 1 ]; then dry_skip "打印收尾指引" "print the completion guide"; return 0; fi
+  sayf '\n✅ 安装完成\n' '\n✅ Installation complete\n'
+  sayf '   检出:  %s\n' '   Checkout: %s\n' "$APP_DIR"
+  sayf '   数据:  %s（flute.db）\n' '   Data: %s (flute.db)\n' "$DATA_DIR"
+  sayf '   监听:  http://%s:%s（WS ws://%s:%s/ws）\n' '   Listen: http://%s:%s (WS ws://%s:%s/ws)\n' \
+    "$(probe_host "$HOST")" "$PORT" "$(probe_host "$HOST")" "$WS_PORT"
+  sayf '   单元:  %s.service（%s）\n' '   Unit: %s.service (%s)\n' "$UNIT_NAME" "$UNIT_DIR"
+  sayf '   令牌:  %s/.admin_token（0600；内容不打印，注册 Agent 时用）\n' '   Token: %s/.admin_token (0600; value not printed; use it to register an Agent)\n' "$APP_DIR"
+  say '   下一步:' '   Next steps:'
+  sayf '     · 自检:      bash %s doctor\n' '     · Doctor:    bash %s doctor\n' "$SCRIPT_DIR/install.sh"
+  sayf '     · 看日志:    journalctl --user -u %s.service -n 50 --no-pager\n' '     · Logs:      journalctl --user -u %s.service -n 50 --no-pager\n' "$UNIT_NAME"
+  sayf '     · 卸载:      bash %s --uninstall [--purge]\n' '     · Uninstall: bash %s --uninstall [--purge]\n' "$SCRIPT_DIR/install.sh"
+  say '   重跑本脚本 = 幂等补差（不重建检出 / 不重写你改过的单元）' '   Re-run this script = idempotent repair (no checkout rebuild / no overwrite of your unit)'
 }
+
+# 语言选择放在所有参数/路径校验之后、任何落盘或 doctor 输出之前。
+lang_select
 
 if [ "$DOCTOR" -eq 1 ]; then
   doctor_main
@@ -1692,7 +2072,8 @@ rc=0
 main || rc=$?
 if [ "$LOG_READY" -eq 1 ]; then redact_log; fi
 if [ "$rc" -ne 0 ]; then
-  printf '\n❌ 安装失败（阶段 1-6 见上%s）\n' "$([ "$LOG_READY" -eq 1 ] && printf "；日志已脱敏: $LOG")" >&2
+  sayf '\n❌ 安装失败（阶段 1-6 见上%s）\n' '\n❌ Installation failed (see stages 1-6 above%s)\n' \
+    "$([ "$LOG_READY" -eq 1 ] && printf "；日志已脱敏: $LOG")" >&2
   exit "$rc"
 fi
 exit 0
