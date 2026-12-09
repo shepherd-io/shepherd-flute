@@ -67,7 +67,7 @@
 #   --purge          与 --uninstall 同用：连数据目录一起删（需显式给出）
 #   --force          单元内容与既有不同时覆盖（默认只告警、不覆盖）
 #   --yes            对确认类提问直答「是」
-#   --lang zh|en     安装提示语言（默认 zh；也可用 FLUTE_INSTALL_LANG）
+#   --lang zh|en     安装提示语言（默认 en；也可用 FLUTE_INSTALL_LANG）
 #   -h | --help
 #
 # doctor（只读 · 不自动修）
@@ -162,7 +162,7 @@ declare -A FLUTE_I18N_EN=(
   ["   ℹ️  解释器来源：牧笛自有 tools/（%s）\\n"]="   ℹ️  Interpreter source: Flute's own tools/ (%s)\\n"
   ["   ℹ️  解释器来源：牧笛内置包 %s（解压 → %s）\\n"]="   ℹ️  Interpreter source: Flute bundle %s (extract → %s)\\n"
   ["   ⚠️  无牧羊人、无内置包 ⇒ 回落到「自取 uv + uv python install %s」（需要网络）\\n"]="   ⚠️  No Shepherd and no bundle ⇒ falling back to \"fetch uv + uv python install %s\" (requires network)\\n"
-  ["\\n🌐 Language / 语言: 1) 中文  2) English [1]: "]="\\n🌐 Language / 语言: 1) 中文  2) English [1]: "
+  ["\\n🌐 Language / 语言: 1) 中文  2) English [2]: "]="\\n🌐 Language / 语言: 1) 中文  2) English [2]: "
   ["未知参数: %s（-h 看用法）\\n"]="Unknown option: %s (see -h for usage)\\n"
   ["⛔ --port 必须是数字（得到 \"%s\"）\\n"]="⛔ --port must be numeric (got \"%s\")\\n"
   ["⛔ --ws-port 必须是数字（得到 \"%s\"）\\n"]="⛔ --ws-port must be numeric (got \"%s\")\\n"
@@ -259,7 +259,7 @@ declare -A FLUTE_I18N_EN=(
 # unchanged, so machine-readable output and internal printf calls are unaffected.
 printf() {
   local _fmt="${1:-}"
-  if [ "${INSTALL_LANG:-zh}" = "en" ] && [ -n "$_fmt" ] && [[ -v "FLUTE_I18N_EN[$_fmt]" ]]; then
+  if [ "${INSTALL_LANG:-en}" = "en" ] && [ -n "$_fmt" ] && [[ -v "FLUTE_I18N_EN[$_fmt]" ]]; then
     _fmt="${FLUTE_I18N_EN[$_fmt]}"
   fi
   builtin printf "$_fmt" "${@:2}"
@@ -912,7 +912,7 @@ Options
   --purge           with --uninstall: also remove the data directory
   --force           overwrite an existing unit with different content
   --yes             answer confirmation prompts with yes
-  --lang zh|en      installer language (default zh; or FLUTE_INSTALL_LANG)
+  --lang zh|en      installer language (default en; or FLUTE_INSTALL_LANG)
   -h, --help        show this help
 
 Environment
@@ -927,11 +927,11 @@ EOF
 }
 
 # ── 安装语言 · Installer language ────────────────────────────────────
-lang_is_en() { [ "${INSTALL_LANG:-zh}" = "en" ]; }
+lang_is_en() { [ "${INSTALL_LANG:-en}" = "en" ]; }
 
-# 默认保持中文（现有非交互/CI 行为不变）。英文由 --lang en /
-# FLUTE_INSTALL_LANG=en 显式选择；交互安装另有首问。
-lang_default() { INSTALL_LANG="zh"; }
+# 默认英文（未显式选择语言时英文优先）。中文由 --lang zh /
+# FLUTE_INSTALL_LANG=zh 显式选择；交互安装另有首问。
+lang_default() { INSTALL_LANG="en"; }
 
 lang_validate() {
   case "${INSTALL_LANG:-}" in
@@ -953,12 +953,12 @@ lang_select() {
   [ "$INSTALL_LANG_EXPLICIT" -eq 1 ] && return 0
   if [ "$DOCTOR" -eq 0 ] && [ "$UNINSTALL" -eq 0 ] && [ -t 0 ] && [ -r /dev/tty ]; then
     local _reply=""
-    printf '\n🌐 Language / 语言: 1) 中文  2) English [1]: ' >&2
+    printf '\n🌐 Language / 语言: 1) 中文  2) English [2]: ' >&2
     IFS= read -r _reply </dev/tty || _reply=""
     case "$_reply" in
-      2|en|EN|English|english) INSTALL_LANG="en" ;;
-      1|zh|ZH|中文|"")         lang_default ;;
-      *)                       lang_default ;;
+      1|zh|ZH|中文)             INSTALL_LANG="zh" ;;
+      2|en|EN|English|english|"") INSTALL_LANG="en" ;;
+      *)                        INSTALL_LANG="en" ;;
     esac
     [ -z "$INSTALL_LANG" ] && lang_default
     return 0
@@ -1307,7 +1307,7 @@ DOCTOR_LIVE=1
 
 doctor_ok() {
   local zh_label="$1" zh_detail="$2" en_label="${3:-}" en_detail="${4:-}"
-  if [ "${INSTALL_LANG:-zh}" = "en" ]; then
+  if [ "${INSTALL_LANG:-en}" = "en" ]; then
     printf '[OK]   %s — %s\n' "${en_label:-$zh_label}" "${en_detail:-$zh_detail}"
   else
     printf '[OK]   %s — %s\n' "$zh_label" "$zh_detail"
@@ -1316,7 +1316,7 @@ doctor_ok() {
 doctor_warn() {
   DOCTOR_WARNS=$((DOCTOR_WARNS + 1))
   local zh_label="$1" zh_detail="$2" fix="${3:-}" en_label="${4:-}" en_detail="${5:-}"
-  if [ "${INSTALL_LANG:-zh}" = "en" ]; then
+  if [ "${INSTALL_LANG:-en}" = "en" ]; then
     printf '[WARN] %s — %s\n' "${en_label:-$zh_label}" "${en_detail:-$zh_detail}"
     [ -n "$fix" ] && printf '       Fix: %s\n' "$fix"
   else
@@ -1328,7 +1328,7 @@ doctor_warn() {
 doctor_fail() {
   DOCTOR_FAILS=$((DOCTOR_FAILS + 1))
   local zh_label="$1" zh_detail="$2" fix="${3:-}" en_label="${4:-}" en_detail="${5:-}"
-  if [ "${INSTALL_LANG:-zh}" = "en" ]; then
+  if [ "${INSTALL_LANG:-en}" = "en" ]; then
     printf '[FAIL] %s — %s\n' "${en_label:-$zh_label}" "${en_detail:-$zh_detail}"
     [ -n "$fix" ] && printf '       Fix: %s\n' "$fix"
   else
@@ -1421,7 +1421,7 @@ check_token() {
     # 不是独立缺陷。判据（缺一不可）：运行态检查**确实执行** 且 本单元 active，
     # 缺席才算 FAIL；本轮不跑运行态检查 ⇒ skip，「还没起过」⇒ WARN，都不报 FAIL。
     if [ "$DOCTOR_LIVE" -eq 0 ]; then
-      if [ "${INSTALL_LANG:-zh}" = "en" ]; then
+      if [ "${INSTALL_LANG:-en}" = "en" ]; then
         printf '[skip] admin token — missing %s (service not started this run: --no-enable; generated on first server start)\n' "$f"
       else
         printf '[skip] 管理令牌 — 缺 %s（本轮未启动服务：--no-enable ⇒ 服务端首启时生成）\n' "$f"

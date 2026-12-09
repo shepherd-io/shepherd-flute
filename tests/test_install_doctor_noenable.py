@@ -71,6 +71,7 @@ def _run_check_token(app_dir: Path, *, live: int, unit_active: int) -> dict:
     script = "\n".join(
         [
             "set -uo pipefail",
+            "INSTALL_LANG=zh",
             f"APP_DIR={str(app_dir)!r}",
             "UNIT_NAME=flute-pytest-token",
             "DOCTOR_FAILS=0",

@@ -70,8 +70,10 @@ def _env(home: Path, extra: dict | None = None) -> dict:
         # 解释器来源（复用 / 显式指定 / 内置包）—— 外层设了就由运行者决定用例形态
         "FLUTE_PYTHON", "FLUTE_BUNDLE", "FLUTE_BUNDLE_PIN_FILE", "FLUTE_BUNDLE_PIN_SHA256",
         "SHEPHERD_HOME", "FLUTE_DEPS_ONLINE", "UV_CACHE_DIR", "UV_OFFLINE",
+        "FLUTE_INSTALL_LANG",
     ):
         env.pop(k, None)
+    env["FLUTE_INSTALL_LANG"] = "zh"   # 这些用例断言中文 UX ⇒ 显式钉住（默认已改为 en）
     env.update(extra or {})
     return env
 
