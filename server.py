@@ -6002,7 +6002,10 @@ async def _ws_handler(websocket, path=None):
                 data = json.loads(msg_json)
             except (json.JSONDecodeError, TypeError):
                 return False
-            conv_id = data.get("conversation_id") or ""
+            # 兼容旧帧：#11 之后帧的会话号是 `conversation_id`，但**升级前就排在
+            # 队列里的旧帧**可能只带旧名字 `unified_conv_id`（同值别名）——
+            # 只读新名字会让这些帧的去重失效、游标不推进（投递记账会停）。
+            conv_id = data.get("conversation_id") or data.get("unified_conv_id") or ""
             seq = data.get("seq")
             if not conv_id or seq is None:
                 return False
@@ -6024,7 +6027,8 @@ async def _ws_handler(websocket, path=None):
                 return
             msg_row_id = data.get("id")
             key = unified_delivery.queue_key(msg_row_id, data.get("msg_id"))
-            conv_id = data.get("conversation_id") or ""
+            # 同上：旧帧只带 `unified_conv_id` ⇒ 不认它就不会推进设备游标。
+            conv_id = data.get("conversation_id") or data.get("unified_conv_id") or ""
             seq = data.get("seq")
             if msg_row_id is None and not conv_id:
                 return                             # 事件帧（receipt 等）：不记账
@@ -6557,9 +6561,14 @@ def _ws_apply_receipt(uid: str, device_id: str, data: dict) -> dict:
     落库后把回执事件 fanout 给**对端**与**本账号其它设备**（设计 §5.1 的
     「推 A {receipt.read, seq}」+ 多设备已读同步）。
     """
-    conv_id = str(data.get("conversation_id") or "").strip()
-    if not conv_id:
-        conv_id = str((data.get("data") or {}).get("conversation_id") or "").strip()
+    # 兼容旧客户端：ACK 帧的会话号可能只带旧名字 `unified_conv_id`
+    # （与 `conversation_id` 同值别名）。只读新名字 ⇒ 旧 ACK 被静默丢弃，
+    # 投递记账就停在原地。嵌套 `data` 里的旧写法一并认。
+    _payload = data.get("data") or {}
+    conv_id = str(data.get("conversation_id")
+                  or data.get("unified_conv_id")
+                  or _payload.get("conversation_id")
+                  or _payload.get("unified_conv_id") or "").strip()
     if not conv_id:
         raise unified_messages.BadRequest("conversation_id 必填",
                                          code="conversation_required")

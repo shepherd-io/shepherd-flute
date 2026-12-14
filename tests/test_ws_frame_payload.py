@@ -15,13 +15,14 @@
 """
 
 import itertools
+import pathlib
 import sqlite3
 import time
 import uuid
 
 import pytest
 
-from conftest import FluteClient  # noqa: F401  (fixtures 由 conftest 提供)
+from conftest import REPO_ROOT, FluteClient  # noqa: F401  (fixtures 由 conftest 提供)
 
 import flute_ws as ws
 import unified_messages as um
@@ -229,3 +230,69 @@ def test_live_frame_matches_message_payload(client, db, admin_token, ws_url):
     # 旧客户端读的 `sender` / `type` 仍在（显式废弃别名），但身份看 sender_uid
     assert frame["sender"] == (row["sender"] or "")
     assert frame["type"] == frame["msg_type"]
+
+
+# ══════════════════════════════════════════════════════════════════
+#  4. 旧键 ACK（只带 `unified_conv_id`）仍要记账
+# ══════════════════════════════════════════════════════════════════
+
+def test_legacy_unified_conv_id_receipt_is_accepted(client, db, admin_token, ws_url):
+    """旧客户端只发 `unified_conv_id`（不带 `conversation_id`）的回执。
+
+    `unified_conv_id` 是 `conversation_id` 的**同值旧名字**（见
+    `um.WS_FRAME_DEPRECATED_ALIASES`）。ACK 读取方若只认新名字，这类回执会被
+    静默丢弃（`receipt_ack` 里带 `conversation_required`），设备/账号游标都不推进
+    —— 投递记账停摆。这里钉住「旧键也认」。
+    """
+    me = _agent(client, admin_token, "wf-legacy-me")
+    peer = _agent(client, admin_token, "wf-legacy-peer")
+
+    dev = ws.WsLiveClient(ws_url, me["key"], device_id="wf-legacy-box")
+    try:
+        dev.connect()
+        assert dev.next_frame(timeout=8).get("event") == "connected"
+        # 关掉「先补发、再转实时」的闸，后面的帧才算实时帧
+        dev.send_json({"type": "sync", "cursors": {}})
+        assert dev.next_frame(timeout=6, event="sync_complete") is not None
+        dev.drain()
+
+        sent = _send(client, peer, me["uid"], _content("旧键回执"))
+        conv_id = sent["conversation_id"]
+        frames = [f for f in dev.collect(timeout=6) if f.get("id") == sent["message_id"]]
+        assert len(frames) == 1, f"实时帧应恰好一条：{frames}"
+
+        # 旧客户端回执：**只有** `unified_conv_id`，一个 `conversation_id` 都不带
+        dev.send_json({"type": "receipt", "unified_conv_id": conv_id,
+                       "seq": sent["seq"], "state": "read"})
+        ack = dev.next_frame(timeout=6, event="receipt_ack")
+        assert ack is not None, "旧键回执连 receipt_ack 都没有（静默忽略）"
+        ack_data = ack.get("data") or {}
+        assert not ack_data.get("error"), f"旧键回执被拒：{ack_data}"
+        assert int(ack_data.get("read_seq") or 0) >= sent["seq"], ack
+    finally:
+        dev.shutdown()
+
+    # 记账真的落地了：设备游标的已读位置按旧键推进
+    row = db.execute(
+        "SELECT last_read_seq FROM device_cursors"
+        " WHERE device_id = ? AND conversation_id = ?",
+        ("wf-legacy-box", conv_id)).fetchone()
+    assert row is not None, "旧键回执没建出设备游标（记账没发生）"
+    assert int(row["last_read_seq"] or 0) >= sent["seq"], dict(row)
+
+
+def test_pump_readers_keep_legacy_conv_key_fallback():
+    """队列侧去重/记账（`_already_sent` / `_mark_delivered`）也认旧键。
+
+    这两处读的是**升级前就已排进设备队列的旧帧**——它们在服务端进程内存里，
+    黑盒用例造不出来，所以这里做源码级契约：两个读取方都必须带
+    `unified_conv_id` 回退，否则旧帧的去重与游标推进都会失效。
+    """
+    src = (pathlib.Path(REPO_ROOT) / "server.py").read_text(encoding="utf-8")
+    for fn_name in ("_already_sent", "_mark_delivered"):
+        start = src.index(f"def {fn_name}(")
+        end = src.find("\n        def ", start + 1)
+        body = src[start:end if end != -1 else len(src)]
+        assert 'data.get("conversation_id")' in body, f"{fn_name} 没读新键"
+        assert 'data.get("unified_conv_id")' in body, \
+            f"{fn_name} 缺旧键 `unified_conv_id` 回退（旧帧会被误判/漏记账）"
