@@ -639,6 +639,22 @@ def _identity_kind(ident: str, conn=None) -> str:
             conn.close()
 
 
+def _ws_frame_json(conn, row, *, uid: str = "", replayed: bool = False,
+                   extra: "dict | None" = None) -> str:
+    """一条消息 → WS 帧文本（**唯一形状来源**：`unified_messages.ws_message_frame`）。
+
+    WS 面不再把裸 DB 行发上线（#11）：
+      * 形状 = `message_payload()`（与 HTTP 面同一份）
+      * 只多 `replayed`（仅补发）与**显式废弃别名**
+      * `conversation_id` 是统一会话号 `cv_…`；legacy `conv-…` 走
+        `legacy_conversation_id`
+    契约：docs/ws-message-frames.md。
+    """
+    frame = unified_messages.ws_message_frame(
+        conn, row, uid=uid, replayed=replayed, extra=extra)
+    return json.dumps(frame, ensure_ascii=False)
+
+
 def _delivery_delay(message: dict, target: str) -> float:
     """这条推送该等多久 —— 按**方向**分档（v5.2，见 `_A2A/_H2A_DELAY_SECONDS`）。
 
@@ -3462,16 +3478,16 @@ class FluteHandler(BaseHTTPRequestHandler):
             except sqlite3.OperationalError as exc:
                 _ws_log(f"[flute][WARN] db read conflict (消息已落库 id={msg_id}，"
                         f"回执降级为省略)：{exc}")
+        # WS 帧（唯一形状来源 = `message_payload()`，#11）：`dm` / `to` 是旧调用点键，
+        # 只作为显式废弃别名带出（旧适配器读它们；身份仍只看 sender_uid）。
+        msg_dict = unified_messages.ws_message_frame(
+            conn, row, uid=target_uid,
+            extra={"dm": True, "to": to_name})
         conn.close()
 
         # 事件账本（P0-A）：旧接口落库的 1:1 消息也要进事件面 —— 网页客户端要看到的
         # 不只是「人发的」，还有「agent 回的」，而 agent 回包走的是旧接口（`/messages/to`）。
         self._emit_im_event(msg_id)
-
-        msg_dict = dict(row)
-        msg_dict["dm"] = True
-        msg_dict["to"] = to_name
-        msg_dict["type"] = msg_type  # v2.3: A2A session control type
 
         # Push to target agent via delayed queue
         _enqueue_delayed(target_agent_id, msg_dict)
@@ -3750,24 +3766,17 @@ class FluteHandler(BaseHTTPRequestHandler):
             row = conn.execute(
                 "SELECT * FROM flute_messages WHERE id = ?",
                 (int(message_id),)).fetchone()
-            sender_kind = ""
-            if row is not None:
-                kind_row = conn.execute(
-                    "SELECT kind FROM accounts WHERE uid = ?",
-                    (row["sender_uid"] or "",)).fetchone()
-                sender_kind = kind_row[0] if kind_row else ""
+            if row is None:
+                return
+            # WS 帧：唯一形状来源 = `message_payload()`（#11）。`sender_kind` /
+            # `sender_uid` 由 payload 给出（人发的 vs A2A 两种模式，适配器要能分辨）；
+            # `dm` / `to` 是旧调用点键，只作显式废弃别名带出。
+            frame = unified_messages.ws_message_frame(
+                conn, row, uid=(target_uid or ""),
+                extra={"dm": True, "to": to_label})
         finally:
             conn.close()
-        if row is None:
-            return
-        msg_dict = dict(row)
-        msg_dict["dm"] = True
-        msg_dict["to"] = to_label
-        msg_dict["type"] = row["msg_type"]
-        # 会话模式判据：人发的消息与 A2A 是两种模式，适配器要能分辨
-        # （人类 chat 要回话，智能体 chat 只是 FYI）。
-        msg_dict["sender_kind"] = sender_kind
-        _notify_participant(target_uid or "", msg_dict)
+        _notify_participant(target_uid or "", frame)
 
     # ── POST /api/v1/conversations/{id}/receipts ─────────────
     def _post_receipt(self, conversation_id, body):
@@ -4764,6 +4773,13 @@ class FluteHandler(BaseHTTPRequestHandler):
                                         msg_id=msg_id_raw)
                    if term_mode != "off" else None)
         conn.commit()
+        # WS 帧（唯一形状来源 = `message_payload()`，#11）：频道广播一次编码投多方
+        # ⇒ 读者 uid 未知，传 `""`；`conversation` 是 v4.5 会话回执的旧调用点键
+        # （显式废弃别名）。HTTP 201 响应体仍是既有行形状（下面 `msg_dict`），
+        # 只有 WS 面切到统一 payload。
+        _frame = unified_messages.ws_message_frame(
+            conn, row,
+            extra=({"conversation": receipt} if receipt is not None else None))
         conn.close()
 
         msg_dict = dict(row)
@@ -4779,7 +4795,7 @@ class FluteHandler(BaseHTTPRequestHandler):
         # 表情回执撤回（设计 §7.4）：这条是对端智能体的新消息 ⇒ 之前的 👀 消失
         _append_reaction_events(stored.get("receipts_cleared"))
 
-        _notify_channel(channel_id, msg_dict)
+        _notify_channel(channel_id, _frame)
 
         if precheck["account"]:
             msg_dict["delivery_advisory"] = {
@@ -5986,7 +6002,7 @@ async def _ws_handler(websocket, path=None):
                 data = json.loads(msg_json)
             except (json.JSONDecodeError, TypeError):
                 return False
-            conv_id = data.get("unified_conv_id") or ""
+            conv_id = data.get("conversation_id") or ""
             seq = data.get("seq")
             if not conv_id or seq is None:
                 return False
@@ -6008,7 +6024,7 @@ async def _ws_handler(websocket, path=None):
                 return
             msg_row_id = data.get("id")
             key = unified_delivery.queue_key(msg_row_id, data.get("msg_id"))
-            conv_id = data.get("unified_conv_id") or ""
+            conv_id = data.get("conversation_id") or ""
             seq = data.get("seq")
             if msg_row_id is None and not conv_id:
                 return                             # 事件帧（receipt 等）：不记账
@@ -6282,7 +6298,10 @@ async def _ws_replay_pending(agent_id: str, websocket, uid: str = "",
         # 改用 DM 两端精确解算。语义不变：仍只投给**对端**（`sender != aid`），
         # 仍按 id 升序、仍走下面「既有补投主体」逐字未改的发送/置 replayed 循环。
         rows = [r for r in candidates
-                if agent_id in _ws_pending_owed_to(r["channel_id"], r["sender"])]
+                if agent_id in _ws_pending_owed_to(r["channel_id"], r["sender"])
+                # #11：身份只看 `sender_uid` —— 自己的消息不回放给自己
+                # （旧谓词比的是 `sender` 文本，改名的账号可能漏判）
+                and str(r["sender_uid"] or "") != uid]
 
         if not rows:
             _ws_out(f"[flute] WS replay: 0 pending messages for {agent_id}")
@@ -6329,10 +6348,9 @@ async def _ws_replay_pending(agent_id: str, websocket, uid: str = "",
         _ws_out(f"[flute] WS replay: found {len(rows)} pending for {agent_id}, sending...")
         replayed_ids = []
         for row in rows:
-            msg = dict(row)
-            msg["replayed"] = True
-            replayed_ids.append(msg["id"])
-            await websocket.send(json.dumps(msg, ensure_ascii=False))
+            # WS 帧：唯一形状来源 = `message_payload()`（#11）+ `replayed`
+            replayed_ids.append(row["id"])
+            await websocket.send(_ws_frame_json(conn, row, uid=uid, replayed=True))
             conv_id = row["unified_conv_id"] or ""
             if uid and conv_id and row["seq"] is not None:
                 # 设备级游标 + 账号级 delivered + 出队（一次写全）
@@ -6410,12 +6428,16 @@ async def _ws_sync_replay(uid: str, device_id: str, websocket, cursors: dict) ->
             sent_to = int(from_seq)
             count = 0
             while True:
-                page = unified_delivery.message_page(conn, conv_id, sent_to)
+                # 只补**对端**的（#11）：把我自己发的回放给我自己既没有信息量，
+                # 也会让客户端把自家消息当新入站再处理一遍。过滤在 SQL 里 ⇒
+                # LIMIT / 游标推进语义不变（拿到的一页仍是「我方之外的下 N 条」）。
+                page = unified_delivery.message_page(
+                    conn, conv_id, sent_to, exclude_sender_uid=uid)
                 if not page:
                     break
                 for msg in page:
-                    msg["replayed"] = True
-                    await websocket.send(json.dumps(msg, ensure_ascii=False))
+                    await websocket.send(_ws_frame_json(
+                        conn, msg, uid=uid, replayed=True))
                     sent_to = int(msg["seq"])
                     count += 1
                     unified_delivery.note_device_delivery(
@@ -6472,13 +6494,18 @@ async def _ws_replay_pending_deliveries(uid: str, device_id: str, websocket,
             if (msg.get("delivery_status") or "") == "expired":
                 unified_delivery.drop(conn, uid, key)
                 continue
+            # #11：自己的消息不回放给自己（身份只看 `sender_uid`）
+            if str(msg.get("sender_uid") or "") == uid:
+                unified_delivery.drop(conn, uid, key)
+                continue
             # 这台设备已经收到过 ⇒ 只出队
             if conv_id and seq is not None and int(seq) <= int(cur or 0):
                 unified_delivery.drop(conn, uid, key)
                 continue
-            msg["replayed"] = True
+            # WS 帧：唯一形状来源 = `message_payload()`（#11）+ `replayed`；
+            # 记账仍用裸行（`msg`），wire 与账分开。
             try:
-                await websocket.send(json.dumps(msg, ensure_ascii=False))
+                await websocket.send(_ws_frame_json(conn, msg, uid=uid, replayed=True))
             except Exception:
                 # 推送失败：**留在队列里**（attempts += 1），等下次连接
                 unified_delivery.bump_attempt(conn, uid, key)

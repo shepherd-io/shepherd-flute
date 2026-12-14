@@ -237,6 +237,8 @@ wss://<host>:<ws_port>/ws?token=flute_dk_…&device_id=web-<会话 id 前 8 位>
   是加法键，老客户端只读自己认识的键
 - 重连后用 `{"type":"sync","cursors":{"cv_x":12}}` 补齐，或直接走 HTTP
   `?after_seq=`（人一般只有一台设备，两种都行）
+- **帧的形状**与 HTTP payload 同一份（`message_payload()`）：键表、废弃别名、
+  `replayed` 的含义、以及「补发只补对端」见 `docs/ws-message-frames.md`
 
 ### 7.5 目录：`/agents` 与 `/accounts` 的分工
 
