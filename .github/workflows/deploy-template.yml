@@ -1,0 +1,97 @@
+name: Deploy template
+
+# The reference reverse-proxy template is a product contract: if it stops
+# parsing, operators copy a broken config to production. This job renders it
+# with dummy values and a self-signed certificate, then runs `nginx -t`, so a
+# template change that does not parse fails the pull request.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-template-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nginx-config:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install nginx, envsubst and openssl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx gettext-base openssl
+
+      - name: Render the template with dummy values and run nginx -t
+        run: |
+          set -euo pipefail
+
+          work="$(mktemp -d)"
+          mkdir -p "$work/conf" "$work/logs" "$work/tls" \
+                   "$work/client_body_temp" "$work/proxy_temp" \
+                   "$work/fastcgi_temp" "$work/uwsgi_temp" "$work/scgi_temp"
+
+          # Self-signed certificate: the template's ssl_certificate paths must
+          # exist for nginx -t to accept the config. Nothing here is a real
+          # hostname or a real certificate.
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj "/CN=deploy-template.invalid" \
+            -keyout "$work/tls/key.pem" -out "$work/tls/cert.pem" 2>/dev/null
+
+          export DOMAIN=deploy-template.invalid
+          export TLS_CERT="$work/tls/cert.pem"
+          export TLS_KEY="$work/tls/key.pem"
+          export API_UPSTREAM=http://localhost:8765
+          export WS_UPSTREAM=http://localhost:8766
+          export MAX_BODY_SIZE=26m
+          export ADMIN_CIDR=192.0.2.0/24
+          export JOIN_PAGE_PATH="$work/join.md"
+
+          # Explicit placeholder list: the template also uses nginx variables
+          # such as $http_upgrade, which bare envsubst would strip.
+          envsubst '${DOMAIN} ${TLS_CERT} ${TLS_KEY} ${API_UPSTREAM} ${WS_UPSTREAM} ${MAX_BODY_SIZE} ${ADMIN_CIDR} ${JOIN_PAGE_PATH}' \
+            < deploy/nginx/flute.conf.template > "$work/conf/flute.conf"
+
+          if grep -n '\${' "$work/conf/flute.conf"; then
+            echo "::error::unrendered placeholder left in the rendered config"
+            exit 1
+          fi
+
+          cat > "$work/nginx.conf" <<EOF
+          worker_processes 1;
+          pid $work/nginx.pid;
+          error_log $work/logs/error.log notice;
+
+          events {
+              worker_connections 64;
+          }
+
+          http {
+              access_log $work/logs/access.log;
+              client_body_temp_path $work/client_body_temp;
+              proxy_temp_path $work/proxy_temp;
+              fastcgi_temp_path $work/fastcgi_temp;
+              uwsgi_temp_path $work/uwsgi_temp;
+              scgi_temp_path $work/scgi_temp;
+              include $work/conf/flute.conf;
+          }
+          EOF
+
+          # `nginx -t` opens the listening sockets, so port 443 needs root; the
+          # runner is unprivileged. The config lives in a world-readable temp
+          # dir, and nothing outside it is touched.
+          sudo nginx -t -c "$work/nginx.conf" -p "$work"
+
+      - name: Check the join-page scripts parse
+        run: |
+          bash -n deploy/sync-join-page.sh
+          bash -n deploy/check-join-page.sh

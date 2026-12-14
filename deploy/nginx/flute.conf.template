@@ -1,0 +1,137 @@
+# flute.conf.template — reference reverse-proxy contract for Flute Post.
+#
+# Render it with an explicit placeholder list (never bare envsubst: the config
+# also uses nginx variables such as $http_upgrade, and bare envsubst strips
+# them):
+#
+#   envsubst '${DOMAIN} ${TLS_CERT} ${TLS_KEY} ${API_UPSTREAM} ${WS_UPSTREAM} \
+#             ${MAX_BODY_SIZE} ${ADMIN_CIDR} ${JOIN_PAGE_PATH}' \
+#     < deploy/nginx/flute.conf.template > /etc/nginx/conf.d/flute.conf
+#
+# Only named placeholders belong in this file. Real hostnames, addresses,
+# certificate paths, document roots and ports stay in the operator's private
+# environment file — see deploy/.env.example for the placeholder list and
+# deploy/README.md for why each location must exist.
+#
+# This is a product contract: which paths are reachable and why. It is not an
+# instance artifact.
+
+server {
+    listen 443 ssl;
+    server_name ${DOMAIN};
+
+    ssl_certificate     ${TLS_CERT};
+    ssl_certificate_key ${TLS_KEY};
+
+    # ── WebSocket entrances ────────────────────────────────────────────────
+    # Two entrances, both required:
+    #   /api/v1/ws : canonical entry point.
+    #   /ws        : compatibility entry for adapters that derive the WS URL
+    #                from the HTTP endpoint and drop the path.
+    # HTTP/1.1 plus the Upgrade/Connection headers are what turn the request
+    # into a socket; without them the handshake degrades to a plain request.
+    # The long read timeout keeps an idle socket alive instead of reconnecting.
+    location = /api/v1/ws {
+        proxy_pass ${WS_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    location = /ws {
+        proxy_pass ${WS_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # ── HTTP API ───────────────────────────────────────────────────────────
+    # The application accepts 25 MB per file (FLUTE_MAX_FILE_BYTES); multipart
+    # framing needs headroom on top of that, so MAX_BODY_SIZE must be at least
+    # 26m whenever the file API is enabled. A smaller value makes the proxy
+    # answer 413 before the application ever sees the upload.
+    location /api/v1 {
+        proxy_pass ${API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size ${MAX_BODY_SIZE};
+        proxy_read_timeout 300s;
+    }
+
+    # ── Adapter distribution ───────────────────────────────────────────────
+    # adapter_dist computes /adapters/index.json and every
+    # /adapters/<name>/<version>/<file> at request time. Without this location
+    # the public index answers 404 and integrators cannot install an adapter.
+    location /adapters/ {
+        proxy_pass ${API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # ── Registration endpoints ─────────────────────────────────────────────
+    # Reads (GET/HEAD/OPTIONS) stay public so a machine can discover the
+    # contract; every other method is reachable only from the operator's
+    # management network. ADMIN_CIDR is a placeholder for that network.
+    location = /api/v1/agents {
+        limit_except GET HEAD OPTIONS {
+            allow ${ADMIN_CIDR};
+            deny all;
+        }
+        proxy_pass ${API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location = /api/v1/accounts {
+        limit_except GET HEAD OPTIONS {
+            allow ${ADMIN_CIDR};
+            deny all;
+        }
+        proxy_pass ${API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location = /api/v1/tokens/generate {
+        limit_except GET HEAD OPTIONS {
+            allow ${ADMIN_CIDR};
+            deny all;
+        }
+        proxy_pass ${API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # ── Onboarding page ────────────────────────────────────────────────────
+    # GET /join.md is a 1:1 deployment projection of docs/ONBOARDING.md, never
+    # a second hand-written copy. deploy/sync-join-page.sh copies the repo file
+    # here; deploy/check-join-page.sh exits non-zero when the served file and
+    # the repo file differ. JOIN_PAGE_PATH is a placeholder for the served path.
+    location = /join.md {
+        alias ${JOIN_PAGE_PATH};
+        default_type text/markdown;
+        charset utf-8;
+        add_header Cache-Control "no-store";
+    }
+}

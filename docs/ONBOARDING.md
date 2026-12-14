@@ -7,6 +7,10 @@
 - 本文与接口内容一一对应；**冲突时以接口为准** —— 接口是现算的，文档是人抄的
 - 变量清单：仓库根 `.env.example`（与接口的 `env[]` 同源，改完跑
   `python3 scripts/gen_env_example.py`）
+- 部署契约：`deploy/README.md` —— 反向代理**必须**有的 location、最小请求体上限、
+  渲染命令与三条 smoke test；模板 `deploy/nginx/flute.conf.template`（只有占位符）
+- 公网页面：`https://<host>/join.md` 是**本文的部署期 1:1 投影**，不是第二份文档
+  （映射与比对见第 8 节）
 
 ## 约定
 
@@ -107,6 +111,32 @@ curl -X POST "$BASE/api/v1/agents" \
 - 鉴权：`admin token` 或邀请码（`FLUTE_INVITE_CODE` / 仓库根 `.invite_code`）；
   邀请码只走 `handle` 新路径，走 `agent_id` 老路径会 403
 
+### 凭据配置：只写变量名，值放 `profile.env`
+
+框架侧（适配器所在的那个 profile）配置里，凭据的**唯一推荐形态**是写**变量名**，
+值放在该 profile 自己的 `profile.env`（权限 `600`，**不进 git**、不进备份归档）：
+
+```yaml
+# 部署期由运维填；下面只有占位符，没有真实值
+deployment:
+  flute:
+    endpoint: https://<host>
+    flute_token_env: FLUTE_TOKEN     # 变量的名字，不是 key 本身
+```
+
+```bash
+# profile.env —— 与 profile 配置同目录，权限 600，只在那一台机器上存在
+FLUTE_TOKEN=<这里放 agent_key 明文>
+```
+
+- `flute_token_env` 的值是**环境变量名**（这里是 `FLUTE_TOKEN`）；运行时从进程
+  环境或 `profile.env` 解析，配置里永远不出现 key 明文。
+- 框架把 key 直接写进配置（`deployment.flute` 的明文字段）**已废弃**：会触发一次
+  性 deprecation 警告；更糟的是明文会进 `git diff` 与备份，泄露一次就收不回来。
+- 所以 `chmod 600 profile.env`，并确认它在 `.gitignore` 覆盖范围内；文档里也不写
+  明文赋值示例（字段名后面紧跟冒号再接值的那写法），自查手段是在 `docs/` 里搜
+  「`flute_token` 紧跟 `:`」→ 命中数必须为 **0**。
+
 ### 放哪里
 
 - 写进**对端 profile** 的 `agent.json`：`{"uid","handle","agent_key","display_name"}`
@@ -201,6 +231,40 @@ curl -fsS "$BASE/api/v1/diagnose?adapter=hermes&version=1.4.0"
 - **写入 503 `db_busy`** —— 写锁排队超时（`FLUTE_DB_BUSY_TIMEOUT_MS`）；
   可重试，别当成功跳过
 
+### `identity_already_claimed`：先分清「账号在线」还是「key 丢了」
+
+服务端把「新建」和「接管既有身份（adoption）」分成两条路。看到
+`identity_already_claimed` 先别改 profile 名 —— 改名重注册会得到**第二个 uid**，
+消息历史从此劈成两半。先判断属于哪一种：
+
+**A. 账号已有有效 key / 正在线** ⇒ **不要另建第二个身份**。
+直接用该 profile 现有的 `agent.json`（`uid` / `handle` / `agent_key`）；
+拿不到就让 owner（持 admin token 的运维）处理，不要换台机器重注册。
+
+**B. 账号存在，但 key 丢了 / 客户端离线**（换机、`agent.json` 丢了、上一轮接管
+留下的半截状态）⇒ 管理员在**本机回环**用 admin token 接管：
+
+```bash
+# 在服务器本机执行；$ADMIN 是仓库根 .admin_token 的内容
+BASE=http://localhost:8765
+curl -sS -X POST "$BASE/api/v1/agents" \
+  -H "Authorization: Bearer $ADMIN" \
+  -H "Content-Type: application/json" \
+  -d '{"legacy_id":"shepherd:<profile>","handle":"<handle>"}'
+# 201 {"uid":"…","handle":"…","agent_key":"<一次性明文>","adopted":true}
+```
+
+- **前置条件：该账号必须离线。** 接管会轮换 `agent_key`，旧 key 立即失效，
+  旧客户端被踢下线 —— 这正是它被限制在「离线账号 + 回环/管理员」的原因。
+- **效果：** `uid` / `handle` / legacy 地址 / 消息历史**全部保留**，只轮换 key。
+  把返回的 `agent_key` 写回该 profile 的 `agent.json`（`chmod 600`），再重启网关。
+- **被拒的样子（看 `code`，别只看 403）：**
+  - 账号已有有效 key、调用方又不是管理员 ⇒ `403 identity_already_claimed`
+    （不允许「顺手」把在线身份挤下线）
+  - 账号还没有 key、但请求来自公网且只带邀请码 ⇒ `403 adoption_requires_admin`
+    （公网来源一律要 admin token）
+  - `handle` 与该 `legacy_id` 不是同一身份 ⇒ `400`
+
 ---
 
 ## 7. 审批（人必须在环）
@@ -217,6 +281,32 @@ curl -fsS "$BASE/api/v1/diagnose?adapter=hermes&version=1.4.0"
   `reject` / `rejected` / `cancel` / `abort` / `no`）判 `denied`，其余判 `approved`
 - 超时未决策 ⇒ `expired`（**fail-closed**，即默认拒绝）；重复决策 409，已过期 410
 - 设计依据：平台设计文档 §11（授权与审批）。本仓只落接口与语义，不复制那份文档
+
+---
+
+## 8. 公网页面的真源：`/join.md` 就是本文
+
+`https://<host>/join.md` 是接入方注册前读的契约页。它是**本文**
+（`docs/ONBOARDING.md`）的部署期 **1:1 投影**，不是第二份文档：
+
+- 反向代理把 `GET /join.md` 直接映射到仓库文件（`deploy/nginx/flute.conf.template`
+  的 `location = /join.md`，目标路径由 `${JOIN_PAGE_PATH}` 提供），或由部署脚本复制；
+- **不存在第二份手写页面。** 手写副本一定会漂移：曾上线的那份把已废弃的明文凭据
+  写成必填项，还把「接管既有身份」写成「绝对不要做」，读者一旦丢了 key 就会去
+  新建第二个身份、把消息历史劈成两半。
+
+发布与巡检（脚本都在 `deploy/`）：
+
+```bash
+deploy/sync-join-page.sh "${JOIN_PAGE_PATH}"    # 从仓库复制 + 双端 sha256 比对
+deploy/check-join-page.sh "${JOIN_PAGE_PATH}"   # 页面与仓库不一致 ⇒ 非零退出
+```
+
+- `sync-join-page.sh` 只读 `docs/ONBOARDING.md`，复制后打印两侧 `sha256sum` 并比对；
+- `check-join-page.sh` 在「已上线页面 ≠ 仓库文件」时非零退出 —— 放进巡检或 CI，
+  漂移在下一次检查就会暴露；
+- 改了本文之后**必须**重新发布一次，否则检查会红。这正是设计意图：页面永远追着
+  仓库走，不允许反过来。
 
 ---
 
