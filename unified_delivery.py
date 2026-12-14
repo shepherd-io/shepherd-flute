@@ -236,13 +236,26 @@ def all_device_cursors(conn: sqlite3.Connection, device_id: str,
 
 
 def message_page(conn: sqlite3.Connection, conversation_id: str, after_seq: int,
-                 limit: int = REPLAY_BATCH_LIMIT) -> list:
-    """补发用的一页消息（`seq > after_seq`，按 seq 升序）。不校验参与者 —— 调用方先校验。"""
+                 limit: int = REPLAY_BATCH_LIMIT, *,
+                 exclude_sender_uid: str = "") -> list:
+    """补发用的一页消息（`seq > after_seq`，按 seq 升序）。不校验参与者 —— 调用方先校验。
+
+    `exclude_sender_uid`：**只补对端**（#11）。补发是「把错过的补给我」，
+    把我自己发的消息回放给我自己既没有信息量，也会让客户端把自家消息当
+    新入站再处理一遍（自己发的话又被当成别人说的话）。过滤放在 SQL 里 ⇒
+    LIMIT / 分页语义不变（拿到的一页仍是「我方之外的下 N 条」），也不会
+    因为一串自家消息把游标推进卡住。
+    """
     limit = max(1, min(int(limit or REPLAY_BATCH_LIMIT), REPLAY_BATCH_LIMIT))
-    rows = conn.execute(
-        "SELECT * FROM flute_messages WHERE unified_conv_id = ? AND seq IS NOT NULL"
-        " AND seq > ? ORDER BY seq ASC LIMIT ?",
-        (conversation_id, int(after_seq or 0), limit)).fetchall()
+    sql = ("SELECT * FROM flute_messages WHERE unified_conv_id = ?"
+           " AND seq IS NOT NULL AND seq > ?")
+    args: list = [conversation_id, int(after_seq or 0)]
+    if exclude_sender_uid:
+        sql += " AND COALESCE(sender_uid, '') != ?"
+        args.append(exclude_sender_uid)
+    sql += " ORDER BY seq ASC LIMIT ?"
+    args.append(limit)
+    rows = conn.execute(sql, tuple(args)).fetchall()
     return [dict(r) for r in rows]
 
 

@@ -661,6 +661,81 @@ def message_payload(conn, row, *, sender_account=None, uid: str = "",
     }
 
 
+# ── WS 帧：唯一形状来源 ────────────────────────────────────────────
+#
+# WS 面（实时帧 / 补发帧）**不**把裸 DB 行发上线：形状唯一来源是
+# `message_payload()`（与 HTTP 面同一份）。帧上只允许多两类键：
+#
+#   * `WS_FRAME_EXTRA_KEYS`      —— 文档化的帧级加法（目前只有 `replayed`）
+#   * `WS_FRAME_DEPRECATED_ALIASES` / `WS_FRAME_DEPRECATED_EXTRAS`
+#                                —— 给 v0.x 旧适配器留的**读法**（值从 DB 行
+#                                   原样带出，语义不新增）：
+#
+# 身份**只看 `sender_uid`**（`sender` 是旧名字，不可用于鉴权/过滤）；
+# `conversation_id` 在 WS 与 HTTP 两个面都是统一会话号 `cv_…`，
+# legacy `conv-…` 只在 `legacy_conversation_id` 里出现。
+# 契约与对照表：docs/ws-message-frames.md。
+WS_FRAME_EXTRA_KEYS = ("replayed",)
+
+#: 形状层面的旧名字（每帧都带，值取自 DB 行）
+WS_FRAME_DEPRECATED_ALIASES = (
+    "sender",               # 旧：发送方 agent_id 文本（权威字段是 sender_uid）
+    "type",                 # 旧：= msg_type
+    "channel_id",           # 旧：频道键（DM 也有）
+    "story_id",             # 旧：Story 归属
+    "origin",               # 旧：来源标记
+    "to_name",              # 旧：收件方显示名
+    "target_uid",           # 旧：收件方 uid（与 sender_uid 成对）
+    "unified_conv_id",      # 旧：= conversation_id（同值，兼容旧读法）
+    "legacy_conversation_id",   # legacy `conv-…`：**明确命名**，不占 conversation_id
+)
+
+#: 只在**实时帧**的旧调用点出现的键（补发帧不带）
+WS_FRAME_DEPRECATED_EXTRAS = (
+    "dm",                   # 旧：这是一条 DM
+    "to",                   # 旧：收件方标签
+    "conversation",         # 旧：v4.5 会话回执（终态提示）
+)
+
+
+def _row_value(row, key: str, default=""):
+    """从 DB 行（`sqlite3.Row` 或 dict）取一个键；缺列/空值都退回 `default`。"""
+    try:
+        value = row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return default if value is None else value
+
+
+def ws_message_frame(conn, row, *, uid: str = "", replayed: bool = False,
+                     extra: "dict | None" = None) -> dict:
+    """一条消息 → WS 帧（实时帧与补发帧同一形状）。
+
+    `message_payload()` 是唯一形状来源；这里只补**显式废弃别名**（见
+    `WS_FRAME_DEPRECATED_ALIASES`）与帧级加法 `replayed`（仅补发）。
+
+    `uid` 是**收件方/读者**的 uid：`reactions[].mine` 与 `sender_kind` 的判定
+    都按它算（与 HTTP 面同口径）。频道广播一次编码投多方时传 `""`。
+    """
+    frame = message_payload(conn, row, uid=uid)
+    frame["sender"] = _row_value(row, "sender")
+    frame["type"] = frame["msg_type"]
+    frame["channel_id"] = _row_value(row, "channel_id")
+    frame["story_id"] = _row_value(row, "story_id")
+    frame["origin"] = _row_value(row, "origin")
+    frame["to_name"] = _row_value(row, "to_name")
+    frame["target_uid"] = _row_value(row, "target_uid")
+    # 旧名字：统一会话号（与 conversation_id 同值，不再承载 legacy conv-…）
+    frame["unified_conv_id"] = frame["conversation_id"]
+    # legacy 会话号只在明确命名的字段里出现
+    frame["legacy_conversation_id"] = _row_value(row, "conversation_id")
+    if replayed:
+        frame["replayed"] = True
+    if extra:
+        frame.update(extra)
+    return frame
+
+
 def conversation_payload(conn, row, uid: str) -> dict:
     """一条会话的对外形状（会话列表 / 单条会话共用）。"""
     peer_uid = row["participant_hi"] if row["participant_lo"] == uid else row["participant_lo"]
@@ -868,5 +943,7 @@ __all__ = [
     "insert_message", "find_by_client_msg_id",
     "send_message", "list_conversations", "get_conversation", "list_messages",
     "parse_meta", "message_payload", "conversation_payload",
+    "WS_FRAME_EXTRA_KEYS", "WS_FRAME_DEPRECATED_ALIASES",
+    "WS_FRAME_DEPRECATED_EXTRAS", "ws_message_frame",
     "upsert_receipt", "record_receipt",
 ]
