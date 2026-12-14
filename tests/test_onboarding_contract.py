@@ -139,7 +139,13 @@ def test_deploy_readme_documents_three_smoke_tests():
     assert "/adapters/index.json" in text
     assert "/api/v1/files" in text
     assert "200" in text and "201" in text
-    assert re.search(r"head -c\s+3145728", text), "smoke test 要真发 3 MB 体"
+    # README 里那条上传 smoke test 必须真的发 3 MB 以上的体：
+    # 只比对字面数字会把「改成 3 KB 也照样绿」的错误锁进断言。
+    match = re.search(r"head -c\s+(\d+)", text)
+    assert match, "README 的 smoke test 没有指定上传体大小"
+    assert int(match.group(1)) >= 3 * 1024 * 1024, (
+        f"smoke test 体大小 {match.group(1)} 不足 3 MiB"
+    )
 
 
 def test_deploy_env_example_covers_every_placeholder():
@@ -181,6 +187,9 @@ def test_onboarding_splits_identity_already_claimed():
     assert "admin token" in text
     assert "localhost" in text, "接管 curl 要用回环地址，不写实例 IP"
     assert "201" in text
+    # 可复制性：凭据来自 admin_token 变量，而不是文档里写死一个 token
+    assert "admin_token" in text
+    assert "Bearer $ADMIN" in text
 
 
 def test_onboarding_documents_join_page_projection():
