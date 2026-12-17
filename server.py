@@ -144,6 +144,7 @@ import agent_progress
 import approvals
 import files
 import im_events
+import invites
 import onboarding
 import reactions
 import unified_delivery
@@ -317,6 +318,26 @@ def _invite_codes() -> set[str]:
     except OSError:
         pass
     return codes
+
+
+def consume_invite(code: str, used_by_uid: str = "") -> bool:
+    """统一邀请码消费口（issue #14）：三个注册调用点都走这里。
+
+    判据顺序：
+      1. **静态码**（`FLUTE_INVITE_CODE` / `.invite_code`）⇒ 直接放行，**不消费**
+         （保持今天的行为：可重复使用）。
+      2. **一次性邀请**（`invites` 表）⇒ `invites.consume_invite()` 的原子 UPDATE，
+         只有刚好改到 1 行才算成功（并发两次只有一次成功）。
+
+    失败（过期 / 已撤销 / 已使用 / 不存在）一律返回 False，不区分原因、不回显码。
+    """
+    code = str(code or "").strip()
+    if not code:
+        return False
+    static_codes = _invite_codes()
+    if static_codes and any(secrets.compare_digest(code, static) for static in static_codes):
+        return True
+    return invites.consume_invite(code, used_by_uid=used_by_uid)
 
 
 def verify_agent_token(token: str) -> dict | None:
@@ -1347,8 +1368,61 @@ class FluteHandler(BaseHTTPRequestHandler):
 
     # ── v5.0 身份：请求方是谁（单一出口）──────────────────────────
     def _bearer_token(self) -> str:
-        """`Authorization: Bearer <token>` ⇒ token（无则空串）。"""
+        """`Authorization: Bearer *** ⇒ token（无则空串）。"""
         return self.headers.get("Authorization", "").replace("Bearer ", "").strip()
+
+    # ── 一次性邀请签发凭据（issue #14）────────────────────────────
+    def _invite_issuer_token(self) -> str:
+        """`FLUTE_INVITE_ISSUER_TOKEN`：只允许调用 `/api/v1/invites*`。"""
+        return (os.environ.get("FLUTE_INVITE_ISSUER_TOKEN") or "").strip()
+
+    def _is_invite_issuer_token(self, token: str) -> bool:
+        """该 token 是不是签发凭据？（未配置 / 配成 admin token 均不算）"""
+        issuer = self._invite_issuer_token()
+        token = str(token or "").strip()
+        if not issuer or not token:
+            return False
+        if ADMIN_TOKEN and (issuer == ADMIN_TOKEN or token == ADMIN_TOKEN):
+            # 禁止用 admin token 代签：配置冲突时 invite 路由保持关闭
+            return False
+        return secrets.compare_digest(token, issuer)
+
+    def _is_invite_issuer_request(self) -> bool:
+        return self._is_invite_issuer_token(self._bearer_token())
+
+    def _invite_route_authorized(self) -> bool:
+        """邀请管理路由（`/api/v1/invites*`）的唯一准入：专用签发凭据。
+
+        未配置 `FLUTE_INVITE_ISSUER_TOKEN` ⇒ 关闭（403）；admin token 不算数。
+        """
+        return self._is_invite_issuer_token(self._bearer_token())
+
+    @staticmethod
+    def _is_invite_route_path(parts) -> bool:
+        return (len(parts) >= 3 and parts[0] == "api" and parts[1] == "v1"
+                and parts[2] == "invites")
+
+    def _invite_candidates(self, body) -> list[str]:
+        """一次请求里可能携带邀请码的位置：body.invite 优先，其次 Bearer。"""
+        candidates: list[str] = []
+        invite = str((body or {}).get("invite") or "").strip()
+        if invite:
+            candidates.append(invite)
+        token = self._bearer_token()
+        if token and not self._is_invite_issuer_token(token) and token not in candidates:
+            candidates.append(token)
+        return candidates
+
+    def _consume_operator_invite(self, body, *, used_by_uid: str) -> bool:
+        """尝试用请求里的邀请码（静态或一次性）完成一次授权。
+
+        静态码不消费（兼容）；一次性邀请由 `consume_invite()` 原子消费。
+        失败返回 False，调用方一律 403。
+        """
+        for code in self._invite_candidates(body):
+            if consume_invite(code, used_by_uid=used_by_uid):
+                return True
+        return False
 
     def _is_loopback(self) -> bool:
         """本机回环？—— 无凭据兼容路径的**唯一**准入判据（真源 §七.2）。
@@ -1360,7 +1434,12 @@ class FluteHandler(BaseHTTPRequestHandler):
 
         直连 `127.0.0.1:8765` 的调用不带这些头 ⇒ 兼容路径照旧；
         经代理来的请求一定带头 ⇒ 必须带凭据。
+
+        显式携带 invite 签发凭据的请求**不算**回环免凭据调用：它只允许走
+        `/api/v1/invites*`，不得借回环兜底落到别的管理/写入路由。
         """
+        if self._is_invite_issuer_request():
+            return False
         if self.client_address[0] not in ("127.0.0.1", "::1", "localhost"):
             return False
         headers = getattr(self, "headers", None)
@@ -1388,6 +1467,9 @@ class FluteHandler(BaseHTTPRequestHandler):
             return {"kind": "none"}
         if token == ADMIN_TOKEN:
             return {"kind": "admin", "via": "admin_token"}
+        if self._is_invite_issuer_token(token):
+            # 签发凭据只用于 /api/v1/invites*；不是 admin、不是 agent。
+            return {"kind": "invite_issuer", "via": "invite_issuer_token"}
         agent = verify_agent_token(token)
         if agent:
             return {
@@ -1505,6 +1587,11 @@ class FluteHandler(BaseHTTPRequestHandler):
 
     def _do_get(self):
         path_parts, qs = self._parse_path()
+
+        # 签发凭据只用于 /api/v1/invites*；出现在其它路由一律 403
+        if self._is_invite_issuer_request() and not self._is_invite_route_path(path_parts):
+            return self._send_error(
+                403, "invite issuer credential is only valid on /api/v1/invites*")
 
         # Root: 不对外提供说明页（产品入口在 chat 域名的登录态网页里）。
         # 仅保留一个最小的 404，避免公网出现无鉴权页面。
@@ -1668,6 +1755,11 @@ class FluteHandler(BaseHTTPRequestHandler):
         if parts[0] == "convergence" and len(parts) >= 2 and parts[1] == "audit":
             return self._convergence_audit(qs)
 
+        # ── 一次性注册邀请（issue #14）──
+        # GET /api/v1/invites?for_uid=  —— 邀请元数据列表（绝不含明文 / 哈希）
+        if parts[0] == "invites" and len(parts) == 1:
+            return self._list_invites(qs)
+
         # ── B1 人类客户端：账号目录（只读）──────────────────────────────
         # GET /api/v1/accounts?kind=&status=          —— 账号目录（人 / agent 同表）
         # GET /api/v1/accounts/{uid|handle}           —— 单个账号
@@ -1719,6 +1811,11 @@ class FluteHandler(BaseHTTPRequestHandler):
     def _do_post(self):
         path_parts, qs = self._parse_path()
 
+        # 签发凭据只用于 /api/v1/invites*；出现在其它路由一律 403
+        if self._is_invite_issuer_request() and not self._is_invite_route_path(path_parts):
+            return self._send_error(
+                403, "invite issuer credential is only valid on /api/v1/invites*")
+
         if len(path_parts) >= 2 and path_parts[0] == "api" and path_parts[1] == "v1":
             return self._handle_v1_post(path_parts[2:], qs)
 
@@ -1732,6 +1829,10 @@ class FluteHandler(BaseHTTPRequestHandler):
         if parts and parts[0] == "files" and len(parts) == 1:
             return self._post_file_upload()
         body = self._read_body()
+
+        # POST /api/v1/invites —— 签发一次性注册邀请（issue #14）
+        if parts[0] == "invites" and len(parts) == 1:
+            return self._post_invite(body)
 
         # /api/v1/tokens/generate  (v2.1: generate token for dynamic join)
         if parts[0] == "tokens" and len(parts) >= 2 and parts[1] == "generate":
@@ -1818,6 +1919,11 @@ class FluteHandler(BaseHTTPRequestHandler):
     def _do_delete(self):
         path_parts, qs = self._parse_path()
 
+        # 签发凭据只用于 /api/v1/invites*；出现在其它路由一律 403
+        if self._is_invite_issuer_request() and not self._is_invite_route_path(path_parts):
+            return self._send_error(
+                403, "invite issuer credential is only valid on /api/v1/invites*")
+
         # /api/v1/messages/{msg_id}/reactions/{emoji}  —— 取消表情（设计 §7.3）
         # emoji 在路径里是 percent-encoded ⇒ 取出后必须 unquote（否则删不到原键）。
         if (len(path_parts) == 6 and path_parts[0] == "api"
@@ -1832,6 +1938,11 @@ class FluteHandler(BaseHTTPRequestHandler):
                 and path_parts[4] == "device-keys"):
             return self._revoke_device_keys(
                 path_parts[3], path_parts[5] if len(path_parts) == 6 else "")
+
+        # /api/v1/invites/{invite_id} —— 撤销未用邀请（issue #14）
+        if (len(path_parts) == 4 and path_parts[0] == "api"
+                and path_parts[1] == "v1" and path_parts[2] == "invites"):
+            return self._delete_invite(path_parts[3])
 
         if len(path_parts) >= 4 and path_parts[0] == "api" and path_parts[1] == "v1":
             # /api/v1/channels/:id/members/:agent
@@ -2276,6 +2387,66 @@ class FluteHandler(BaseHTTPRequestHandler):
             "alerts": alerts,
         })
 
+    # ── 一次性注册邀请（issue #14）──────────────────────────────────
+    def _post_invite(self, body):
+        """`POST /api/v1/invites` —— 按人类签发一次性注册邀请（明文只回一次）。"""
+        if not self._invite_route_authorized():
+            return self._send_error(
+                403, "invite issuer credential required (FLUTE_INVITE_ISSUER_TOKEN)")
+        raw_uid = str(body.get("for_uid") or "").strip()
+        if not raw_uid:
+            return self._send_error(400, "for_uid is required")
+        try:
+            for_uid = identity.normalize_uid(raw_uid)
+        except identity.InvalidUID as exc:
+            return self._send_error(400, str(exc))
+        try:
+            result = invites.issue_invite(
+                for_uid,
+                ttl_minutes=body.get("ttl_minutes"),
+                note=body.get("note") or "",
+            )
+        except invites.InviteError as exc:
+            return self._send_json({"error": str(exc), "code": exc.code}, exc.status)
+        except sqlite3.OperationalError as exc:
+            return self._db_write_conflict(exc, op="invites:issue")
+        # 🔴 只记 invite_id / for_uid，绝不打印明文邀请码
+        _ws_out(f"[flute] invite issued: invite_id={result['invite_id']} "
+                f"for_uid={result['for_uid']} expires_at={result['expires_at']}")
+        return self._send_json(result, 201)
+
+    def _list_invites(self, qs):
+        """`GET /api/v1/invites?for_uid=` —— 元数据列表（无明文、无哈希）。"""
+        if not self._invite_route_authorized():
+            return self._send_error(
+                403, "invite issuer credential required (FLUTE_INVITE_ISSUER_TOKEN)")
+        raw_uid = (qs.get("for_uid", [""])[0] or "").strip()
+        for_uid = None
+        if raw_uid:
+            try:
+                for_uid = identity.normalize_uid(raw_uid)
+            except identity.InvalidUID as exc:
+                return self._send_error(400, str(exc))
+        try:
+            rows = invites.list_invites(for_uid)
+        except sqlite3.OperationalError as exc:
+            return self._db_write_conflict(exc, op="invites:list")
+        return self._send_json(rows)
+
+    def _delete_invite(self, invite_id):
+        """`DELETE /api/v1/invites/{invite_id}` —— 撤销未用邀请。"""
+        if not self._invite_route_authorized():
+            return self._send_error(
+                403, "invite issuer credential required (FLUTE_INVITE_ISSUER_TOKEN)")
+        try:
+            result = invites.revoke_invite(invite_id)
+        except invites.InviteError as exc:
+            return self._send_json({"error": str(exc), "code": exc.code}, exc.status)
+        except sqlite3.OperationalError as exc:
+            return self._db_write_conflict(exc, op="invites:revoke")
+        _ws_out(f"[flute] invite revoked: invite_id={invite_id}")
+        return self._send_json(result)
+
     def _register_agent(self, body):
         """注册智能体（真源 §六）。
 
@@ -2290,28 +2461,27 @@ class FluteHandler(BaseHTTPRequestHandler):
             别名（过渡期双写），响应**追加** `uid` / `handle`（旧键逐字不动）
 
         鉴权：平台管理员（admin token）或**邀请码**（`FLUTE_INVITE_CODE` 环境变量 /
-        仓库根 `.invite_code`，一行一个）。两者都没配 ⇒ 只剩管理员通道。
+        仓库根 `.invite_code`，一行一个；或 `POST /api/v1/invites` 签发的一次性邀请，
+        见 issue #14）。两者都没配 ⇒ 只剩管理员通道。
+
+        一次性邀请在**真正要建号/接管时**才由 `consume_invite()` 原子消费：
+        被 403/400 拒绝的请求不会烧掉邀请码，并发两次只有一次能消费成功。
         """
         principal = self._principal()
-        token = self._bearer_token()
-        invite = str(body.get("invite") or "").strip()
-        codes = _invite_codes()
-        invite_ok = bool(codes) and ((token in codes) or (invite in codes))
         is_admin = principal["kind"] == "admin"
-        if not (is_admin or invite_ok):
-            return self._send_error(
-                403, "Admin token or invite code required. Use Authorization: Bearer ***")
-
         handle_raw = str(body.get("handle") or "").strip()
         legacy_id = str(body.get("legacy_id") or "").strip()
         if legacy_id:
             return self._register_with_legacy_id(
                 body, legacy_id, handle_raw, is_admin=is_admin)
         if handle_raw:
-            return self._register_account(body, handle_raw)
+            return self._register_account(body, handle_raw, is_admin=is_admin)
 
         # ── 存量路径：agent_id 主导（老适配器 / 老脚本）────────────────
         if not is_admin:
+            if not self._invite_candidates(body):
+                return self._send_error(
+                    403, "Admin token or invite code required. Use Authorization: Bearer ***")
             # 邀请码只能走新路径：老路径能指定任意 agent_id，等于身份可伪造
             return self._send_error(
                 403, "存量注册（agent_id）只接受平台管理员凭据；邀请码请改用 handle 注册")
@@ -2402,7 +2572,7 @@ class FluteHandler(BaseHTTPRequestHandler):
                     400,
                     f"legacy_id '{legacy_id}' 解析不到既有账号；要新建请同时给 handle",
                 )
-            return self._register_account(body, handle_raw)
+            return self._register_account(body, handle_raw, is_admin=is_admin)
 
         has_key = accounts.count_keys(account["uid"]) > 0
         if not is_admin:
@@ -2423,6 +2593,10 @@ class FluteHandler(BaseHTTPRequestHandler):
                     "handle": account["handle"],
                     "hint": "公网来源请让管理员用 admin token 接管",
                 }, 403)
+            # 鉴权最后一道（在真正接管前）：静态码放行 / 一次性邀请原子消费
+            if not self._consume_operator_invite(body, used_by_uid=account["uid"]):
+                return self._send_error(
+                    403, "Admin token or invite code required. Use Authorization: Bearer ***")
 
         # 先补齐传输面（消息/连接仍以 agent_id 为键），**再**轮换凭据：
         # 传输面失败时账号还没被动过，调用方可以原样重试。
@@ -2479,12 +2653,18 @@ class FluteHandler(BaseHTTPRequestHandler):
             conn.close()
         return uid
 
-    def _register_account(self, body, handle_raw):
+    def _register_account(self, body, handle_raw, *, is_admin=None):
         """按 `handle` 注册一个账号，返回一次性明文 `agent_key`。
 
         可选 `uid`：由**内核铸造**并带来的身份（统一 UID 设计 §3）。给了就用它，
         不给仍由牧笛自铸（独立牧笛 / 老调用方）。带了别人的 uid ⇒ 409，绝不静默换号。
+
+        鉴权：`is_admin`（admin token）或邀请码（静态码 / 一次性邀请）。非管理员在
+        真正建号前调用统一 `consume_invite()`；一次性邀请的 `used_by_uid` 记的是
+        本次将要创建的账号 uid。
         """
+        if is_admin is None:
+            is_admin = self._principal().get("kind") == "admin"
         display_name = str(body.get("display_name") or "").strip()
         framework = str(body.get("framework") or "").strip()
         if not display_name:
@@ -2534,10 +2714,36 @@ class FluteHandler(BaseHTTPRequestHandler):
                     "hint": "同一身份重复注册请带 legacy_id 走接管；换号请换 uid",
                 }, 409)
 
+        uid_to_use = proposed or None
+        if not is_admin:
+            if not self._invite_candidates(body):
+                return self._send_error(
+                    403, "Admin token or invite code required. Use Authorization: Bearer ***")
+            # 已知 handle 冲突先拒：不让一个必然失败的请求烧掉一次性邀请码
+            if accounts.get_by_handle(handle):
+                return self._send_error(409, f"handle 已被占用，可换一个（{handle}）")
+            # 一次邀请消费要记 used_by_uid ⇒ 先铸好本次账号 uid
+            if not uid_to_use:
+                for _ in range(3):
+                    candidate = identity.new_uid()
+                    conn = get_connection()
+                    try:
+                        clash = accounts.get_by_uid(candidate, conn=conn)
+                    finally:
+                        conn.close()
+                    if not clash:
+                        uid_to_use = candidate
+                        break
+            if not uid_to_use:
+                return self._send_error(500, "注册失败：无法分配 uid，请重试")
+            if not self._consume_operator_invite(body, used_by_uid=uid_to_use):
+                return self._send_error(
+                    403, "Admin token or invite code required. Use Authorization: Bearer ***")
+
         try:
             account = accounts.create_account(
                 handle=handle, display_name=display_name, framework=framework,
-                uid=proposed or None)
+                uid=uid_to_use)
         except sqlite3.IntegrityError as exc:
             if "accounts.uid" in str(exc) or "agent_accounts.uid" in str(exc):
                 return self._send_json({
@@ -2639,9 +2845,6 @@ class FluteHandler(BaseHTTPRequestHandler):
             return self._register_account(body, handle)
         if kind != "human":
             return self._send_error(400, f"kind 取值非法（human / agent / app）：{kind!r}")
-        if not self._account_operator_ok(body):
-            return self._send_error(
-                403, "Admin token or invite code required. Use Authorization: Bearer ***")
 
         uid_raw = str(body.get("uid") or "").strip()
         if not uid_raw:
@@ -2684,7 +2887,16 @@ class FluteHandler(BaseHTTPRequestHandler):
                 payload["handle_ignored"] = handle
             if display_name != existing["display_name"]:
                 payload["display_name_ignored"] = display_name
+            if not self._account_operator_ok(body, used_by_uid=uid):
+                return self._send_error(
+                    403, "Admin token or invite code required. Use Authorization: Bearer ***")
             return self._send_json(payload, 200)
+
+        if accounts.get_by_handle(handle):
+            return self._send_error(409, f"handle 已被占用，可换一个（{handle}）")
+        if not self._account_operator_ok(body, used_by_uid=uid):
+            return self._send_error(
+                403, "Admin token or invite code required. Use Authorization: Bearer ***")
 
         try:
             account = accounts.create_human_account(
@@ -2712,15 +2924,14 @@ class FluteHandler(BaseHTTPRequestHandler):
         return self._send_json(payload, 201)
 
     # ── B1: 人类凭据（device_key）：签发 / 清单 / 吊销 ────────────────
-    def _account_operator_ok(self, body) -> bool:
-        """运维口鉴权：admin token 或邀请码 —— 与 `POST /api/v1/agents` 同一套。"""
+    def _account_operator_ok(self, body, *, used_by_uid: str = "") -> bool:
+        """运维口鉴权：admin token 或邀请码 —— 与 `POST /api/v1/agents` 同一套。
+
+        邀请码走统一 `consume_invite()`：静态码放行（兼容），一次性邀请原子消费。
+        """
         if self._principal().get("kind") == "admin":
             return True
-        codes = _invite_codes()
-        if not codes:
-            return False
-        return (self._bearer_token() in codes
-                or str(body.get("invite") or "").strip() in codes)
+        return self._consume_operator_invite(body, used_by_uid=used_by_uid)
 
     def _device_key_authorized(self, uid: str, body) -> bool:
         """谁能动这台设备的凭据：管理员、该账号自己（已持有效 device_key）、或邀请码。"""
@@ -2729,7 +2940,7 @@ class FluteHandler(BaseHTTPRequestHandler):
             return True
         if principal.get("kind") == "human" and principal.get("uid") == uid:
             return True
-        return self._account_operator_ok(body)
+        return self._account_operator_ok(body, used_by_uid=uid)
 
     def _human_account_or_none(self, uid_value: str):
         """`(account, error_response)`：只接受形状合法的 uid，账号必须存在且是 human。"""
