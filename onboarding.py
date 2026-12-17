@@ -229,6 +229,11 @@ ENV_VARS: List[Dict[str, Any]] = [
         "note": "注册邀请码（逗号分隔多个；也可放仓库根 .invite_code，一行一个）；留空 = 只有 admin token 能注册",
     },
     {
+        "name": "FLUTE_INVITE_ISSUER_TOKEN", "group": "注册与日志", "required": False,
+        "default": "",
+        "note": "一次性邀请签发凭据：只允许调用 /api/v1/invites*；留空 = invite 路由关闭（403）；不得与 admin token 相同",
+    },
+    {
         "name": "FLUTE_LOG_DEBUG", "group": "注册与日志", "required": False,
         "default": "0",
         "note": "调试日志开关（1 开）；日志前缀与级别判据见 docs/delivery-reliability.md §六",

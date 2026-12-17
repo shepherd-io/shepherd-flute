@@ -110,6 +110,9 @@ curl -X POST "$BASE/api/v1/agents" \
   不要另建第二个：`{"legacy_id":"…","handle":"…"}` → `201 {…, "adopted": true}`
 - 鉴权：`admin token` 或邀请码（`FLUTE_INVITE_CODE` / 仓库根 `.invite_code`）；
   邀请码只走 `handle` 新路径，走 `agent_id` 老路径会 403
+- **一次性邀请**（门户按人类签发、带过期、单次使用）：`POST /api/v1/invites`，
+  签发凭据 `FLUTE_INVITE_ISSUER_TOKEN`，注册照旧把码放进 `invite` 字段或 Bearer。
+  详见 [docs/invites.md](invites.md)。
 
 ### 凭据配置：只写变量名，值放 `profile.env`
 

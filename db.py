@@ -314,6 +314,8 @@ def ensure_schema():
     _ensure_reactions(conn)
     # 授权对象（设计 approval.md §11.1）：独立表 `approvals`，不写 flute_messages、不占 seq
     _ensure_approvals(conn)
+    # 一次性注册邀请（issue #14）：独立表 `invites`，只存 sha256（明文只回一次）
+    _ensure_invites(conn)
     conn.commit()
     conn.close()
 
@@ -464,6 +466,16 @@ def _ensure_approvals(conn):
     import approvals
     conn.row_factory = sqlite3.Row
     approvals.ensure_schema(conn)
+
+
+def _ensure_invites(conn):
+    """一次性注册邀请（issue #14）：独立表 `invites`（幂等，只做加法）。
+
+    实现只在 `invites` 一处；库里只存 sha256，明文只在签发响应里出现一次。
+    """
+    import invites
+    conn.row_factory = sqlite3.Row
+    invites.ensure_schema(conn)
 
 
 def seed_channels():
