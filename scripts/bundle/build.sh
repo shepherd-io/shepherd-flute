@@ -83,6 +83,8 @@ UV_SHA_LINUX_X86_64="$(awk -F'"' '/UV_PIN_SHA256="[0-9a-f]+"/ { print $2; exit }
 
 FLUTE_VERSION="$(awk -F'"' '/^FLUTE_VERSION=/ { print $2; exit }' "$INSTALL_SH" 2>/dev/null || true)"
 [ -n "$FLUTE_VERSION" ] || FLUTE_VERSION="0.2.0"
+BUNDLE_VERSION="$(awk -F'"' '/^FLUTE_BUNDLE_VERSION=/ { print $2; exit }' "$INSTALL_SH" 2>/dev/null || true)"
+[ -n "$BUNDLE_VERSION" ] || BUNDLE_VERSION="$FLUTE_VERSION"
 
 command -v python3 >/dev/null 2>&1 || die "构建需要 python3（生成 manifest/facts 的 JSON）"
 command -v sha256sum >/dev/null 2>&1 || die "构建需要 sha256sum（摘要闸门）"
@@ -90,7 +92,7 @@ command -v tar >/dev/null 2>&1 || die "构建需要 tar"
 command -v zstd >/dev/null 2>&1 || die "构建需要 zstd（bundle 是 .tar.zst）—— apt install zstd"
 [ -f "$REQ_FILE" ] || die "找不到 $REQ_FILE（依赖的唯一真源）"
 
-bundle_name() { printf 'shepherd-flute-bundle-%s-%s.tar.zst' "$FLUTE_VERSION" "$BUNDLE_TARGET"; }
+bundle_name() { printf 'shepherd-flute-bundle-%s-%s.tar.zst' "$BUNDLE_VERSION" "$BUNDLE_TARGET"; }
 
 # ── 下载 + 校验 ──────────────────────────────────────────────────────────
 fetch_verified() {  # <url> <out> <sha256> <标签>
@@ -155,7 +157,7 @@ PY
 }
 
 json_manifest() {  # <out> <bundle_bytes> <dist_bytes> <cache_bytes> <tools_bytes> <req_count>
-  python3 - "$1" "$2" "$3" "$4" "$5" "$6" "$FLUTE_VERSION" "$BUNDLE_TARGET" \
+  python3 - "$1" "$2" "$3" "$4" "$5" "$6" "$BUNDLE_VERSION" "$BUNDLE_TARGET" \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PY_VERSION" "$PY_ENTRY" "$PY_TARBALL" "$PY_SHA" \
     "$UV_VERSION" "$UV_ENTRY" "$UV_TARBALL" "$UV_SHA_LINUX_X86_64" <<'PY'
 import json, sys
