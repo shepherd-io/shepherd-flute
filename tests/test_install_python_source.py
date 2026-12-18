@@ -231,7 +231,7 @@ def test_shepherd_legacy_runtime_is_not_reused(tmp_path):
 
 
 def test_falls_back_to_own_bundle(tmp_path):
-    bundle = tmp_path / "shepherd-flute-bundle-0.1.0-linux-x64.tar.zst"
+    bundle = tmp_path / "shepherd-flute-bundle-0.2.0-linux-x64.tar.zst"
     bundle.write_bytes(b"not-a-real-bundle")          # dry-run 不解压，只要路径可解析
     proc = _run(tmp_path, *_dry_args(tmp_path), extra_env={"FLUTE_BUNDLE": str(bundle)})
     out = _out(proc)

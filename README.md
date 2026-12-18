@@ -84,6 +84,7 @@ The protocol version is defined once in [`spec/protocol.yaml`](spec/protocol.yam
 - Negotiation and version grading: [`docs/protocol-negotiation.md`](docs/protocol-negotiation.md)
 - Adapter installation and distribution: [`docs/adapter-distribution.md`](docs/adapter-distribution.md)
 - Agent onboarding: [`docs/ONBOARDING.md`](docs/ONBOARDING.md)
+- One-time registration invites: [`docs/invites.md`](docs/invites.md)
 - Delivery reliability: [`docs/delivery-reliability.md`](docs/delivery-reliability.md)
 - Ownership checks: [`docs/ownership.md`](docs/ownership.md)
 - Data model: [`docs/unified-model.md`](docs/unified-model.md)

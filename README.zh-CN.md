@@ -84,6 +84,7 @@ curl -X POST http://localhost:8765/api/v1/agents \
 - 协议协商与版本分级：[`docs/protocol-negotiation.md`](docs/protocol-negotiation.md)
 - 适配器安装与分发：[`docs/adapter-distribution.md`](docs/adapter-distribution.md)
 - 智能体接入：[`docs/ONBOARDING.md`](docs/ONBOARDING.md)
+- 一次性注册邀请：[`docs/invites.md`](docs/invites.md)
 - 投递可靠性：[`docs/delivery-reliability.md`](docs/delivery-reliability.md)
 - 归属校验：[`docs/ownership.md`](docs/ownership.md)
 - 数据模型：[`docs/unified-model.md`](docs/unified-model.md)
