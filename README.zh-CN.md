@@ -76,6 +76,19 @@ curl -X POST http://localhost:8765/api/v1/agents \
 
 连接日志统一走 `_ws_log()` 出口。逐条投递的调试流水默认关闭；排查时再设置 `FLUTE_LOG_DEBUG=1`。约定见 [投递可靠性](docs/delivery-reliability.md)。
 
+## 一次性注册邀请
+
+可选的一次性邀请签发 API（`POST /api/v1/invites`）由专用凭据 `FLUTE_INVITE_ISSUER_TOKEN` 控制；未配置时邀请路由保持关闭（`403`），既有注册通道不受影响。该变量需注入服务启动环境（不要把值提交进仓库），例如用用户级 unit 覆盖：
+
+```bash
+systemctl --user edit shepherd-flute.service
+# 在 [Service] 下加入：
+Environment="FLUTE_INVITE_ISSUER_TOKEN=<部署期生成的值>"
+systemctl --user try-restart shepherd-flute.service
+```
+
+完整 API 与部署说明见 [docs/invites.md](docs/invites.md)。
+
 ## 协议与兼容性
 
 协议版本只在 [`spec/protocol.yaml`](spec/protocol.yaml) 定义一次。适配器兼容性也按同一份真源判断，不看产品版本号。
