@@ -82,7 +82,7 @@ UV_SHA_LINUX_X86_64="$(awk -F'"' '/UV_PIN_SHA256="[0-9a-f]+"/ { print $2; exit }
 [ -n "$UV_SHA_LINUX_X86_64" ] || die "install.sh 的 uv pin 表里读不到 linux-x86_64 的 sha256"
 
 FLUTE_VERSION="$(awk -F'"' '/^FLUTE_VERSION=/ { print $2; exit }' "$INSTALL_SH" 2>/dev/null || true)"
-[ -n "$FLUTE_VERSION" ] || FLUTE_VERSION="0.1.0"
+[ -n "$FLUTE_VERSION" ] || FLUTE_VERSION="0.2.0"
 
 command -v python3 >/dev/null 2>&1 || die "构建需要 python3（生成 manifest/facts 的 JSON）"
 command -v sha256sum >/dev/null 2>&1 || die "构建需要 sha256sum（摘要闸门）"

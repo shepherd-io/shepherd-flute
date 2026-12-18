@@ -290,7 +290,7 @@ UV_ENTRY="uv-0.12.3-linux-x64"
 BUNDLE_TARGET="linux-x64"
 BUNDLE_UPSTREAM_TARGET="x86_64-unknown-linux-gnu"
 #: 牧笛自身版本（bundle 文件名用；与**协议版本**是两件事，不混用）
-FLUTE_VERSION="0.1.0"
+FLUTE_VERSION="0.2.0"
 #: 牧笛自身内置包的**发布摘要**（`scripts/bundle/bundle.sha256`；空 ⇒ 未发布 ⇒ 只做产物级校验）
 FLUTE_BUNDLE_PIN_SHA256=""
 # 发布地址（与内核的 https://shepherd-flow.io/dist 同一目录，文件名带 shepherd-flute- 前缀）
