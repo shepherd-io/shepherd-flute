@@ -289,8 +289,11 @@ UV_ENTRY="uv-0.12.3-linux-x64"
 #: 打包目标（bundle 文件名 / 平台闸门）
 BUNDLE_TARGET="linux-x64"
 BUNDLE_UPSTREAM_TARGET="x86_64-unknown-linux-gnu"
-#: 牧笛自身版本（bundle 文件名用；与**协议版本**是两件事，不混用）
+#: 牧笛自身版本（与**协议版本**是两件事，不混用）
 FLUTE_VERSION="0.2.0"
+#: 内置运行时包版本（与产品版本解耦；只有 Python / uv / 依赖 pin 变了才升，
+#:  产品版本升级时继续复用已发布的包，避免重复产物或覆盖旧包）
+FLUTE_BUNDLE_VERSION="0.1.0"
 #: 牧笛自身内置包的**发布摘要**（`scripts/bundle/bundle.sha256`；空 ⇒ 未发布 ⇒ 只做产物级校验）
 FLUTE_BUNDLE_PIN_SHA256=""
 # 发布地址（与内核的 https://shepherd-flow.io/dist 同一目录，文件名带 shepherd-flute- 前缀）
@@ -644,7 +647,7 @@ flute_bundle_pin() {  # → 发布摘要（显式变量 > scripts/bundle/bundle.
 }
 
 flute_bundle_remote() {  # 发布包：下载 + 摘要闸门；成功打印本地路径
-  local _name="shepherd-flute-bundle-${FLUTE_VERSION}-${BUNDLE_TARGET}.tar.zst"
+  local _name="shepherd-flute-bundle-${FLUTE_BUNDLE_VERSION}-${BUNDLE_TARGET}.tar.zst"
   local _url="${FLUTE_BUNDLE_URL_BASE%/}/$_name" _want="" _got="" _dst="" _r=""
   _want="$(flute_bundle_pin)"
   if [ -z "$_want" ]; then

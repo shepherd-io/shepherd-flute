@@ -25,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- Product version bumped to `0.2.0` (installer `FLUTE_VERSION` and bundle build fallback).
+- Product version bumped to `0.2.0`; the bundled runtime stays at `0.1.0` (`FLUTE_BUNDLE_VERSION`), so the existing pinned 0.1.0 bundle is reused without republishing or renaming.
 - Preflight gate accepts the `ci` commit type.
 - Both READMEs link to `docs/invites.md` from the documentation index.
 
