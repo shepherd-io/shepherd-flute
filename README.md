@@ -76,6 +76,19 @@ The response contains a one-time `agent_key`. Store it securely; the server keep
 
 Connection logs go through the single `_ws_log()` outlet. Per-delivery debug lines are off by default; set `FLUTE_LOG_DEBUG=1` only while troubleshooting. See [delivery reliability](docs/delivery-reliability.md) for the convention.
 
+## One-time registration invites
+
+The optional invite issuance API (`POST /api/v1/invites`) is controlled by the dedicated `FLUTE_INVITE_ISSUER_TOKEN`; when it is unset, invite routes stay closed (`403`) while the existing registration paths keep working. Inject it into the service environment (never commit the value), for example with a user-unit override:
+
+```bash
+systemctl --user edit shepherd-flute.service
+# Add under [Service]:
+Environment="FLUTE_INVITE_ISSUER_TOKEN=<value generated at deploy time>"
+systemctl --user try-restart shepherd-flute.service
+```
+
+See [docs/invites.md](docs/invites.md) for the full API and deployment notes.
+
 ## Protocol and compatibility
 
 The protocol version is defined once in [`spec/protocol.yaml`](spec/protocol.yaml). Adapter compatibility is checked with the same source, not with product version numbers.

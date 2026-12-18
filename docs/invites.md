@@ -132,3 +132,15 @@ curl -X DELETE "$BASE/api/v1/invites/<invite_id>" \
   与存量静态邀请码注册通道不受影响。
 - **数据库**：`invites` 表在启动时自动、幂等创建（只做加法），升级无需手工迁移。
 - 升级后重启服务使其读取新的环境变量即可。
+- **systemd 用户单元注入示例**（不写入仓库、不在文档里写真实值）：
+
+  ```bash
+  systemctl --user edit shepherd-flute.service
+  # 在 [Service] 下加入：
+  Environment="FLUTE_INVITE_ISSUER_TOKEN=<部署期生成的值>"
+  systemctl --user try-restart shepherd-flute.service
+  ```
+- **反向代理注意**：`/api/v1/invites*` 走常规 `/api/v1` location，不受 `ADMIN_CIDR` 限制；
+  但参考模板里 `POST /api/v1/agents` 的写方法仍只允许 `ADMIN_CIDR`。门户/注册服务若不在
+  管理网内，需要把它的出口地址纳入 `ADMIN_CIDR`（或经本机回环调用），否则请求会在进入
+  邀请码校验前被 nginx 返回 403。
